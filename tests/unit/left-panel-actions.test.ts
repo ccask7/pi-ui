@@ -236,7 +236,7 @@ describe("LeftPanel 标题栏操作与项目管理", () => {
 		expect(otherToggle.getAttribute("aria-expanded")).toBe("true");
 	});
 
-	it("目录收起后收到本次 cwd 切换结果，不会被自动重新展开", () => {
+	it("点击目录只展开或收起；外部 cwd 变化仍会自动展开当前项目", () => {
 		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
 		const { container } = mountLeftPanel({
 			projects: [
@@ -256,7 +256,7 @@ describe("LeftPanel 标题栏操作与项目管理", () => {
 
 		act(() => setAppGlobals({ cwd: "/other" }));
 		expect(container.querySelectorAll<HTMLButtonElement>(".lp-tree-toggle")[1].getAttribute("aria-expanded")).toBe(
-			"false",
+			"true",
 		);
 	});
 
@@ -445,5 +445,26 @@ describe("LeftPanel 会话行内嵌区", () => {
 		});
 		expect(container.querySelector(".lp-slot-sessions")).toBeNull();
 		expect(container.querySelector(".lp-slot-btn")).toBeNull();
+	});
+
+	it("置顶区为空时隐藏；置顶会话只在全局区显示一次", () => {
+		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
+		const pinned = {
+			path: "/sessions/pinned.jsonl",
+			name: "跨项目置顶",
+			firstMessage: "",
+			messageCount: 1,
+			modified: 1,
+			pinned: true,
+		};
+		const { container } = mountLeftPanel({
+			pinnedSessions: [pinned],
+			sessions: [pinned],
+			projectSessions: { "/test": [pinned] },
+		});
+		expect(container.querySelector(".pinned-sessions-section")?.textContent).toContain("置顶会话");
+		expect(container.querySelector(".pinned-sessions-section")?.textContent).not.toContain("(1)");
+		expect(container.querySelectorAll(".lp-tree-session-row")).toHaveLength(1);
+		expect(container.querySelector(".pinned-sessions-list .lp-tree-session-row")).not.toBeNull();
 	});
 });

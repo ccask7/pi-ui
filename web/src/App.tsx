@@ -1480,6 +1480,7 @@ export function App() {
 								sessionFile={chat.state?.sessionFile ?? null}
 								conversations={chat.conversations}
 								sessions={chat.sessions}
+								pinnedSessions={chat.pinnedSessions}
 								projectSessions={chat.projectSessions}
 								projects={chat.projects}
 								pathCompletions={chat.pathCompletions}

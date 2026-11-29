@@ -172,6 +172,7 @@ import {
 import { extractTouches, formatTouchesCompact, intersectTouches } from "./conversation-touches.js";
 import { ClaimStore, matchClaims, mergeTouchSidecar, readTouchSidecar, removeTouchSidecar } from "./claim-store.js";
 import { SessionArchiveStore } from "./session-archive-store.js";
+import { SessionPinStore } from "./session-pin-store.js";
 import { makeClaimFilesTool, type ClaimFilesHost } from "./claim-files-tool.js";
 import { makeSkillTool, type SkillToolHost } from "./skill-tool.js";
 import { makeScheduleTools, type ScheduleToolHost } from "./schedule-agent-tool.js";
@@ -3223,6 +3224,7 @@ export class ClientSession {
 	private readonly drafts: ComposerDraftsStore;
 	/** 会话归档只保存 UI 元数据，不移动或改写 pi 转录文件。 */
 	private readonly sessionArchives: SessionArchiveStore;
+	private readonly sessionPins: SessionPinStore;
 	/** 内置标记服务（todo/notify/svc/rename 等，可全局/分组开关）。 */
 	private readonly markerSvc: MarkerService;
 
@@ -3280,7 +3282,9 @@ export class ClientSession {
 		this.subagentTemplates = new SubagentTemplatesStore(join(stateStore.dataDir, "subagent-templates.json"));
 		this.approvalRules = new ApprovalRulesStore(join(stateStore.dataDir, "approval-rules.json"));
 		this.drafts = new ComposerDraftsStore(join(stateStore.dataDir, "composer-drafts.json"));
-		this.sessionArchives = new SessionArchiveStore(piSessionsRoot() ?? join(agentDir, "sessions"));
+		const sessionsRoot = piSessionsRoot() ?? join(agentDir, "sessions");
+		this.sessionArchives = new SessionArchiveStore(sessionsRoot);
+		this.sessionPins = new SessionPinStore(sessionsRoot);
 		this.markerSvc = new MarkerService({
 			clientId,
 			stateStore,
@@ -8811,6 +8815,7 @@ export class ClientSession {
 				: infos;
 
 		const archivedPaths = this.sessionArchives.paths();
+		const pinnedPaths = new Set(this.sessionPins.entries().keys());
 		const sessions = new Map<string, SessionSummary>();
 		for (const s of visibleInfos) {
 			if (archivedPaths.has(resolve(s.path))) continue;
@@ -8821,6 +8826,7 @@ export class ClientSession {
 				messageCount: s.messageCount,
 				modified: s.modified.getTime(),
 				source: "web",
+				pinned: pinnedPaths.has(resolve(s.path)),
 			});
 		}
 		return [...sessions.values()].sort((a, b) => b.modified - a.modified).slice(0, 200);
@@ -8923,6 +8929,7 @@ export class ClientSession {
 			}
 			rmSync(abs, { force: true });
 			this.sessionArchives.set(abs, false);
+			this.sessionPins.set(abs, false);
 			// 转录删了，sidecar 再留着就是孤儿，一起清掉（不存在不报错）。
 			removeTouchSidecar(abs);
 			// 转录删了，未发送草稿再留着就是孤儿，一起清掉。
@@ -8935,7 +8942,7 @@ export class ClientSession {
 			// lands inside its 3s TTL and would otherwise re-serve a listing that
 			// still contains the deleted transcript.
 			this.invalidateSessionInfos();
-			await Promise.all([this.refreshSessions(), this.refreshArchivedSessions()]);
+			await Promise.all([this.refreshSessions(), this.refreshArchivedSessions(), this.refreshPinnedSessions()]);
 		} catch (err) {
 			this.emit({
 				type: "notice",
@@ -8959,8 +8966,9 @@ export class ClientSession {
 				return;
 			}
 			this.sessionArchives.set(abs, archived);
+			if (archived) this.sessionPins.set(abs, false);
 			this.invalidateSessionInfos();
-			await Promise.all([this.refreshSessions(), this.refreshArchivedSessions()]);
+			await Promise.all([this.refreshSessions(), this.refreshArchivedSessions(), this.refreshPinnedSessions()]);
 		} catch (err) {
 			this.emit({
 				type: "notice",
@@ -8969,6 +8977,45 @@ export class ClientSession {
 				textEn: `Failed to update session archive: ${(err as Error).message}`,
 			});
 		}
+	}
+
+	async pinSession(path: string, pinned: boolean): Promise<void> {
+		try {
+			const abs = resolve(path);
+			if (!isInsideSessionsDir(this.agentDir, abs) || this.sessionArchives.has(abs)) return;
+			this.sessionPins.set(abs, pinned);
+			await Promise.all([this.refreshSessions(), this.refreshPinnedSessions()]);
+		} catch (err) {
+			this.emit({
+				type: "notice",
+				level: "error",
+				text: `更新会话置顶失败：${(err as Error).message}`,
+				textEn: `Failed to update pinned session: ${(err as Error).message}`,
+			});
+		}
+	}
+
+	async refreshPinnedSessions(): Promise<void> {
+		const pins = this.sessionPins.entries();
+		if (pins.size === 0) {
+			this.emit({ type: "pinned_sessions", sessions: [] });
+			return;
+		}
+		const infos = await SessionManager.listAll(piSessionsRoot());
+		const sessions = infos
+			.filter((info) => pins.has(resolve(info.path)))
+			.map((info) => ({
+				path: info.path,
+				name: info.name,
+				firstMessage: info.firstMessage,
+				messageCount: info.messageCount,
+				modified: info.modified.getTime(),
+				source: "web" as const,
+				cwd: info.cwd,
+				pinned: true,
+			}))
+			.sort((a, b) => (pins.get(resolve(b.path)) ?? 0) - (pins.get(resolve(a.path)) ?? 0));
+		this.emit({ type: "pinned_sessions", sessions });
 	}
 
 	async refreshArchivedSessions(): Promise<void> {
@@ -9010,7 +9057,7 @@ export class ClientSession {
 			mgr.appendSessionInfo(trimmed);
 			this.setConversationTitleForFile(abs, trimmed);
 			this.invalidateSessionInfos();
-			await this.refreshSessions();
+			await Promise.all([this.refreshSessions(), this.refreshPinnedSessions()]);
 		} catch (err) {
 			this.emit({
 				type: "notice",
@@ -9038,7 +9085,7 @@ export class ClientSession {
 			}
 			this.emitConversations();
 			this.invalidateSessionInfos();
-			await this.refreshSessions();
+			await Promise.all([this.refreshSessions(), this.refreshPinnedSessions()]);
 		} catch (err) {
 			this.emit({
 				type: "notice",
@@ -10207,11 +10254,10 @@ export class ClientSession {
 		await run;
 	}
 
-	/** 缓存命中时把当前 cwd 并进去：已有项目保持原顺序，选中目录或会话不再置顶；
-	 *  仅新目录补到首位，保证 remember 刚写入的项目在 TTL 窗口内立即可见。 */
+	/** 缓存命中时把当前 cwd 并进去：已有项目保持原顺序，新目录只追加到末尾。 */
 	private withCurrentCwd(projects: ProjectSummary[], now: number): ProjectSummary[] {
 		if (projects.some((p) => p.path === this.cwd)) return projects;
-		return [{ path: this.cwd, lastUsed: now }, ...projects].slice(0, 20);
+		return [...projects.slice(0, 19), { path: this.cwd, lastUsed: now }];
 	}
 
 	/** 最近项目缓存失效（用户显式移除项目后，下一次推送必须重扫）。 */

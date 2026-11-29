@@ -942,11 +942,13 @@ export interface DispatchSession {
 	 *  会永远停在「读取中」）。 */
 	getToolInfo?(name: string): void | Promise<void>;
 	refreshSessions(): Promise<void>;
+	refreshPinnedSessions(): Promise<void>;
 	refreshProjectSessions?(path: string): Promise<void>;
 	pushProjects(): Promise<void>;
 	removeProject(path: string): Promise<void>;
 	deleteSession(path: string): Promise<void>;
 	archiveSession?(path: string, archived: boolean): Promise<void>;
+	pinSession?(path: string, pinned: boolean): Promise<void>;
 	refreshArchivedSessions?(): Promise<void>;
 	renameSession(path: string, name: string): Promise<void>;
 	renameConversation(id: string, name: string): Promise<void>;
@@ -1958,6 +1960,7 @@ wss.on("connection", (ws) => {
 				break;
 			case "list_sessions":
 				void cs.refreshSessions();
+				void cs.refreshPinnedSessions();
 				break;
 			case "list_project_sessions":
 				if (cs.refreshProjectSessions) void cs.refreshProjectSessions(msg.path);
@@ -1977,6 +1980,9 @@ wss.on("connection", (ws) => {
 				break;
 			case "archive_session":
 				if (cs.archiveSession) void cs.archiveSession(msg.path, msg.archived);
+				break;
+			case "pin_session":
+				if (cs.pinSession) void cs.pinSession(msg.path, msg.pinned);
 				break;
 			case "list_archived_sessions":
 				if (cs.refreshArchivedSessions) void cs.refreshArchivedSessions();

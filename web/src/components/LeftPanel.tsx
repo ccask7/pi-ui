@@ -32,6 +32,7 @@ interface LeftPanelProps {
 	sessionFile: string | null;
 	conversations: ConversationSummary[];
 	sessions: SessionSummary[];
+	pinnedSessions: SessionSummary[];
 	projectSessions: Record<string, SessionSummary[]>;
 	projects: ProjectSummary[];
 	activeConversationId: string;
@@ -47,6 +48,7 @@ interface LeftPanelProps {
 			| { type: "remove_project"; path: string }
 			| { type: "delete_session"; path: string }
 			| { type: "archive_session"; path: string; archived: boolean }
+			| { type: "pin_session"; path: string; pinned: boolean }
 			| { type: "rename_session"; path: string; name: string }
 			| { type: "rename_conversation"; id: string; name: string }
 			| { type: "dismiss_conversation"; id: string; withFinishedSubagents?: boolean; force?: boolean }
@@ -97,6 +99,7 @@ type SessionMenuTarget = {
 	kind: "running" | "history" | "section" | "elsewhere";
 	label: string;
 	owner?: string;
+	pinned?: boolean;
 };
 
 /** 右键落点是不是「输入类」元素：重命名输入框里的右键要留给浏览器（复制 / 粘贴 /
@@ -110,6 +113,7 @@ function isEditableTarget(el: EventTarget | null): boolean {
 }
 
 const LS_EXPANDED_PROJECTS = "ccui:lp-expanded-projects";
+const LS_PINNED_EXPANDED = "ccui:lp-pinned-expanded";
 const DEFAULT_VISIBLE_SESSIONS = 5;
 
 function loadExpandedProjects(currentCwd: string): Set<string> {
@@ -127,6 +131,7 @@ export const LeftPanel = memo(function LeftPanel({
 	sessionFile,
 	conversations,
 	sessions,
+	pinnedSessions = [],
 	projectSessions,
 	projects,
 	activeConversationId,
@@ -172,9 +177,14 @@ export const LeftPanel = memo(function LeftPanel({
 	const [renameDraft, setRenameDraft] = useState("");
 	const [expandedProjects, setExpandedProjects] = useState<Set<string>>(() => loadExpandedProjects(currentCwd));
 	const [showAllProjectSessions, setShowAllProjectSessions] = useState<Set<string>>(() => new Set());
+	const [pinnedExpanded, setPinnedExpanded] = useState(() => {
+		try {
+			return localStorage.getItem(LS_PINNED_EXPANDED) !== "0";
+		} catch {
+			return true;
+		}
+	});
 	const previousCwdRef = useRef(currentCwd);
-	/** 目录行主动切换 cwd 时，以本次展开/收起操作为准，不被随后的 cwd 监听反向展开。 */
-	const treeDrivenCwdRef = useRef<string | null>(null);
 	const requestedProjectSessionsRef = useRef(new Set<string>());
 	/** 会话右键菜单（`contextmenu.session` 槽位）：见下面的 showSessionMenu / openSessionMenu /
 	 *  dispatchHostSessionEntry。宿主自己的两条（关闭已结束子代理 / 强行关闭对话）也在这个槽位里，
@@ -248,8 +258,12 @@ export const LeftPanel = memo(function LeftPanel({
 				// （与悬停 ✎ 铅笔同一套内嵌输入框，见 dispatchHostSessionEntry）。
 				if (entry.id === "host:conv-rename")
 					return target.kind === "running" || target.kind === "history" ? entry : { ...entry, hidden: true };
-				if (entry.id === "host:conv-delete" || entry.id === "host:conv-archive")
-					return target.kind === "history" ? entry : { ...entry, hidden: true };
+				if (entry.id === "host:conv-delete" || entry.id === "host:conv-archive" || entry.id === "host:conv-pin") {
+					if (target.kind !== "history") return { ...entry, hidden: true };
+					return entry.id === "host:conv-pin"
+						? { ...entry, label: target.pinned ? t("unpinSession") : t("pinSession") }
+						: entry;
+				}
 				// 过户：只在「另一处」行出现（无 owner/convId 的旧条目同样隐藏）。
 				if (entry.id === "host:conv-takeover")
 					return isElsewhere && takeId && target.owner ? entry : { ...entry, hidden: true };
@@ -323,6 +337,12 @@ export const LeftPanel = memo(function LeftPanel({
 					danger: true,
 					action: () => panelSend({ type: "dismiss_conversation", id: scopeId, force: true }),
 				});
+				return;
+			}
+			if (entry.id === "host:conv-pin") {
+				if (target.kind === "history" && target.id) {
+					panelSend({ type: "pin_session", path: target.id, pinned: !target.pinned });
+				}
 				return;
 			}
 			if (entry.id === "host:conv-delete" || entry.id === "host:conv-archive") {
@@ -504,10 +524,6 @@ export const LeftPanel = memo(function LeftPanel({
 		if (previousCwdRef.current === currentCwd) return;
 		previousCwdRef.current = currentCwd;
 		if (!currentCwd) return;
-		if (treeDrivenCwdRef.current === currentCwd) {
-			treeDrivenCwdRef.current = null;
-			return;
-		}
 		setExpandedProjects((prev) => new Set(prev).add(currentCwd));
 	}, [currentCwd]);
 
@@ -531,6 +547,15 @@ export const LeftPanel = memo(function LeftPanel({
 		}
 	}, [active, ready, status, expandedProjects, panelSend]);
 
+	const togglePinned = () => {
+		setPinnedExpanded((prev) => {
+			try {
+				localStorage.setItem(LS_PINNED_EXPANDED, prev ? "0" : "1");
+			} catch {}
+			return !prev;
+		});
+	};
+
 	const toggleProject = (path: string) => {
 		const collapsing = expandedProjects.has(path);
 		setExpandedProjects((prev) => {
@@ -551,12 +576,8 @@ export const LeftPanel = memo(function LeftPanel({
 	};
 
 	const openProject = (path: string) => {
-		// 文件夹图标与目录名称整片区域都可展开/收起，不必瞄准右侧小箭头。
+		// 目录只负责浏览；点击具体会话才切换项目并打开会话。
 		toggleProject(path);
-		if (currentCwd !== path) {
-			treeDrivenCwdRef.current = path;
-			panelSend({ type: "set_cwd", path });
-		}
 	};
 
 	const displayName = (s: SessionSummary): string => {
@@ -598,7 +619,9 @@ export const LeftPanel = memo(function LeftPanel({
 			<div
 				className="lp-row lp-tree-session-row"
 				key={s.path}
-				onContextMenu={(e) => openSessionMenu(e, { id: s.path, kind: "history", label: displayName(s) })}
+				onContextMenu={(e) =>
+					openSessionMenu(e, { id: s.path, kind: "history", label: displayName(s), pinned: s.pinned })
+				}
 			>
 				<button
 					type="button"
@@ -720,6 +743,22 @@ export const LeftPanel = memo(function LeftPanel({
 					);
 				})}
 			</nav>
+			{pinnedSessions.length > 0 && (
+				<div className="lp-section pinned-sessions-section">
+					<button
+						type="button"
+						className="lp-section-header pinned-sessions-toggle"
+						aria-expanded={pinnedExpanded}
+						onClick={togglePinned}
+					>
+						<span className="lp-section-title">{t("pinnedSessions")}</span>
+						{pinnedExpanded ? <FiChevronDown /> : <FiChevronRight />}
+					</button>
+					{pinnedExpanded && (
+						<div className="lp-tree-children pinned-sessions-list">{pinnedSessions.map(renderSessionRow)}</div>
+					)}
+				</div>
+			)}
 			<div className="lp-section project-tree-section panel-projects">
 				<div className="lp-section-header">
 					<div className="lp-section-title panel-section-title lp-tree-heading">
@@ -742,7 +781,9 @@ export const LeftPanel = memo(function LeftPanel({
 					{projects.map((p) => {
 						const activeProject = currentCwd === p.path;
 						const expanded = expandedProjects.has(p.path);
-						const projectHistory = projectSessions[p.path] ?? (activeProject ? sessions : undefined);
+						const projectHistory = (projectSessions[p.path] ?? (activeProject ? sessions : undefined))?.filter(
+							(s) => !s.pinned,
+						);
 						const showAllSessions = showAllProjectSessions.has(p.path);
 						return (
 							<div className="lp-tree-project" key={p.path}>

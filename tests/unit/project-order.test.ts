@@ -14,10 +14,10 @@ describe("项目树顺序", () => {
 		expect(withCurrentCwd("/selected", projects)).toEqual(projects);
 	});
 
-	it("首次出现的目录仍加入列表", () => {
+	it("首次出现的目录追加到末尾，不挤动已有目录", () => {
 		expect(withCurrentCwd("/new", [{ path: "/existing", lastUsed: 1000 }])).toEqual([
-			{ path: "/new", lastUsed: 3000 },
 			{ path: "/existing", lastUsed: 1000 },
+			{ path: "/new", lastUsed: 3000 },
 		]);
 	});
 });

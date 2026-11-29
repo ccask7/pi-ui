@@ -41,7 +41,7 @@ describe("会话标签", () => {
 		expect(panelSend).toHaveBeenCalledWith({ type: "switch_conversation", id: "c1" });
 	});
 
-	it("会话标签直接使用真实名称，重命名也使用同一名称", () => {
+	it("会话标签直接显示真实名称，不提供重命名入口", () => {
 		const container = document.createElement("div");
 		document.body.appendChild(container);
 		root = createRoot(container);
@@ -82,7 +82,9 @@ describe("会话标签", () => {
 				.querySelector<HTMLButtonElement>(".chat-tab-main")!
 				.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
 		});
-		expect(tabs[1].querySelector<HTMLInputElement>(".chat-tab-rename")?.value).toBe("分支会话(分支)");
+		expect(tabs[1].querySelector(".chat-tab-rename")).toBeNull();
+		expect(tabs[1].querySelector('[title="重命名该对话"]')).toBeNull();
+		expect(tabs[1].querySelectorAll(".chat-tab-act")).toHaveLength(1);
 	});
 
 	it("设置和插件复用同一工作区页面标签并支持关闭", () => {

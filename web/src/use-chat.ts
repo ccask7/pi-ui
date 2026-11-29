@@ -115,6 +115,7 @@ export interface ChatState {
 	projectSessions: Record<string, SessionSummary[]>;
 	/** 顶栏历史弹窗中的全部已归档会话。 */
 	archivedSessions: SessionSummary[];
+	pinnedSessions: SessionSummary[];
 	/** Open conversations (each runs its own session in parallel). */
 	conversations: ConversationSummary[];
 	/** issue #145：在其他客户端（标签页/设备）上正在跑的对话（只读感知，不可点）。 */
@@ -323,6 +324,7 @@ type Action =
 	| { type: "sessions"; sessions: SessionSummary[] }
 	| { type: "project_sessions"; path: string; sessions: SessionSummary[] }
 	| { type: "archived_sessions"; sessions: SessionSummary[] }
+	| { type: "pinned_sessions"; sessions: SessionSummary[] }
 	| {
 			type: "conversations";
 			conversations: ConversationSummary[];
@@ -716,6 +718,8 @@ function reducer(state: ChatState, action: Action): ChatState {
 			};
 		case "archived_sessions":
 			return { ...state, archivedSessions: action.sessions };
+		case "pinned_sessions":
+			return { ...state, pinnedSessions: action.sessions };
 		case "conversations":
 			return {
 				...state,
@@ -948,6 +952,7 @@ export function useChat() {
 		sessions: [],
 		projectSessions: {},
 		archivedSessions: [],
+		pinnedSessions: [],
 		conversations: [],
 		elsewhere: [],
 		activeConversationId: "",
@@ -1260,6 +1265,9 @@ export function useChat() {
 					break;
 				case "archived_sessions":
 					dispatch({ type: "archived_sessions", sessions: msg.sessions });
+					break;
+				case "pinned_sessions":
+					dispatch({ type: "pinned_sessions", sessions: msg.sessions });
 					break;
 				case "conversations":
 					dispatch({

@@ -41,7 +41,7 @@ export interface ContextMenuRequest {
 	slot: ContextMenuSlot;
 	/** 被右键的对象标识（条目 id 会被回传；宿主用它决定禁用/显示）。
 	 *  owner = 「另一处」行的持有方 clientId（过户目标定位用，其余行无此字段）。 */
-	target: { id: string; kind?: string; label?: string; owner?: string };
+	target: { id: string; kind?: string; label?: string; owner?: string; pinned?: boolean };
 	/** 该槽位的最终条目（调用方已用 buildUiSlots 算好；组件不再算）。 */
 	entries: UiSlotEntry[];
 	/**

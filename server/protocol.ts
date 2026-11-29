@@ -926,6 +926,8 @@ export type ClientMessage =
 	| { type: "delete_session"; path: string }
 	/** Hide/show a session in the normal history tree without changing its transcript. */
 	| { type: "archive_session"; path: string; archived: boolean }
+	/** Pin/unpin a session in the global pinned section above project history. */
+	| { type: "pin_session"; path: string; pinned: boolean }
 	/** List archived sessions across all projects. */
 	| { type: "list_archived_sessions" }
 	/** Append a session_info name entry to a persisted session transcript (history rename). */
@@ -982,8 +984,10 @@ export interface SessionSummary {
 	modified: number;
 	/** Where the session lives: this UI's per-client dir, or the pi CLI/TUI dir. */
 	source?: "web" | "tui";
-	/** 归档历史弹窗用于显示所属项目。 */
+	/** 归档历史与全局置顶区用于显示所属项目。 */
 	cwd?: string;
+	/** 全局置顶区成员；普通项目列表中的置顶项由前端过滤，避免重复。 */
+	pinned?: boolean;
 }
 
 /** 会话转录中一条命中消息的定位锚点：会话载入后按 role + timestamp 在
@@ -2318,6 +2322,7 @@ export type ServerMessage =
 	| { type: "sessions"; sessions: SessionSummary[] }
 	| { type: "project_sessions"; path: string; sessions: SessionSummary[] }
 	| { type: "archived_sessions"; sessions: SessionSummary[] }
+	| { type: "pinned_sessions"; sessions: SessionSummary[] }
 	/** Filename matches for the global search panel (reqId echo). Always sent
 	 *  in reply to a search_files request — ok:false means the walk failed. */
 	| {

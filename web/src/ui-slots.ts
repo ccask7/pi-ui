@@ -743,6 +743,15 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 		order: 25,
 	},
 	{
+		id: "host:conv-pin",
+		slot: "contextmenu.session",
+		labelKey: "pinSession",
+		icon: "pin",
+		kind: "action",
+		context: "session",
+		order: 40,
+	},
+	{
 		id: "host:conv-archive",
 		slot: "contextmenu.session",
 		labelKey: "archiveSession",

@@ -1,5 +1,5 @@
 import { useMemo, useState } from "react";
-import { FiEdit2, FiMessageSquare, FiSettings, FiX } from "react-icons/fi";
+import { FiMessageSquare, FiSettings, FiX } from "react-icons/fi";
 import { PluginIcon } from "../plugin-icon";
 import type { ConversationSummary, ElsewhereRunning } from "../types";
 import { useT } from "../i18n";
@@ -15,7 +15,6 @@ import { ConfirmDialog } from "./ConfirmDialog";
  *
  * 交互对齐编辑器标签的习惯：
  * - 单击 → 切换（`switch_conversation`）
- * - 双击标题 → 就地重命名
  * - X → 关闭（`dismiss_conversation`）；运行中/带子代理时弹窗确认
  * - 中键 → 同 X
  * - 有问卷在等答复 → `?` 角标（别处的会话点它直接抢答）
@@ -41,7 +40,6 @@ type ChatPanelMessage =
 	| { type: "new_chat" }
 	| { type: "switch_conversation"; id: string }
 	| { type: "dismiss_conversation"; id: string; withFinishedSubagents?: boolean; force?: boolean }
-	| { type: "rename_conversation"; id: string; name: string }
 	| { type: "take_over_conversation"; owner: string; id: string }
 	| { type: "peek_elsewhere_question"; owner: string; id: string };
 
@@ -112,8 +110,6 @@ export function ChatTabBar({
 	/** 已「点过一次」的别处会话标签（过户确认）。 */
 	const [armed, setArmed] = useState<string | null>(null);
 	const [pendingClose, setPendingClose] = useState<ConversationSummary | null>(null);
-	const [renaming, setRenaming] = useState<string | null>(null);
-	const [renameDraft, setRenameDraft] = useState("");
 
 	if (rows.length === 0 && !page) return null;
 
@@ -124,12 +120,6 @@ export function ChatTabBar({
 			return;
 		}
 		panelSend({ type: "dismiss_conversation", id: c.id });
-	};
-
-	const commitRename = (c: ConversationSummary) => {
-		const name = renameDraft.trim();
-		if (name && name !== c.title) panelSend({ type: "rename_conversation", id: c.id, name });
-		setRenaming(null);
 	};
 
 	return (
@@ -209,70 +199,30 @@ export function ChatTabBar({
 								onClosePage?.();
 								panelSend({ type: "switch_conversation", id: c.id });
 							}}
-							onDoubleClick={() => {
-								setRenameDraft(c.title);
-								setRenaming(row.key);
-							}}
 						>
 							{row.depth > 0 && <span className="chat-tab-indent">↳</span>}
 							{c.isSubagent && <span className="chat-tab-flag">{t("subagentBadge")}</span>}
-							{renaming === row.key ? (
-								<input
-									autoFocus
-									className="chat-tab-rename"
-									value={renameDraft}
-									placeholder={t("renameSessionPlaceholder")}
-									onClick={(e) => e.stopPropagation()}
-									onDoubleClick={(e) => e.stopPropagation()}
-									onChange={(e) => setRenameDraft(e.target.value)}
-									onKeyDown={(e) => {
-										e.stopPropagation();
-										if (e.key === "Enter" && !e.nativeEvent.isComposing) commitRename(c);
-										else if (e.key === "Escape") setRenaming(null);
-									}}
-									onBlur={() => setRenaming(null)}
-								/>
-							) : (
-								<>
-									{c.isEphemeral && <span className="chat-tab-flag">{t("ephemeralBadge")}</span>}
-									<span className="chat-tab-title">{c.title}</span>
-									{c.error && <span className="chat-tab-dot error" title={t("convErrorBadge", { error: c.error })} />}
-									{c.hasQuestion && (
-										<span className="chat-tab-badge question" title={t("waitingQuestionBadge")}>
-											?
-										</span>
-									)}
-									{c.isStreaming && <span className="chat-tab-dot streaming" title={t("streaming")} />}
-								</>
+							{c.isEphemeral && <span className="chat-tab-flag">{t("ephemeralBadge")}</span>}
+							<span className="chat-tab-title">{c.title}</span>
+							{c.error && <span className="chat-tab-dot error" title={t("convErrorBadge", { error: c.error })} />}
+							{c.hasQuestion && (
+								<span className="chat-tab-badge question" title={t("waitingQuestionBadge")}>
+									?
+								</span>
 							)}
+							{c.isStreaming && <span className="chat-tab-dot streaming" title={t("streaming")} />}
 						</button>
-						{renaming !== row.key && (
-							<>
-								<button
-									type="button"
-									className="chat-tab-act"
-									title={t("renameSession")}
-									onClick={(e) => {
-										e.stopPropagation();
-										setRenameDraft(c.title);
-										setRenaming(row.key);
-									}}
-								>
-									<FiEdit2 />
-								</button>
-								<button
-									type="button"
-									className="chat-tab-act close"
-									title={t("dismissConversation")}
-									onClick={(e) => {
-										e.stopPropagation();
-										closeTab(c);
-									}}
-								>
-									<FiX />
-								</button>
-							</>
-						)}
+						<button
+							type="button"
+							className="chat-tab-act close"
+							title={t("dismissConversation")}
+							onClick={(e) => {
+								e.stopPropagation();
+								closeTab(c);
+							}}
+						>
+							<FiX />
+						</button>
 					</div>
 				);
 			})}
