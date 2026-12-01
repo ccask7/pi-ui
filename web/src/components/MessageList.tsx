@@ -30,6 +30,7 @@ import { isExportableMessage, setExportMessageCatalog, useExportImage } from "..
 import { SaveImageDialog } from "./SaveImageDialog";
 import { collectTurnActivities } from "../activity-turns";
 import { computeMessageWindowStart, ensureMessageInWindow, extendMessageWindowStart } from "../message-window";
+import { reconcileStreamingMessage } from "../stream-reconcile";
 
 /** Stable shared empty map — passing this (instead of a fresh Map) lets
  *  React.memo skip messages that have no live tool output to show. */
@@ -224,10 +225,14 @@ export function MessageList({
 	const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
 	/** 会话内搜索栏（Ctrl+F / Cmd+F）。 */
 	const [searchOpen, setSearchOpen] = useState(false);
-	/** Persisted messages + the live in-progress assistant message (if any). */
-	const messages = useMemo(
-		() => (state.streamingMessage ? [...state.messages, state.streamingMessage] : state.messages),
+	/** Persisted messages + the live assistant message, without the finalize overlap. */
+	const visibleStreamingMessage = useMemo(
+		() => reconcileStreamingMessage(state.messages, state.streamingMessage),
 		[state.messages, state.streamingMessage],
+	);
+	const messages = useMemo(
+		() => (visibleStreamingMessage ? [...state.messages, visibleStreamingMessage] : state.messages),
+		[state.messages, visibleStreamingMessage],
 	);
 	/** 首屏只渲染最近 10 个用户回合。起点用消息 ID 锚定，流式追加时不滑动。 */
 	const [windowStartId, setWindowStartId] = useState<string | null>(() => {
@@ -963,7 +968,7 @@ export function MessageList({
 						{paging ? t("loadingEarlierSessions") : t("loadEarlierSessions")}
 					</button>
 				)}
-				{state.messages.length === 0 && !state.streamingMessage && (
+				{state.messages.length === 0 && !visibleStreamingMessage && (
 					<div className="empty-state">
 						<EmptyTemplateCards />
 						{uiChatEmpty && uiChatEmpty.length > 0 && (
@@ -1031,19 +1036,19 @@ export function MessageList({
 						</LazyMount>
 					);
 				})}
-				{state.streamingMessage && (
+				{visibleStreamingMessage && (
 					<Message
 						uiMessageActions={uiMessageActions}
 						uiContextMessage={uiContextMessage}
 						uiContextToolCall={uiContextToolCall}
 						onUiAction={onUiAction}
-						key={state.streamingMessage.id}
-						message={state.streamingMessage}
-						turnActivity={turnActivities.get(state.streamingMessage.id)}
+						key={visibleStreamingMessage.id}
+						message={visibleStreamingMessage}
+						turnActivity={turnActivities.get(visibleStreamingMessage.id)}
 						toolResults={toolResults}
 						liveOutputs={
-							hasToolCall(state.streamingMessage) ||
-							turnActivities.get(state.streamingMessage.id)?.ownerId === state.streamingMessage.id
+							hasToolCall(visibleStreamingMessage) ||
+							turnActivities.get(visibleStreamingMessage.id)?.ownerId === visibleStreamingMessage.id
 								? liveOutputs
 								: EMPTY_LIVE
 						}

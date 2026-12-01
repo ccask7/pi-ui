@@ -10,7 +10,7 @@ export interface TurnActivity {
 	streaming: boolean;
 	/** 整个回合只在这条消息上显示一次 PI 消息头。 */
 	headerId: string;
-	/** 回合结束后最后一条非空正文是最终回答；运行中暂不定最终回答。 */
+	/** 当前最后一条非空正文按正常回复显示；后续正文出现时前一条转为阶段回复。 */
 	finalTextId: string | null;
 	/** 用于折叠/展开整个回合。 */
 	messageIds: string[];
@@ -38,6 +38,11 @@ function hasText(message: UiMessage): boolean {
 
 function hasVisibleContent(message: UiMessage): boolean {
 	return hasText(message) || !!message.errorMessage || message.content.some(isActivity);
+}
+
+/** 流式期间也只把较早的正文标为阶段回复，正在输出的最后正文保持正常样式。 */
+export function isStageAssistantMessage(message: UiMessage, turn: TurnActivity | undefined): boolean {
+	return message.role === "assistant" && !!turn && hasText(message) && turn.finalTextId !== message.id;
 }
 
 /** 历史折叠只按用户回合计数，避免大量工具结果让短对话过早折叠。 */
@@ -87,7 +92,7 @@ export function collectTurnActivities(
 	const lastTurn = turns.at(-1);
 	for (const turn of turns) {
 		const streaming = isStreaming && turn === lastTurn;
-		const finalMessage = streaming ? undefined : [...turn.messages].reverse().find(hasText);
+		const finalMessage = [...turn.messages].reverse().find(hasText);
 		const allContent = turn.messages.flatMap((message) => message.content);
 		const finalContent = finalMessage?.content.filter((block) => block.type === "text") ?? [];
 		const first = turn.messages[0];

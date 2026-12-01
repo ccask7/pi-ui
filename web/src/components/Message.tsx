@@ -32,7 +32,7 @@ import { StreamMarkdown } from "./StreamMarkdown";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCallBlock, type ToolView } from "./ToolCallBlock";
 import { ActivityGroup } from "./ActivityGroup";
-import type { TurnActivity } from "../activity-turns";
+import { isStageAssistantMessage, type TurnActivity } from "../activity-turns";
 import { useT, type Translate } from "../i18n";
 import { parseSkillBlock, type SkillBlock } from "../skill-block";
 import { isRasterImage, fileToProcessedImage } from "../image-paste";
@@ -647,8 +647,7 @@ export const Message = memo(function Message({
 	const exportForceTools = exportSelected && exportImage.includeTools;
 	const hasAssistantText =
 		message.role === "assistant" && message.content.some((block) => !!asText(block)?.text.trim());
-	const isStageMessage =
-		hasAssistantText && !!turnActivity && (turnActivity.streaming || turnActivity.finalTextId !== message.id);
+	const isStageMessage = hasAssistantText && isStageAssistantMessage(message, turnActivity);
 	const isTurnContinuation = message.role === "assistant" && !!turnActivity && turnActivity.headerId !== message.id;
 	const showMessageMeta = message.role !== "assistant" || !turnActivity || !isTurnContinuation;
 

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { UiMessage } from "../../web/src/types.js";
-import { collectTurnActivities, findRecentTurnStart } from "../../web/src/activity-turns.js";
+import { collectTurnActivities, findRecentTurnStart, isStageAssistantMessage } from "../../web/src/activity-turns.js";
 
 function message(id: string, role: string, content: UiMessage["content"], timestamp = 1000): UiMessage {
 	return { id, role, content, timestamp };
@@ -59,6 +59,24 @@ describe("按用户回合聚合工作记录", () => {
 		expect(groups.get("a2")?.ownerId).toBe("a2");
 		expect(groups.get("a1")?.finalTextId).toBeNull();
 		expect(groups.get("a2")?.finalTextId).toBeNull();
+	});
+
+	it("流式输出时仅较早正文使用阶段样式，当前最后正文立即使用正常回复样式", () => {
+		const early = message("a1", "assistant", [{ type: "text", text: "先检查日志" }], 2000);
+		const current = message("a2", "assistant", [{ type: "text", text: "正在输出最终回答" }], 3000);
+		const messages = [message("u1", "user", [{ type: "text", text: "修复问题" }]), early, current];
+		const streamingTurn = collectTurnActivities(messages, true).get("a1");
+		expect(streamingTurn?.finalTextId).toBe("a2");
+		expect(isStageAssistantMessage(early, streamingTurn)).toBe(true);
+		expect(isStageAssistantMessage(current, streamingTurn)).toBe(false);
+
+		const settledTurn = collectTurnActivities(messages, false).get("a1");
+		expect(isStageAssistantMessage(early, settledTurn)).toBe(true);
+		expect(isStageAssistantMessage(current, settledTurn)).toBe(false);
+
+		const continuedMessages = [...messages, message("u2", "user", [{ type: "text", text: "继续" }], 4000)];
+		const previousTurn = collectTurnActivities(continuedMessages, true).get("a1");
+		expect(isStageAssistantMessage(current, previousTurn)).toBe(false);
 	});
 
 	it("阶段正文各自独立，运行结束后最后一条正文成为最终回答", () => {
