@@ -44,6 +44,13 @@ it("分页窗口在追加和定稿时保持起点，锚点失效时回落到最�
 		render(history);
 		expect(first()).toBe("u15");
 		expect(box.querySelectorAll(".qn-bar")).toHaveLength(25);
+		const list = box.querySelector<HTMLElement>(".messages")!;
+		const query = vi.spyOn(list, "querySelector");
+		list.scrollTop = 900;
+		act(() => list.dispatchEvent(new Event("scroll")));
+		expect(query.mock.calls.filter(([s]) => s.startsWith("[data-msg-id=")).length).toBeLessThanOrEqual(10);
+		expect(box.querySelector(".qn-bar.active")?.textContent).toContain("25. u24");
+		query.mockRestore();
 		const previous = box.querySelector('[data-msg-id="u15"]');
 		const appended = [...history, message("u25", "user")];
 		const live = { ...message("stream-10", "assistant"), timestamp: 10 };

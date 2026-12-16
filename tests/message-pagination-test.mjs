@@ -126,7 +126,20 @@ try {
 		.first()
 		.evaluate((el) => el.click());
 	await page.locator('.messages [data-msg-id="u0"].msg-flash').waitFor();
+	await page.waitForFunction(() => document.querySelector(".qn-bar.active")?.textContent.includes("question-0-end"));
 	assert.equal(await users.count(), 42);
+	await page.setViewportSize({ width: 1280, height: 1100 });
+	await page.locator(".qn-list").waitFor({ state: "detached" });
+	await page.setViewportSize({ width: 1280, height: 720 });
+	await page.locator(".qn-list").waitFor({ state: "attached" });
+	await page
+		.locator(".qn-list-item")
+		.nth(25)
+		.evaluate((el) => el.click());
+	await page.locator('.messages [data-msg-id="u25"].msg-flash').waitFor();
+	await page.waitForFunction(() =>
+		document.querySelector(".qn-list-item.active")?.textContent.includes("question-25-end"),
+	);
 
 	await page.evaluate(() => window.seed(42));
 	await bottom();

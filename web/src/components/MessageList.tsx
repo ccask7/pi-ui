@@ -308,22 +308,21 @@ export function MessageList({
 	/** Index of the question currently on screen (or last jumped to); -1 = none. */
 	const [activeIdx, setActiveIdx] = useState(-1);
 	const activeIdxRef = useRef(-1);
-	// Scroll handlers read the latest questions without recreating.
-	const questionsRef = useRef(questions);
-	useEffect(() => {
-		questionsRef.current = questions;
-	}, [questions]);
+	// 未加载的问题仍参与全局编号与跳转，但滚动时无需在 DOM 中查找它们。
+	const firstLoadedQuestion = useMemo(
+		() => questions.findIndex((q) => !collapsedIds.has(q.id)),
+		[questions, collapsedIds],
+	);
 
 	// Which question is currently on screen (drives the bar highlight).
 	const updateActiveFromScroll = useCallback(() => {
 		const el = scrollRef.current;
-		const qs = questionsRef.current;
-		if (!el || qs.length === 0) return;
+		if (!el || !questions.length) return;
 		const containerTop = el.getBoundingClientRect().top;
 		const margin = 140;
 		let best = -1;
-		for (let i = 0; i < qs.length; i++) {
-			const node = el.querySelector<HTMLElement>(`[data-msg-id="${qs[i].id}"]`);
+		for (let i = firstLoadedQuestion; i >= 0 && i < questions.length; i++) {
+			const node = el.querySelector<HTMLElement>(`[data-msg-id="${questions[i].id}"]`);
 			if (!node) continue;
 			if (node.getBoundingClientRect().top <= containerTop + margin) best = i;
 			else break;
@@ -332,12 +331,10 @@ export function MessageList({
 			activeIdxRef.current = best;
 			setActiveIdx(best);
 		}
-	}, []);
+	}, [questions, firstLoadedQuestion]);
 
 	// Pick the initial active question when the message set changes.
-	useEffect(() => {
-		updateActiveFromScroll();
-	}, [questions, updateActiveFromScroll]);
+	useEffect(updateActiveFromScroll, [updateActiveFromScroll]);
 
 	const ensureMessageVisible = useCallback(
 		(id: string) => {
@@ -378,7 +375,7 @@ export function MessageList({
 	const jumpTo = useCallback(
 		(id: string) => {
 			flushSync(() => ensureMessageVisible(id));
-			const qIdx = questionsRef.current.findIndex((q) => q.id === id);
+			const qIdx = qnIndex.get(id) ?? -1;
 			activeIdxRef.current = qIdx;
 			setActiveIdx(qIdx);
 			requestAnimationFrame(() => {
@@ -396,7 +393,7 @@ export function MessageList({
 				}
 			});
 		},
-		[ensureMessageVisible],
+		[ensureMessageVisible, qnIndex],
 	);
 
 	// ---- 新压缩摘要到达：自动展开 + 滚动定位 ------------------------------
@@ -749,6 +746,50 @@ export function MessageList({
 	 *  hover panel becomes a scrollable list instead. */
 	const many = railGap < 20;
 
+	// 流式增量只改变消息正文时，复用问题导航的两组按钮。
+	const questionRail = useMemo(
+		() =>
+			questions.length > 0 && (
+				<div
+					className={`qn-rail ${many ? "many" : ""}`}
+					ref={railRef}
+					aria-label={t("questionNavTitle")}
+					style={{ "--rail-gap": `${railGap}px` } as CSSProperties}
+				>
+					{questions.map((q, i) => (
+						<button
+							type="button"
+							key={q.id}
+							className={`qn-bar ${i === activeIdx ? "active" : ""}`}
+							aria-label={`${i + 1}. ${q.text}`}
+							onClick={() => jumpTo(q.id)}
+						>
+							<span className="qn-bar-text">
+								{i + 1}. {q.text}
+							</span>
+						</button>
+					))}
+					{many && (
+						<div className="qn-list">
+							{questions.map((q, i) => (
+								<button
+									type="button"
+									key={q.id}
+									className={`qn-list-item ${i === activeIdx ? "active" : ""}`}
+									aria-label={`${i + 1}. ${q.text}`}
+									onClick={() => jumpTo(q.id)}
+								>
+									<span className="qn-list-idx">{i + 1}</span>
+									<span className="qn-list-text">{q.text}</span>
+								</button>
+							))}
+						</div>
+					)}
+				</div>
+			),
+		[questions, many, railGap, t, activeIdx, jumpTo],
+	);
+
 	return (
 		<div className={`messages-wrap${exportImage.open ? " messages-exporting" : ""}`}>
 			<div
@@ -925,44 +966,7 @@ export function MessageList({
 				open={searchOpen}
 				onClose={() => setSearchOpen(false)}
 			/>
-			{questions.length > 0 && (
-				<div
-					className={`qn-rail ${many ? "many" : ""}`}
-					ref={railRef}
-					aria-label={t("questionNavTitle")}
-					style={{ "--rail-gap": `${railGap}px` } as CSSProperties}
-				>
-					{questions.map((q, i) => (
-						<button
-							type="button"
-							key={q.id}
-							className={`qn-bar ${i === activeIdx ? "active" : ""}`}
-							aria-label={`${i + 1}. ${q.text}`}
-							onClick={() => jumpTo(q.id)}
-						>
-							<span className="qn-bar-text">
-								{i + 1}. {q.text}
-							</span>
-						</button>
-					))}
-					{many && (
-						<div className="qn-list">
-							{questions.map((q, i) => (
-								<button
-									type="button"
-									key={q.id}
-									className={`qn-list-item ${i === activeIdx ? "active" : ""}`}
-									aria-label={`${i + 1}. ${q.text}`}
-									onClick={() => jumpTo(q.id)}
-								>
-									<span className="qn-list-idx">{i + 1}</span>
-									<span className="qn-list-text">{q.text}</span>
-								</button>
-							))}
-						</div>
-					)}
-				</div>
-			)}
+			{questionRail}
 			<SaveImageDialog />
 		</div>
 	);
