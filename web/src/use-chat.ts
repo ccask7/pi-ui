@@ -569,6 +569,7 @@ function pruneLiveOutputs(
 	live: Map<string, { toolName: string; text: string }>,
 	state: UiState,
 ): Map<string, { toolName: string; text: string }> {
+	if (live.size === 0) return live;
 	const completed = new Set<string>();
 	for (const m of state.messages) {
 		if (m.role === "toolResult" && m.toolCallId) completed.add(m.toolCallId);
