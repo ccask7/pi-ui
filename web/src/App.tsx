@@ -1199,6 +1199,8 @@ export function App() {
 		}
 	};
 
+	const onKillBash = useCallback(() => send({ type: "abort_bash" }), [send]);
+
 	// Edit-and-re-ask: the server forks a new session at that message and re-asks
 	// the edited text there (stable callback — Message is memoized). Attachments
 	// carry the question's original images (fork drops their aside cards) plus
@@ -1548,7 +1550,7 @@ export function App() {
 												liveOutputs={chat.liveOutputs}
 												toolStatuses={chat.toolStatuses}
 												onEdit={onEditMessage}
-												onKillBash={() => send({ type: "abort_bash" })}
+												onKillBash={onKillBash}
 												onRetry={() => {
 													// 重试沿用当前模型续跑上一轮请求，同样算一次模型使用（下拉按次数排序）。
 													if (send({ type: "retry_last" })) {

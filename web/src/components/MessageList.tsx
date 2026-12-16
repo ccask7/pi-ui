@@ -238,10 +238,21 @@ export function MessageList({
 		if (nextId !== windowStartId) setWindowStartId(nextId);
 	}, [windowStartId, anchoredWindowStart, defaultWindowStart, state.messages]);
 
-	/** 后端一轮任务可能包含多条 assistant 消息；UI 按最近一次用户提问聚合。 */
+	// 只有最后一问之后的回复会继续增长。之前回合的对象保持稳定，让 Message 跳过重复渲染。
+	const latestStart = useMemo(() => {
+		let i = state.messages.length;
+		while (i > startIndex && state.messages[i - 1].role !== "user") i--;
+		return i;
+	}, [state.messages, startIndex]);
 	const turnActivities = useMemo(
-		() => collectTurnActivities(windowMessages, state.isStreaming),
-		[windowMessages, state.isStreaming],
+		() => collectTurnActivities(windowMessages.slice(latestStart - startIndex), state.isStreaming),
+		[windowMessages, latestStart, startIndex, state.isStreaming],
+	);
+	// 新一问还没有助手消息时，运行状态仍归最近一个有助手消息的回合。
+	const earlierStreaming = state.isStreaming && turnActivities.size === 0;
+	const earlierActivities = useMemo(
+		() => collectTurnActivities(state.messages.slice(startIndex, latestStart), earlierStreaming),
+		[state.messages, startIndex, latestStart, earlierStreaming],
 	);
 	/**
 	 * toolResult lookup, memoized on the messages array. The server keeps the
@@ -831,7 +842,7 @@ export function MessageList({
 				)}
 				{windowMessages.map((m) => {
 					if (m.role === "system") return null;
-					const turn = turnActivities.get(m.id);
+					const turn = turnActivities.get(m.id) ?? earlierActivities.get(m.id);
 					// 非过程宿主的纯思考/工具消息已并入唯一工作记录，不留下空白消息行。
 					if (
 						m.role === "assistant" &&
@@ -957,12 +968,7 @@ export function MessageList({
 				collapsedIds={collapsedIds}
 				toolResults={toolResults}
 				onExpand={ensureMessageVisible}
-				onProgrammaticScroll={() => {
-					// 搜索跳转让位贴底机制：之后再吸底部会覆盖搜索定位
-					escapedRef.current = true;
-					stickRef.current = false;
-					setStickBottom(false);
-				}}
+				onProgrammaticScroll={escapeBottom}
 				open={searchOpen}
 				onClose={() => setSearchOpen(false)}
 			/>

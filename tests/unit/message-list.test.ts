@@ -66,6 +66,19 @@ it("分页窗口在追加和定稿时保持起点，锚点失效时回落到最�
 		act(() => box.querySelector<HTMLButtonElement>(".msg-load-earlier")!.click());
 		expect(first()).toBe("u0");
 		expect(box.querySelectorAll(".msg-user")).toHaveLength(12);
+
+		// 上一回合正文保持最终回复样式。新正文只将同轮较早的正文转成阶段回复。
+		const turns = [
+			message("u0", "user"),
+			message("old", "assistant"),
+			message("u1", "user"),
+			message("step", "assistant"),
+		];
+		render(turns, live);
+		expect(box.querySelector(".msg-stage")?.getAttribute("data-msg-id")).toBe("step");
+		expect(box.querySelectorAll(".msg-stage")).toHaveLength(1);
+		render(turns, { ...live, content: [{ type: "thinking", thinking: "..." }] });
+		expect(box.querySelector(".msg-stage")).toBeNull();
 	} finally {
 		act(() => root.unmount());
 		vi.unstubAllGlobals();
