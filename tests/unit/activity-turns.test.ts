@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { UiMessage } from "../../web/src/types.js";
-import { collectTurnActivities, findRecentTurnStart, isStageAssistantMessage } from "../../web/src/activity-turns.js";
+import { collectTurnActivities, isStageAssistantMessage } from "../../web/src/activity-turns.js";
 
 function message(id: string, role: string, content: UiMessage["content"], timestamp = 1000): UiMessage {
 	return { id, role, content, timestamp };
@@ -40,9 +40,7 @@ describe("按用户回合聚合工作记录", () => {
 		expect(groups.get("a3")).toBe(first);
 		expect(first?.headerId).toBe("a1");
 		expect(first?.finalTextId).toBe("a3");
-		expect(first?.summary.id).toBe("a1");
-		expect(first?.summary.content[0]).toEqual({ type: "text", text: "完成" });
-		expect(first?.summary.content.filter((block) => block.type === "toolCall")).toHaveLength(2);
+		expect(first?.blocks).toEqual([...messages[1].content, messages[3].content[1]]);
 	});
 
 	it("下一条用户消息开启独立分组，运行状态只属于最后一轮", () => {
@@ -90,26 +88,33 @@ describe("按用户回合聚合工作记录", () => {
 			false,
 		);
 		const turn = groups.get("a1");
-		expect(turn?.messageIds).toEqual(["a1", "a2", "a3"]);
+		expect(groups.get("a2")).toBe(turn);
+		expect(groups.get("a3")).toBe(turn);
 		expect(turn?.headerId).toBe("a1");
 		expect(turn?.finalTextId).toBe("a3");
-		expect(turn?.summary.content[0]).toEqual({ type: "text", text: "修复完成" });
 	});
 
-	it("历史折叠只按用户回合计数，不受工具结果数量影响", () => {
-		const messages: UiMessage[] = [];
-		for (let turn = 0; turn < 20; turn++) {
-			messages.push(message(`u${turn}`, "user", [{ type: "text", text: `问题 ${turn}` }]));
-			messages.push(message(`a${turn}`, "assistant", [{ type: "text", text: `回答 ${turn}` }]));
-			for (let result = 0; result < 5; result++) {
-				messages.push(message(`r${turn}-${result}`, "toolResult", [{ type: "text", text: "结果" }]));
-			}
-		}
-		expect(messages.length).toBe(140);
-		expect(findRecentTurnStart(messages, 20, 10)).toBe(0);
-		messages.push(message("u20", "user", [{ type: "text", text: "第 21 问" }]));
-		expect(findRecentTurnStart(messages, 20, 10)).toBe(77);
-		expect(messages[77].id).toBe("u11");
+	it("空白助手消息不占用标题，纯工具步骤保留前一段正文", () => {
+		const messages = [
+			message("empty", "assistant", [{ type: "text", text: "  " }]),
+			message("text", "assistant", [{ type: "text", text: "正在检查" }]),
+			message("step", "assistant", [{ type: "toolCall", id: "t", name: "read", arguments: {} }], 3000),
+		];
+		const turn = collectTurnActivities(messages, true).get("empty");
+		expect(turn).toMatchObject({
+			headerId: "text",
+			ownerId: "step",
+			startedAt: 3000,
+			finalTextId: "text",
+			streaming: true,
+		});
+	});
+
+	it("仅错误消息也可以显示标题，全空时回退到第一条", () => {
+		const blank = message("blank", "assistant", []);
+		const failed = { ...message("error", "assistant", []), errorMessage: "failed" };
+		expect(collectTurnActivities([blank], false).get("blank")?.headerId).toBe("blank");
+		expect(collectTurnActivities([blank, failed], false).get("blank")?.headerId).toBe("error");
 	});
 
 	it("没有过程块的消息不创建工作记录", () => {

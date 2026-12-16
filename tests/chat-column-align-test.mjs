@@ -4,9 +4,8 @@
  * Run: npm run build && node tests/chat-column-align-test.mjs
  *
  * No model needed: the column elements are injected with the same DOM shape the
- * real renderer produces (.msg / .msg-collapsed / .retry-notice are direct
- * children of .messages; LazyMount adds no wrapper around shown messages), and
- * geometry is pure CSS. Also asserts the qn-rail never overlaps the message
+ * renderer produces. Messages sit inside two divs for paging, and retry
+ * notices sit directly inside .messages. Also assert the qn-rail never overlaps the message
  * column.
  */
 import { CHROME_PATH } from "./lib/chrome.mjs";
@@ -37,7 +36,6 @@ const COLUMN_SELECTORS = {
 	"消息 .msg": ".msg",
 	"消息正文 .msg-text": ".msg-text",
 	"重试条幅 .retry-notice": ".retry-notice",
-	"折叠行 .msg-collapsed": ".msg-collapsed",
 	"目标条 .goalbar": ".goalbar",
 	"任务执行看板 .plan-board": ".plan-board",
 	"斜杠菜单 .slash-menu": ".slash-menu",
@@ -101,15 +99,14 @@ for (const vp of VIEWPORTS) {
 			d.innerHTML = html;
 			(parent ?? msgs).appendChild(d);
 		};
+		const anchor = msgs.appendChild(document.createElement("div"));
+		anchor.dataset.lazyId = "test";
 		add(
 			"msg",
 			'<div class="msg-meta"><span class="msg-role">USER</span></div><div class="msg-text"><p>hello</p></div>',
+			anchor.appendChild(document.createElement("div")),
 		);
 		add("retry-notice", '<span class="retry-pulse"></span><span class="retry-text">retrying</span>');
-		add(
-			"msg-collapsed",
-			'<span class="msg-collapsed-role">USER</span><span class="msg-collapsed-body"><span class="msg-collapsed-preview">hi</span></span>',
-		);
 		add("slash-menu", '<div class="slash-menu-item">/help</div>', document.querySelector(".inputbar"));
 		add("dialog-inline", "<div>question</div>", document.querySelector(".main"));
 		// 任务执行看板（PlanBoard.tsx）：.main 的直系子元素、输入框上方 —— 宽度必须

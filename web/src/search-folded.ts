@@ -1,12 +1,5 @@
 /**
- * 折叠消息的搜索索引 —— 纯函数、零依赖（可被 tsconfig.tests.json 单测）。
- *
- * 折叠的旧消息（CollapsedMessage 摘要行）全文不在 DOM 里，Ctrl+F 的「DOM 即
- * 事实源」收集看不到它们。这里有两条路：
- *   a) 搜索期间把旧消息全部展开 —— 重（几百条消息全部渲染）；
- *   b) 用消息数据（UiMessage 仍在内存）做折叠层索引，命中后**只展开那一条**
- *      —— 按需展开，DOM 增量最小。
- * 本文件实现 b 的纯函数部分：
+ * 未加载页没有 DOM，按消息内容索引。命中后由 MessageList 扩展分页窗口。
  *   - `foldedSearchText`：把一条消息折叠成可搜索文本。字段与展开后的 DOM
  *     渲染**逐一对齐**（text/thinking 原文、toolCall 名称+参数、bash 命令+
  *     输出），并额外并入该 toolCall 的 toolResult 文本——折叠时 toolResult

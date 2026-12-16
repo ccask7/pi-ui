@@ -12,11 +12,8 @@ import { collectFoldedHits, type FoldedResultMessage } from "../search-folded";
  *   按序列化文本索引的 occurrence 序号会指错区间（跳过去却不知道高亮了什么、
  *   计数里出现 DOM 上根本不存在的命中）。直接收集渲染后的文本区间，
  *   计数 / 导航 / 高亮三者天然一致，跳转一定落在真实可见的文本上。
- * - **折叠的旧消息（CollapsedMessage 摘要行）全文不在 DOM**：搜索期间把它们
- *   全部展开太重，改用「按需展开」——折叠层按消息数据做序列化索引（见
- *   search-folded.ts，字段与展开后的 DOM 渲染对齐），命中计入总数；导航到
- *   折叠命中时只展开那一条消息（onExpand），展开后同一语义位置 {msgId, k}
- *   从折叠命中转成 DOM 命中，精确定位 + 滚动到词。
+ * - 未加载页先按消息内容索引（search-folded.ts）。跳转时加载目标所在回合，
+ *   用 {msgId, k} 找到对应 DOM 文本区间并高亮。
  * - 高亮走 **CSS Custom Highlight API**（CSS.highlights + ::highlight()）：
  *   直接在 DOM 文本节点上建 Range，不侵入 react-markdown 渲染树；
  *   不支持的浏览器自动降级为只跳转不内联高亮（滚动仍然可靠）。
@@ -39,11 +36,11 @@ interface SearchBarProps {
 	containerRef: RefObject<HTMLDivElement | null>;
 	/** 消息集（作为依赖）：新消息 / 内容更新时重新收集命中区间。 */
 	messages: readonly UiMessage[];
-	/** 当前折叠为摘要行的消息 id（Map 里没有 = 已渲染）。 */
+	/** 未加载页的消息 id。 */
 	collapsedIds: ReadonlySet<string>;
 	/** toolCallId → toolResult 消息：折叠消息的搜索结果并入宿主 toolCall 卡。 */
 	toolResults: ReadonlyMap<string, UiMessage>;
-	/** 只展开一条折叠消息（按需，绝不全部展开）。 */
+	/** 扩展分页窗口到目标回合。 */
 	onExpand: (id: string) => void;
 	/** 搜索跳转即将程序性滚动消息列表：通知宿主让位「贴底吸回」机制
 	 *  （用户贴底时展开折叠消息会被 MutationObserver 吸回底部，覆盖跳转）。 */
@@ -52,8 +49,7 @@ interface SearchBarProps {
 	onClose: () => void;
 }
 
-/** 在容器子树里收集所有包含 query 的文本区间（大小写不敏感，节点内匹配，文档序）。
- *  跳过搜索栏自身与折叠摘要行（后者由折叠层索引负责，避免双重计数）。 */
+/** 按文档序收集已渲染消息中的命中区间，忽略大小写。 */
 function collectRanges(root: HTMLElement, query: string): Range[] {
 	const all: Range[] = [];
 	const needle = query.toLowerCase();
@@ -63,8 +59,6 @@ function collectRanges(root: HTMLElement, query: string): Range[] {
 			const el = node.parentElement;
 			// 跳过搜索栏自身，避免高亮输入框里的查询文本
 			if (!el || el.closest(".search-bar")) return NodeFilter.FILTER_REJECT;
-			// 折叠摘要行的命中走折叠层（collectFoldedHits），展开后转 DOM 命中
-			if (el.closest(".msg-collapsed")) return NodeFilter.FILTER_REJECT;
 			return (node.textContent ?? "").toLowerCase().includes(needle)
 				? NodeFilter.FILTER_ACCEPT
 				: NodeFilter.FILTER_SKIP;
@@ -345,8 +339,7 @@ export function SearchBar({
 			setHighlight("msg-search", allRanges);
 
 			if (hit.kind === "folded") {
-				// 词还没进 DOM：只展开这条消息，不滚动。下一轮 collapsedIds 变化后
-				// effect 重跑，同一语义位置转成 DOM 命中再精确滚动定位。
+				// 加载命中所在回合后，下一轮 collapsedIds 变化会触发重新定位。
 				setHighlight("msg-search-active", []);
 				if (userMoved) onExpand(hit.msgId);
 				return;

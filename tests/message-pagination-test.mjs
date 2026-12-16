@@ -1,0 +1,155 @@
+// Run with node tests/message-pagination-test.mjs. Bundle the real component in memory.
+// Synthetic conversations, isolated Chrome context, no running server or model required.
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { chromium } from "playwright-core";
+import { CHROME_PATH } from "./lib/chrome.mjs";
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const source = `import { createRoot } from "react-dom/client";
+import { flushSync } from "react-dom";
+import { LanguageProvider } from "./web/src/i18n";
+import { MessageList } from "./web/src/components/MessageList";
+import { openExportImage } from "./web/src/export-image-state";
+import "./web/src/styles.css";
+
+const root = createRoot(document.getElementById("root"));
+const props = {liveOutputs:new Map(), toolStatuses:new Map()};
+const msg = (id, role, text) => ({id, role, timestamp:12345, content:[{type:"text",text}]});
+let state, key=0;
+const paint = () => flushSync(() => root.render(
+  <LanguageProvider><MessageList key={key} state={state} {...props}/></LanguageProvider>
+));
+window.seed = (n, attachments = 0) => {
+  const messages = [];
+  for (let i=0;i<n;i++) {
+    messages.push(msg("u"+i,"user","question-"+i+"-end"));
+    if (i === n-1) {
+      for (let j=0;j<attachments;j++) {
+        messages.push({...msg("f"+j,"custom","content"),customType:"file",details:{name:"file-"+j+".txt"}});
+      }
+    }
+    messages.push(msg("a"+i,"assistant","answer-"+i+"-end"));
+  }
+  state = {conversationId:String(++key),messages, queue:{steering:[],followUp:[]},isStreaming:false,streamingMessage:null};
+  paint();
+};
+window.stream = text => {
+  state = {...state,isStreaming:true,streamingMessage:msg("stream-54321","assistant",text)};
+  state.streamingMessage.timestamp = 54321;
+  paint();
+};
+window.finish = () => {
+  const messages = [...state.messages,{...state.streamingMessage,id:"final"}];
+  state = {...state,messages,isStreaming:false,streamingMessage:null};
+  paint();
+};
+window.openExportImage = openExportImage;`;
+const { outputFiles } = await build({
+	stdin: { contents: source, resolveDir: root, loader: "tsx" },
+	bundle: true,
+	jsx: "automatic",
+	format: "esm",
+	write: false,
+	outdir: "out",
+	define: { "process.env.NODE_ENV": '"production"' },
+	loader: { ".woff": "empty", ".woff2": "empty", ".ttf": "empty" },
+});
+const browser = await chromium.launch({ executablePath: CHROME_PATH });
+try {
+	const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+	page.setDefaultTimeout(8000);
+	const errors = [];
+	page.on("pageerror", (e) => errors.push(e.message));
+	await page.route("**/*", (route) =>
+		route.fulfill(
+			route.request().isNavigationRequest()
+				? {
+						contentType: "text/html",
+						body: '<!doctype html><div id="root" style="display:flex;flex-direction:column;height:100vh"></div>',
+					}
+				: { json: { packs: [] } },
+		),
+	);
+	await page.goto("http://127.0.0.1:8959/");
+	await page.addStyleTag({ content: outputFiles.find((f) => f.path.endsWith(".css")).text });
+	await page.addScriptTag({ type: "module", content: outputFiles.find((f) => f.path.endsWith(".js")).text });
+	await page.waitForFunction(() => typeof window.seed === "function");
+	const bottom = () =>
+		page.waitForFunction(() => {
+			const el = document.querySelector(".messages");
+			return el.scrollTop > 400 && el.scrollHeight - el.scrollTop - el.clientHeight < 2;
+		});
+	const users = page.locator(".messages .msg-user");
+	await page.evaluate(() => window.seed(42));
+	await bottom();
+	assert.equal(await users.count(), 10);
+	assert.equal(await users.first().getAttribute("data-msg-id"), "u32");
+	assert.equal(await page.locator(".qn-bar").count(), 42);
+
+	// Record the same message immediately before the scroll event and after two-frame alignment.
+	const offset = await page.evaluate(() => {
+		const el = document.querySelector(".messages");
+		el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -100 }));
+		el.scrollTop = 120;
+		return document.querySelector('[data-msg-id="u33"]').getBoundingClientRect().top;
+	});
+	await page.waitForFunction(
+		() => document.querySelectorAll(".messages .msg-user").length === 20 && !document.querySelector(".anchor-paging"),
+	);
+	const after = await page.locator('[data-msg-id="u33"]').evaluate((el) => el.getBoundingClientRect().top);
+	assert.ok(Math.abs(offset - after) <= 1, "Visible message moved by " + (after - offset) + " px");
+	assert.equal(await page.locator(".msg-lazy-ph,.msg-collapsed").count(), 0);
+	await page.evaluate(() => window.stream("new reply"));
+	await page.locator(".messages [data-msg-id='stream-54321']").first().waitFor();
+	await page.evaluate(() => window.finish());
+	await page.locator(".messages [data-msg-id='final']").waitFor();
+	await page.waitForFunction(() => document.querySelector(".scroll-bottom"));
+	assert.ok(
+		Math.abs(offset - (await page.locator('[data-msg-id="u33"]').evaluate((el) => el.getBoundingClientRect().top))) <=
+			1,
+	);
+	await page.locator(".scroll-bottom").click();
+	await bottom();
+
+	await page.keyboard.press("Control+f");
+	await page.locator(".search-input").fill("answer-12-end");
+	await page.waitForFunction(() => CSS.highlights.get("msg-search-active")?.size === 1);
+	assert.equal(
+		await page.evaluate(() => Array.from(CSS.highlights.get("msg-search-active"))[0].toString()),
+		"answer-12-end",
+	);
+	await page.keyboard.press("Escape");
+	await page
+		.locator(".qn-bar")
+		.first()
+		.evaluate((el) => el.click());
+	await page.locator('.messages [data-msg-id="u0"].msg-flash').waitFor();
+	assert.equal(await users.count(), 42);
+
+	await page.evaluate(() => window.seed(42));
+	await bottom();
+	assert.equal(await users.count(), 10);
+	await page.evaluate(() => {
+		window.openExportImage("a40");
+		window.openExportImage("u4");
+	});
+	await page.waitForFunction(() => document.querySelector(".saveimg-card-md")?.textContent.includes("question-4-end"));
+	const preview = await page.locator(".saveimg-card-md").textContent();
+	assert.ok(preview.indexOf("answer-40-end") > preview.indexOf("question-4-end"));
+	await page.keyboard.press("Escape");
+	await page.locator(".saveimg-dock").waitFor({ state: "detached" });
+	await page.evaluate(() => window.seed(12, 85));
+	await bottom();
+	assert.equal(await users.count(), 1);
+	assert.equal(await page.locator(".messages .msg-custom").count(), 85);
+	assert.match(await page.locator('[data-msg-id="f0"]').textContent(), /file-0\.txt/);
+	assert.match(await page.locator('[data-msg-id="f84"]').textContent(), /file-84\.txt/);
+	assert.deepEqual(errors, []);
+	console.log(
+		"PASS: initial page, anchor, streaming, back to bottom, search, question jump, export preview, oversized turn with attachments",
+	);
+} finally {
+	await browser.close();
+}

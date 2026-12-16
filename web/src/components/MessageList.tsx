@@ -10,17 +10,6 @@ import { Markdown } from "./Markdown";
 import { collectQuestionAttachments } from "../question-attachments";
 
 import { parseSkillBlock } from "../skill-block";
-import { LazyMount } from "./LazyMount";
-import {
-	applyPlan,
-	contentFingerprint,
-	estimateMessageHeight,
-	getPlaceholderHeight,
-	pickAlways,
-	planWindow,
-	type HeightEntry,
-	type WinRect,
-} from "../lazy-window";
 import { SearchBar } from "./SearchBar";
 import { classifyScroll, isNestedWheelScroll } from "./scroll-classify";
 import { EmptyTemplateCards } from "./PromptTemplates";
@@ -41,7 +30,7 @@ const EMPTY_LIVE = new Map<string, { toolName: string; text: string }>();
  *
  *  PRIMARY discriminator for layout shifts vs user intent is now the
  *  scrollHeight delta: user wheel-up never changes content height, while a
- *  layout collapse (tool card finalize, message trim, placeholder swap)
+ *  layout collapse (tool card finalize, message trim)
  *  always does. The grace window remains as a backstop for
  *  jump-while-growing races (scrollToBottom snap() firing during appends),
  *  and is re-stamped by the layout-shift re-assert.
@@ -50,12 +39,6 @@ const EMPTY_LIVE = new Map<string, { toolName: string; text: string }>();
  *  progUntilRef to fireTime+250ms, and snaps keep firing through the 600ms
  *  re-assert timer, so the grace runs until ~600+250 = ~850ms. */
 const PROGRAMMATIC_SCROLL_GRACE_MS = 250;
-
-/** 惰性窗口化缓冲带：视口上下各多保留 1200px 的真实内容再开始收起。 */
-const LAZY_MARGIN = 1200;
-/** 底部常驻区高度预算（px）：贴底滚动 / 流式输出区域零占位延迟，
- *  但按累计高度截断——单条巨型消息不允许把常驻区撑成半个文档。 */
-const ALWAYS_BUDGET = 1600;
 
 /** 压缩进行中的常驻进度条：toast 会自动消失，而摘要 LLM 调用可能持续
  *  数十秒——这里跟随快照 compaction 字段常驻显示，并用 startedAt 滴答
@@ -221,8 +204,6 @@ export function MessageList({
 	const [paging, setPaging] = useState(false);
 	/** Timestamp until which scroll events are treated as programmatic. */
 	const progUntilRef = useRef(0);
-	/** Messages the user expanded from the collapsed view — stay expanded. */
-	const [expanded, setExpanded] = useState<Set<string>>(() => new Set());
 	/** 会话内搜索栏（Ctrl+F / Cmd+F）。 */
 	const [searchOpen, setSearchOpen] = useState(false);
 	/** Persisted messages + the live assistant message, without the finalize overlap. */
@@ -230,19 +211,26 @@ export function MessageList({
 		() => reconcileStreamingMessage(state.messages, state.streamingMessage),
 		[state.messages, state.streamingMessage],
 	);
-	const messages = useMemo(
-		() => (visibleStreamingMessage ? [...state.messages, visibleStreamingMessage] : state.messages),
-		[state.messages, visibleStreamingMessage],
+	// 仅搜索需要拼接完整历史。正常流式更新只复制已加载的消息。
+	const searchMessages = useMemo(
+		() => (searchOpen && visibleStreamingMessage ? [...state.messages, visibleStreamingMessage] : state.messages),
+		[searchOpen, state.messages, visibleStreamingMessage],
 	);
 	/** 首屏只渲染最近 10 个用户回合。起点用消息 ID 锚定，流式追加时不滑动。 */
-	const [windowStartId, setWindowStartId] = useState<string | null>(() => {
-		const start = computeMessageWindowStart(state.messages);
-		return state.messages[start]?.id ?? null;
-	});
 	const defaultWindowStart = useMemo(() => computeMessageWindowStart(state.messages), [state.messages]);
-	const anchoredWindowStart = windowStartId ? state.messages.findIndex((message) => message.id === windowStartId) : -1;
+	const [windowStartId, setWindowStartId] = useState<string | null>(
+		() => state.messages[defaultWindowStart]?.id ?? null,
+	);
+	const anchoredWindowStart = useMemo(
+		() => (windowStartId ? state.messages.findIndex((message) => message.id === windowStartId) : -1),
+		[state.messages, windowStartId],
+	);
 	const startIndex = anchoredWindowStart >= 0 ? anchoredWindowStart : defaultWindowStart;
-	const windowMessages = useMemo(() => messages.slice(startIndex), [messages, startIndex]);
+	const windowMessages = useMemo(() => {
+		const page = state.messages.slice(startIndex);
+		if (visibleStreamingMessage) page.push(visibleStreamingMessage);
+		return page;
+	}, [state.messages, startIndex, visibleStreamingMessage]);
 	const hasEarlierMessages = startIndex > 0;
 	useEffect(() => {
 		if (windowStartId && anchoredWindowStart >= 0) return;
@@ -274,148 +262,20 @@ export function MessageList({
 	 * question-attachments.ts (unit-tested).
 	 */
 	const questionAttachments = useMemo(() => collectQuestionAttachments(state.messages), [state.messages]);
-	// system 消息不进渲染(见 serialize.ts)：去掉后再取末尾，否则空 SYSTEM 占住 isLast。
-	const lastVisible = [...messages].reverse().find((m) => m.role !== "system");
-	const lastId = lastVisible ? lastVisible.id : null;
+	// 末尾的 system 消息不参与渲染。
+	const lastId = useMemo(() => {
+		if (visibleStreamingMessage && visibleStreamingMessage.role !== "system") return visibleStreamingMessage.id;
+		for (let i = state.messages.length - 1; i >= 0; i--) {
+			if (state.messages[i].role !== "system") return state.messages[i].id;
+		}
+		return null;
+	}, [state.messages, visibleStreamingMessage]);
 	/** 未加载页使用搜索的非 DOM 索引；向前加载后恢复完整消息，不再二次折叠。 */
 	const collapsedIds = useMemo(() => {
 		const s = new Set<string>();
 		for (let i = 0; i < startIndex; i++) s.add(state.messages[i].id);
 		return s;
 	}, [state.messages, startIndex]);
-
-	// ---- 惰性窗口化（lazy windowing，纯函数见 lazy-window.ts）----------------
-	// 视口缓冲带之外的重型消息替换为等高占位 div；滚动临近时换回真实内容并
-	// 在同一帧内补偿 scrollTop。占位保留 data-msg-id，导航/跳转/搜索不受影响。
-	/** 当前处于占位状态的消息 id。 */
-	const [hidden, setHidden] = useState<Set<string>>(() => new Set());
-	/** 用户跳转过的消息——永久保持真实渲染，避免占位符闪现。 */
-	const [pinned, setPinned] = useState<Set<string>>(() => new Set());
-	/** 已实测的消息高度（隐藏时用作占位高度）。 */
-	const heightsRef = useRef(new Map<string, number>());
-	/** 实测高度 + 记录时的内容指纹：指纹不符（消息被编辑）→ 条目失效。
-	 *  占位高度一律经 getPlaceholderHeight 走「实测优先、指纹校验、估算兑底」。 */
-	const heightMetaRef = useRef(new Map<string, HeightEntry>());
-	/** 所有受管外层元素（sweep 测量用；挂载时注册，消息移除时清理）。 */
-	const elsRef = useRef(new Map<string, HTMLDivElement>());
-	const sweepRafRef = useRef(0);
-	/** 每条消息的当前内容指纹（id → fingerprint，随 state.messages 重算）。 */
-	const fingerprints = useMemo(() => {
-		const m = new Map<string, number>();
-		for (const msg of state.messages) m.set(msg.id, contentFingerprint(msg));
-		return m;
-	}, [state.messages]);
-	// 镜像供 sweep（rAF 回调）读取而不重建依赖
-	const fpRef = useRef(fingerprints);
-	fpRef.current = fingerprints;
-	// 镜像最新值，供 rAF 回调 / 事件处理器读取而不重建（沿用 questionsRef 模式）
-	const hiddenRef = useRef(hidden);
-	hiddenRef.current = hidden;
-	/** 用户回合分页已经限制首屏规模；已加载页直接显示真实内容。
-	 *  旧 LazyMount 占位会在向上翻页时形成整段空白，因此不再启用。 */
-	const virtualOn = false;
-	const virtualOnRef = useRef(virtualOn);
-	virtualOnRef.current = virtualOn;
-	// 底部常驻区（永不占位）：随每次渲染按预算重算（读取最新实测高度），
-	// 首次全量测量后巨型消息会被预算挤出常驻区、参与正常窗口化。
-	const alwaysSet = pickAlways(messages.slice(startIndex), heightsRef.current, ALWAYS_BUDGET);
-	const alwaysRef = useRef(alwaysSet);
-	alwaysRef.current = alwaysSet;
-
-	/** 全量测量受管元素 → 窗口计划（rAF 节流调用；也用于初始与特殊迁移后）。 */
-	const sweep = useCallback(() => {
-		const root = scrollRef.current;
-		if (!root) return;
-		if (!virtualOnRef.current) {
-			setHidden((prev) => (prev.size ? new Set<string>() : prev));
-			return;
-		}
-		const rootRect = root.getBoundingClientRect();
-		const viewport = {
-			top: rootRect.top - LAZY_MARGIN,
-			bottom: rootRect.bottom + LAZY_MARGIN,
-		};
-		const items: WinRect[] = [];
-		for (const [id, el] of elsRef.current) {
-			const b = el.getBoundingClientRect();
-			items.push({ id, top: b.top, bottom: b.bottom });
-			// 显示中的元素顺手记录实测高度——pickAlways 的预算与占位高度都靠它；
-			// 只在隐藏时测量的话，「初始就显示」的消息会永远停留在估算值。
-			if (!hiddenRef.current.has(id)) recordMeasured(id, b.bottom - b.top, fpRef.current.get(id));
-		}
-		const plan = planWindow(items, viewport, alwaysRef.current, hiddenRef.current);
-		// 收起时用刚实测的高度做占位 ⇒ 流总高度不变 ⇒ 无需任何 scrollTop 补偿。
-		// （曾在此做 shrink 补偿：它触发的 scroll 事件会让缓冲带重新罩住刚收起的
-		// 元素 → 再挂载 → 再收起，自搏循环把用户钉在原地永远滚不到底。）
-		for (const id of plan.hide) {
-			const el = elsRef.current.get(id);
-			if (el) recordMeasured(id, el.offsetHeight, fpRef.current.get(id));
-		}
-		setHidden((prev) => applyPlan(prev, plan));
-	}, []);
-
-	const scheduleSweep = useCallback(() => {
-		if (sweepRafRef.current) return;
-		sweepRafRef.current = requestAnimationFrame(() => {
-			sweepRafRef.current = 0;
-			sweep();
-		});
-	}, [sweep]);
-
-	// 初始挂载：首帧绘制前就把远端内容换成占位（大会话 attach 不再全量布局绘制）
-	useLayoutEffect(() => {
-		sweep();
-	}, [sweep]);
-
-	// 搜索关闭瞬间重新收起远端内容（打开期间强制全渲染以兼容 DOM 高亮/Range 收集）
-	const prevSearchRef = useRef(searchOpen);
-	useLayoutEffect(() => {
-		if (prevSearchRef.current && !searchOpen) sweep();
-		prevSearchRef.current = searchOpen;
-	}, [searchOpen, sweep]);
-
-	/** 实测高度统一入库：meta 始终记录；heights（pickAlways / 占位来源）仅在
-	 *  指纹与当前内容一致时更新——消息被编辑后旧实测高度立即作废。 */
-	const recordMeasured = useCallback((id: string, h: number, fp?: number) => {
-		if (fp === undefined) return; // 元素不属于任何当前消息（清理竞态）
-		heightMetaRef.current.set(id, { h, len: fp });
-		heightsRef.current.set(id, h);
-	}, []);
-
-	const storeHeight = useCallback(
-		(id: string, h: number) => {
-			recordMeasured(id, h, fpRef.current.get(id));
-		},
-		[recordMeasured],
-	);
-
-	/** 外层元素注册（sweep 测量用）；卸载侧由下方清理 effect 兑底（React 18 的
-	 *  ref(null) 回调拿不到 data-lazy-id，无法定点反注册）。 */
-	const attachEl = useCallback((el: HTMLDivElement | null) => {
-		if (el) elsRef.current.set(el.dataset.lazyId ?? "", el);
-	}, []);
-
-	// 消息集或展开状态变化后，清掉已不存在的受管元素 / 高度缓存 / 隐藏项
-	// （依赖用服务端缓存的消息数组——引用稳定，流式增量不会每帧重跑）
-	useEffect(() => {
-		const ids = new Set(state.messages.map((m) => m.id));
-		for (const id of elsRef.current.keys()) {
-			if (ids.has(id)) continue;
-			elsRef.current.delete(id);
-			heightsRef.current.delete(id);
-			heightMetaRef.current.delete(id);
-		}
-		setHidden((prev) => {
-			let changed = false;
-			const next = new Set<string>();
-			for (const id of prev)
-				if (ids.has(id)) next.add(id);
-				else changed = true;
-			return changed ? next : prev;
-		});
-	}, [state.messages, expanded]);
-
-	useEffect(() => () => cancelAnimationFrame(sweepRafRef.current), []);
 
 	// All user questions of the current conversation — the source for the
 	// floating question-nav rail (memoized on the stable messages array).
@@ -474,24 +334,10 @@ export function MessageList({
 		}
 	}, []);
 
-	// Pick the initial active question when the message set changes (also
-	// covers expand/collapse since it re-renders with new DOM).
+	// Pick the initial active question when the message set changes.
 	useEffect(() => {
 		updateActiveFromScroll();
 	}, [questions, updateActiveFromScroll]);
-
-	const expand = useCallback(
-		(id: string) => {
-			const ids = turnActivities.get(id)?.messageIds ?? [id];
-			setExpanded((prev) => {
-				if (ids.every((messageId) => prev.has(messageId))) return prev;
-				const next = new Set(prev);
-				for (const messageId of ids) next.add(messageId);
-				return next;
-			});
-		},
-		[turnActivities],
-	);
 
 	const ensureMessageVisible = useCallback(
 		(id: string) => {
@@ -503,14 +349,6 @@ export function MessageList({
 		[state.messages, startIndex],
 	);
 
-	const revealAndExpand = useCallback(
-		(id: string) => {
-			ensureMessageVisible(id);
-			expand(id);
-		},
-		[ensureMessageVisible, expand],
-	);
-
 	useLayoutEffect(() => {
 		setExportMessageCatalog(
 			state.messages.filter(isExportableMessage).map((m) => ({ id: m.id, role: m.role, content: m.content })),
@@ -519,21 +357,10 @@ export function MessageList({
 
 	useEffect(() => {
 		if (!exportImage.open) return;
-		const earliest = state.messages.find((message) => exportImage.selectedIds.includes(message.id))?.id;
+		// 导出目录已按会话顺序排列，最早一条可见时，其后的选中消息也都已加载。
+		const earliest = exportImage.selectedIds[0];
 		if (earliest) ensureMessageVisible(earliest);
-		for (const id of exportImage.selectedIds) expand(id);
-		setPinned((prev) => {
-			let changed = false;
-			const next = new Set(prev);
-			for (const id of exportImage.selectedIds) {
-				if (!next.has(id)) {
-					next.add(id);
-					changed = true;
-				}
-			}
-			return changed ? next : prev;
-		});
-	}, [exportImage.open, exportImage.selectedIds, expand, ensureMessageVisible, state.messages]);
+	}, [exportImage.open, exportImage.selectedIds, ensureMessageVisible]);
 
 	// Ctrl+F / Cmd+F 打开搜索（可编辑元素内不抢占）
 	useEffect(() => {
@@ -547,20 +374,10 @@ export function MessageList({
 		window.addEventListener("keydown", onKey);
 		return () => window.removeEventListener("keydown", onKey);
 	}, []);
-	/** Scroll the conversation to a question; expand it first if it's collapsed. */
+	/** Reveal the target page before locating its message in the DOM. */
 	const jumpTo = useCallback(
 		(id: string) => {
-			const idx = state.messages.findIndex((m) => m.id === id);
-			const nextStart = ensureMessageInWindow(state.messages, startIndex, id);
-			// 跨页目标先进入窗口；占位与折叠目标同步恢复真实渲染。
-			flushSync(() => {
-				if (nextStart !== startIndex) {
-					const nextId = state.messages[nextStart]?.id;
-					if (nextId) setWindowStartId(nextId);
-				}
-				if (idx >= 0 && !expanded.has(id)) expand(id);
-				setPinned((prev) => (prev.has(id) ? prev : new Set(prev).add(id)));
-			});
+			flushSync(() => ensureMessageVisible(id));
 			const qIdx = questionsRef.current.findIndex((q) => q.id === id);
 			activeIdxRef.current = qIdx;
 			setActiveIdx(qIdx);
@@ -579,7 +396,7 @@ export function MessageList({
 				}
 			});
 		},
-		[state.messages, startIndex, expanded, expand],
+		[ensureMessageVisible],
 	);
 
 	// ---- 新压缩摘要到达：自动展开 + 滚动定位 ------------------------------
@@ -638,7 +455,7 @@ export function MessageList({
 	}, [jumpMsgId, jumpTo, onJumpDone, jumpTarget, state.sessionFile, state.messages.length]);
 
 	/** Only an actual upward input may disarm stick-to-bottom. Scroll events alone
-	 *  are ambiguous during streaming growth and lazy/collapsed layout shifts. */
+	 *  are ambiguous during streaming growth and layout shifts. */
 	const escapeBottom = useCallback(() => {
 		escapedRef.current = true;
 		stickRef.current = false;
@@ -687,7 +504,6 @@ export function MessageList({
 		progUntilRef.current = Date.now() + PROGRAMMATIC_SCROLL_GRACE_MS;
 		flushSync(() => {
 			setWindowStartId(nextId);
-			if (anchorId) setPinned((prev) => (prev.has(anchorId) ? prev : new Set(prev).add(anchorId)));
 		});
 		const align = () => {
 			if (!anchorId) return;
@@ -700,7 +516,6 @@ export function MessageList({
 		};
 		align();
 		requestAnimationFrame(() => {
-			scheduleSweep();
 			align();
 			requestAnimationFrame(() => {
 				align();
@@ -708,7 +523,7 @@ export function MessageList({
 				setPaging(false);
 			});
 		});
-	}, [state.messages, startIndex, scheduleSweep]);
+	}, [state.messages, startIndex]);
 
 	useEffect(() => {
 		const root = scrollRef.current;
@@ -757,8 +572,8 @@ export function MessageList({
 		// forever after (Back-to-bottom lands short, chip lingers). Within the
 		// grace window the jump owns the stick: never clear it from its own echo.
 		if (!programmatic) {
-			// Negative dSt is not user intent: streaming, lazy placeholders and
-			// collapsed rows can cause it too. Real upward input calls escapeBottom().
+			// Streaming and changes to message height can also produce negative dSt.
+			// Real upward input calls escapeBottom().
 			if (dSt >= 0 && nearBottom) {
 				// Reached the bottom going down: re-arm.
 				stickRef.current = true;
@@ -771,9 +586,8 @@ export function MessageList({
 		}
 		setStickBottom(stickRef.current);
 		updateActiveFromScroll();
-		scheduleSweep();
 		if (el.scrollTop < 400 && hasEarlierMessages) loadEarlierMessages();
-	}, [updateActiveFromScroll, scheduleSweep, hasEarlierMessages, loadEarlierMessages]);
+	}, [updateActiveFromScroll, hasEarlierMessages, loadEarlierMessages]);
 
 	// 流结束兜底：finalize 瞬间 streaming→persisted 切换可能让内容高度塌缩一帧，
 	// 浏览器把视口 clamp 到半路；若用户并未主动离开（!escaped），等布局稳定后吸回底部。
@@ -801,7 +615,7 @@ export function MessageList({
 		if (el && stickRef.current && !pagingRef.current) {
 			el.scrollTop = el.scrollHeight;
 		}
-	}, [messages, state.isStreaming, liveOutputs]);
+	}, [state.messages, visibleStreamingMessage, state.isStreaming, liveOutputs]);
 
 	// Queued prompts (插队/排队) render as pending bubbles at the list bottom —
 	// include them in the stick-to-bottom deps so a newly queued message is
@@ -837,7 +651,7 @@ export function MessageList({
 	// Content-level growth watch: the RO above only sees the BOX of .messages.
 	// Content growing INSIDE the container without a React state change —
 	// extension / liveOutputs / tool cards mutating via DOM, post-jump height
-	// corrections in collapsed rows — is invisible to the RO AND to the
+	// corrections in tool cards — is invisible to the RO AND to the
 	// messages/liveOutputs snap effects: the bottom drifts away silently with
 	// zero scroll events. A MutationObserver on the scroll content closes that
 	// gap: any content mutation while stuck && !escaped re-pins the bottom,
@@ -920,12 +734,11 @@ export function MessageList({
 	useEffect(() => {
 		const update = () => {
 			setRailH(scrollRef.current?.clientHeight ?? 0);
-			scheduleSweep(); // 宽高变化后旧占位高度可能失准，重新评估窗口
 		};
 		update();
 		window.addEventListener("resize", update);
 		return () => window.removeEventListener("resize", update);
-	}, [scheduleSweep]);
+	}, []);
 	const n = questions.length;
 	const railGap = useMemo(() => {
 		if (n === 0) return 27;
@@ -939,8 +752,7 @@ export function MessageList({
 	return (
 		<div className={`messages-wrap${exportImage.open ? " messages-exporting" : ""}`}>
 			<div
-				// anchor-live：未钉底（逃逸阅读）时启用原生滚动锚定，兜住部分跨视口
-				// 边缘消息的占位⇄真身互换跳动；与钉底期的程序性再钉互斥（那时无此类）。
+				// 阅读历史时允许原生滚动锚定，贴底和上翻加载时由列表控制位置。
 				className={`messages${searchOpen ? "" : stickBottom ? "" : " anchor-live"}${paging ? " anchor-paging" : ""}`}
 				ref={scrollRef}
 				onScroll={onScroll}
@@ -977,7 +789,6 @@ export function MessageList({
 					</div>
 				)}
 				{windowMessages.map((m) => {
-					// system 不占位——旧快照残留的空 SYSTEM 气泡直接丢掉，不进折叠行也不进 LazyMount。
 					if (m.role === "system") return null;
 					const turn = turnActivities.get(m.id);
 					// 非过程宿主的纯思考/工具消息已并入唯一工作记录，不留下空白消息行。
@@ -991,49 +802,36 @@ export function MessageList({
 						return null;
 					}
 					const qIdx = m.role === "user" ? qnIndex.get(m.id) : undefined;
-					const show = !virtualOn || alwaysSet.has(m.id) || pinned.has(m.id) || !hidden.has(m.id);
 					return (
-						<LazyMount
-							key={m.id}
-							id={m.id}
-							show={show}
-							height={getPlaceholderHeight(
-								m.id,
-								fingerprints.get(m.id) ?? -1,
-								heightMetaRef.current,
-								estimateMessageHeight(m.role, m.customType),
-							)}
-							containerRef={scrollRef}
-							onMeasured={storeHeight}
-							lazyRef={attachEl}
-						>
-							<Message
-								uiMessageActions={uiMessageActions}
-								uiContextMessage={uiContextMessage}
-								uiContextToolCall={uiContextToolCall}
-								onUiAction={onUiAction}
-								key={m.id}
-								message={m}
-								turnActivity={turnActivities.get(m.id)}
-								qnIndex={qIdx}
-								qnActive={qIdx !== undefined ? qIdx === activeIdx : undefined}
-								onJump={jumpTo}
-								toolResults={toolResults}
-								liveOutputs={hasToolCall(m) || turnActivities.get(m.id)?.ownerId === m.id ? liveOutputs : EMPTY_LIVE}
-								toolStatuses={toolStatuses}
-								streaming={state.isStreaming}
-								onKillBash={onKillBash}
-								onRetry={m.id === lastId ? onRetry : undefined}
-								toolsWrap={toolsWrap}
-								toolImages={toolImages}
-								thinkingWrap={thinkingWrap}
-								isLast={m.id === lastId}
-								onEdit={onEdit}
-								questionAttachments={questionAttachments.get(m.id)}
-								searchActive={searchOpen}
-								autoExpand={m.id === freshCompactionId}
-							/>
-						</LazyMount>
+						<div key={m.id} data-lazy-id={m.id}>
+							<div>
+								<Message
+									uiMessageActions={uiMessageActions}
+									uiContextMessage={uiContextMessage}
+									uiContextToolCall={uiContextToolCall}
+									onUiAction={onUiAction}
+									message={m}
+									turnActivity={turn}
+									qnIndex={qIdx}
+									qnActive={qIdx !== undefined ? qIdx === activeIdx : undefined}
+									onJump={jumpTo}
+									toolResults={toolResults}
+									liveOutputs={hasToolCall(m) || turn?.ownerId === m.id ? liveOutputs : EMPTY_LIVE}
+									toolStatuses={toolStatuses}
+									streaming={state.isStreaming}
+									onKillBash={onKillBash}
+									onRetry={m.id === lastId ? onRetry : undefined}
+									toolsWrap={toolsWrap}
+									toolImages={toolImages}
+									thinkingWrap={thinkingWrap}
+									isLast={m.id === lastId}
+									onEdit={onEdit}
+									questionAttachments={questionAttachments.get(m.id)}
+									searchActive={searchOpen}
+									autoExpand={m.id === freshCompactionId}
+								/>
+							</div>
+						</div>
 					);
 				})}
 				{visibleStreamingMessage && (
@@ -1083,7 +881,9 @@ export function MessageList({
 				{/* 压缩中常驻进度：不依赖 isStreaming（压缩本身也算 streaming，
 					但即使结束信号丢失也要凭 compaction 字段显示，直到 compaction_end） */}
 				{state.compaction && <CompactionBanner compaction={state.compaction} />}
-				{state.isStreaming && messages.length === 0 && <div className="streaming-wait">{t("waitingResponse")}</div>}
+				{state.isStreaming && windowMessages.length === 0 && (
+					<div className="streaming-wait">{t("waitingResponse")}</div>
+				)}
 				{state.queue.steering.map((text, i) => (
 					<QueuedMessage
 						key={`q-steer-${i}`}
@@ -1112,10 +912,10 @@ export function MessageList({
 			)}
 			<SearchBar
 				containerRef={scrollRef}
-				messages={messages}
+				messages={searchMessages}
 				collapsedIds={collapsedIds}
 				toolResults={toolResults}
-				onExpand={revealAndExpand}
+				onExpand={ensureMessageVisible}
 				onProgrammaticScroll={() => {
 					// 搜索跳转让位贴底机制：之后再吸底部会覆盖搜索定位
 					escapedRef.current = true;
