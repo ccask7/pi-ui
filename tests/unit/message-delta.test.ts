@@ -32,7 +32,22 @@ function delta(partial: Partial<MessageDeltaMsg> = {}): MessageDeltaMsg {
 describe("applyMessageDelta", () => {
 	it("appends text deltas onto an empty streaming message", () => {
 		const next = applyMessageDelta(makeUi(), delta({ assistantMessageEvent: { type: "text_delta", delta: "你好" } }));
+		expect(next.streamingMessage).toMatchObject({ id: "stream-100", role: "assistant", timestamp: 100 });
 		expect(next.streamingMessage?.content).toEqual([{ type: "text", text: "你好" }]);
+	});
+
+	it("starts a new thinking message without inventing a timestamp for unknown IDs", () => {
+		for (const messageId of ["stream-0", "stream-123abc", "other-123"]) {
+			const next = applyMessageDelta(
+				makeUi(),
+				delta({
+					messageId,
+					assistantMessageEvent: { type: "thinking_delta", delta: "思考" },
+				}),
+			);
+			expect(next.streamingMessage).toMatchObject({ id: messageId, role: "assistant" });
+			expect(next.streamingMessage?.timestamp).toBeUndefined();
+		}
 	});
 
 	it("extends the existing text block without mutating previous state", () => {
@@ -78,15 +93,18 @@ describe("applyMessageDelta", () => {
 	it("patches onto the snapshot's streamingMessage with the same id and starts fresh on id change", () => {
 		const snap = makeUi({
 			id: "stream-100",
+			role: "assistant",
+			timestamp: 99,
 			content: [{ type: "text", text: "快照" }],
 		});
 		const next = applyMessageDelta(snap, delta({ assistantMessageEvent: { type: "text_delta", delta: "+" } }));
+		expect(next.streamingMessage?.timestamp).toBe(99);
 		expect(next.streamingMessage?.content).toEqual([{ type: "text", text: "快照+" }]);
 		const other = applyMessageDelta(
 			next,
 			delta({ messageId: "stream-200", assistantMessageEvent: { type: "text_delta", delta: "新" } }),
 		);
-		expect(other.streamingMessage?.id).toBe("stream-200");
+		expect(other.streamingMessage).toMatchObject({ id: "stream-200", role: "assistant", timestamp: 200 });
 		expect(other.streamingMessage?.content).toEqual([{ type: "text", text: "新" }]);
 	});
 

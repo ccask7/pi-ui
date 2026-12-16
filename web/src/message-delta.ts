@@ -22,10 +22,17 @@ interface DeltaThinkingBlock {
 }
 type DeltaContentBlock = DeltaTextBlock | DeltaThinkingBlock | { type: string };
 
+interface DeltaMessage {
+	id: string;
+	role: string;
+	timestamp?: number;
+	content: DeltaContentBlock[];
+}
+
 /** Structural subset of UiState used here (loose on purpose: real callers
  *  pass the full protocol UiState; tests pass a minimal lookalike). */
 export interface MessageDeltaUiState {
-	streamingMessage?: { id: string; content: DeltaContentBlock[] } | null;
+	streamingMessage?: DeltaMessage | null;
 	stats: { tokens: object };
 }
 
@@ -37,6 +44,13 @@ export interface MessageDeltaMsg {
 	messageId: string;
 	usage: { input: number; output: number; total: number } | null;
 	assistantMessageEvent: { type: string; contentIndex?: number; delta?: string };
+}
+
+// The first delta can precede its snapshot. Match serializeStreamingMessage's
+// stream-<timestamp> identity for the handoff. stream-0 means unknown time.
+function beginAssistantMessage(id: string): DeltaMessage {
+	const timestamp = Number(/^stream-([1-9]\d*)$/.exec(id)?.[1]);
+	return { id, role: "assistant", timestamp: Number.isSafeInteger(timestamp) ? timestamp : undefined, content: [] };
 }
 
 /** Apply one message_delta to the current UiState. Returns a new state object
@@ -55,9 +69,8 @@ export function applyMessageDelta<S extends MessageDeltaUiState>(ui: S, msg: Mes
 	const deltaText = ame.delta ?? "";
 	if (!deltaText) return stats === ui.stats ? ui : { ...ui, stats };
 
-	const prev = ui.streamingMessage ?? null;
-	const base: { id: string; content: DeltaContentBlock[] } =
-		prev && prev.id === msg.messageId ? prev : { id: msg.messageId, content: [] };
+	const prev = ui.streamingMessage;
+	const base = prev?.id === msg.messageId ? prev : beginAssistantMessage(msg.messageId);
 	const content = [...base.content];
 	const blockType = ame.type === "thinking_delta" ? "thinking" : "text";
 	const idx = ame.contentIndex ?? content.length - 1;
@@ -79,5 +92,5 @@ export function applyMessageDelta<S extends MessageDeltaUiState>(ui: S, msg: Mes
 			blockType === "thinking" ? { type: "thinking", thinking: deltaText } : { type: "text", text: deltaText },
 		);
 	}
-	return { ...ui, stats, streamingMessage: { ...base, id: msg.messageId, content } } as S;
+	return { ...ui, stats, streamingMessage: { ...base, content } } as S;
 }

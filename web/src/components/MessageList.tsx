@@ -244,9 +244,11 @@ export function MessageList({
 		while (i > startIndex && state.messages[i - 1].role !== "user") i--;
 		return i;
 	}, [state.messages, startIndex]);
+	// 增量可能早于标记 isStreaming 的快照到达。
+	const latestStreaming = state.isStreaming || !!visibleStreamingMessage;
 	const turnActivities = useMemo(
-		() => collectTurnActivities(windowMessages.slice(latestStart - startIndex), state.isStreaming),
-		[windowMessages, latestStart, startIndex, state.isStreaming],
+		() => collectTurnActivities(windowMessages.slice(latestStart - startIndex), latestStreaming),
+		[windowMessages, latestStart, startIndex, latestStreaming],
 	);
 	// 新一问还没有助手消息时，运行状态仍归最近一个有助手消息的回合。
 	const earlierStreaming = state.isStreaming && turnActivities.size === 0;
@@ -842,13 +844,15 @@ export function MessageList({
 				)}
 				{windowMessages.map((m) => {
 					if (m.role === "system") return null;
+					const isLive = m === visibleStreamingMessage;
 					const turn = turnActivities.get(m.id) ?? earlierActivities.get(m.id);
-					// 非过程宿主的纯思考/工具消息已并入唯一工作记录，不留下空白消息行。
+					// 纯过程消息并入工作记录。流式首帧尚无内容时保留等待提示。
 					if (
 						m.role === "assistant" &&
 						turn &&
 						turn.ownerId !== m.id &&
 						!m.errorMessage &&
+						(!isLive || m.content.some((block) => block.type === "thinking" || block.type === "toolCall")) &&
 						!m.content.some((block) => !!asText(block)?.text.trim())
 					) {
 						return null;
@@ -870,7 +874,7 @@ export function MessageList({
 									toolResults={toolResults}
 									liveOutputs={hasToolCall(m) || turn?.ownerId === m.id ? liveOutputs : EMPTY_LIVE}
 									toolStatuses={toolStatuses}
-									streaming={state.isStreaming}
+									streaming={state.isStreaming || isLive}
 									onKillBash={onKillBash}
 									onRetry={m.id === lastId ? onRetry : undefined}
 									toolsWrap={toolsWrap}
@@ -886,33 +890,6 @@ export function MessageList({
 						</div>
 					);
 				})}
-				{visibleStreamingMessage && (
-					<Message
-						uiMessageActions={uiMessageActions}
-						uiContextMessage={uiContextMessage}
-						uiContextToolCall={uiContextToolCall}
-						onUiAction={onUiAction}
-						key={visibleStreamingMessage.id}
-						message={visibleStreamingMessage}
-						turnActivity={turnActivities.get(visibleStreamingMessage.id)}
-						toolResults={toolResults}
-						liveOutputs={
-							hasToolCall(visibleStreamingMessage) ||
-							turnActivities.get(visibleStreamingMessage.id)?.ownerId === visibleStreamingMessage.id
-								? liveOutputs
-								: EMPTY_LIVE
-						}
-						toolStatuses={toolStatuses}
-						streaming
-						isLast
-						onEdit={onEdit}
-						onKillBash={onKillBash}
-						toolsWrap={toolsWrap}
-						toolImages={toolImages}
-						thinkingWrap={thinkingWrap}
-						searchActive={searchOpen}
-					/>
-				)}
 				{/* 仅流式中显示：isStreaming 为 false 说明运行已结算，此时若 retry
 					残留必是过期 flag（结束信号丢失），不显示，后续成功消息/agent_end
 					会把它清掉 */}

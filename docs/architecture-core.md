@@ -13,6 +13,8 @@
 
 ### `message_delta` 实时增量通道
 
+首个增量早于快照时，前端按助手消息初始化，取 `stream-<timestamp>` 中的有效时间戳用于定稿交接。`stream-0` 表示时间未知。同 ID 的快照已有元数据时沿用快照。临时消息经 `reconcileStreamingMessage` 校验时间戳和内容前缀后，只在 `MessageList` 的分页窗口内渲染一次。纯思考和工具步骤归入本轮工作记录，空首帧保留等待提示。
+
 `message_update` 事件 → 只对**活动对话**推 `message_delta`（`conversationId` + 每对话单调 `seq` + `messageId = stream-<ts>`（与 `serializeStreamingMessage` 的稳定 id 一致）+ 实时 usage + 剥离 `partial` 后的 thinking/text delta）。它**不经 snapshot 通道**——`send()` 背压只丢 snapshot，增量永远可达，大会话不再因背压停更。前端 `applyMessageDelta`（`web/src/message-delta.ts` 纯函数、不可变——StrictMode 双调 reducer 会把原地 mutation 加倍）patch `streamingMessage` + `stats.tokens`；seq 缺口触发防抖 `get_state` 重同步；snapshot 权威收敛。
 
 同时：delta 活跃期（1.5s 内有增量）snapshot 降为**事件驱动检查点**——agent_end / tool_execution_end 立即 flush，其余事件走 2s 兜底定时器（增量负责流畅度、快照只做边界校准）。单测：`tests/unit/message-delta.test.ts`。

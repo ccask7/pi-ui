@@ -11,6 +11,7 @@ const source = `import { createRoot } from "react-dom/client";
 import { flushSync } from "react-dom";
 import { LanguageProvider } from "./web/src/i18n";
 import { MessageList } from "./web/src/components/MessageList";
+import { applyMessageDelta } from "./web/src/message-delta";
 import { openExportImage } from "./web/src/export-image-state";
 import "./web/src/styles.css";
 
@@ -40,9 +41,21 @@ window.stream = text => {
   state.streamingMessage.timestamp = 54321;
   paint();
 };
+window.firstDelta = text => {
+  state = applyMessageDelta({...state,stats:{tokens:{}}}, {
+    type:"message_delta", conversationId:state.conversationId, seq:1, messageId:"stream-54321", usage:null,
+    assistantMessageEvent:{type:"text_delta",contentIndex:0,delta:text}
+  });
+  paint();
+};
 window.finish = () => {
   const messages = [...state.messages,{...state.streamingMessage,id:"final"}];
-  state = {...state,messages,isStreaming:false,streamingMessage:null};
+  // The checkpoint may contain both the final reply and its transient copy.
+  state = {...state,messages,isStreaming:false};
+  paint();
+};
+window.settle = () => {
+  state = {...state,streamingMessage:null};
   paint();
 };
 window.openExportImage = openExportImage;`;
@@ -101,10 +114,23 @@ try {
 	const after = await page.locator('[data-msg-id="u33"]').evaluate((el) => el.getBoundingClientRect().top);
 	assert.ok(Math.abs(offset - after) <= 1, "Visible message moved by " + (after - offset) + " px");
 	assert.equal(await page.locator(".msg-lazy-ph,.msg-collapsed").count(), 0);
+	const live = page.locator(".messages [data-msg-id='stream-54321']");
+	await page.evaluate(() => window.firstDelta("new"));
+	assert.equal(await live.count(), 1);
+	assert.equal(await live.getAttribute("data-role"), "assistant");
+	assert.equal(await live.locator(".stream-cursor").count(), 1);
 	await page.evaluate(() => window.stream("new reply"));
-	await page.locator(".messages [data-msg-id='stream-54321']").first().waitFor();
+	await page.waitForFunction(() =>
+		document.querySelector('[data-msg-id="stream-54321"]')?.textContent.includes("new reply"),
+	);
+	assert.equal(await live.count(), 1);
+	assert.equal(await page.locator(".messages .stream-cursor").count(), 1);
 	await page.evaluate(() => window.finish());
-	await page.locator(".messages [data-msg-id='final']").waitFor();
+	assert.equal(await live.count(), 0);
+	assert.equal(await page.locator(".messages [data-msg-id='final']").count(), 1);
+	await page.evaluate(() => window.settle());
+	assert.equal(await page.locator(".messages .stream-cursor").count(), 0);
+	assert.equal(await page.getByText("new reply", { exact: true }).count(), 1);
 	await page.waitForFunction(() => document.querySelector(".scroll-bottom"));
 	assert.ok(
 		Math.abs(offset - (await page.locator('[data-msg-id="u33"]').evaluate((el) => el.getBoundingClientRect().top))) <=
