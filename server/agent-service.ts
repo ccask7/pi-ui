@@ -1907,6 +1907,17 @@ export function piSessionsRoot(): string | undefined {
 	return process.env.PI_CODING_AGENT_SESSION_DIR || undefined;
 }
 
+function sessionSummary(s: SessionInfo): SessionSummary {
+	return {
+		path: s.path,
+		name: s.name,
+		firstMessage: s.firstMessage,
+		messageCount: s.messageCount,
+		modified: s.modified.getTime(),
+		source: "web",
+	};
+}
+
 /** Guardrail: only transcripts under a sessions root may be opened/deleted/renamed
  *  — never arbitrary files. Two roots count as “a sessions root”, and they must stay
  *  the **same two** the history list reads from (`loadSessionInfos` →
@@ -8819,15 +8830,7 @@ export class ClientSession {
 		const sessions = new Map<string, SessionSummary>();
 		for (const s of visibleInfos) {
 			if (archivedPaths.has(resolve(s.path))) continue;
-			sessions.set(s.path, {
-				path: s.path,
-				name: s.name,
-				firstMessage: s.firstMessage,
-				messageCount: s.messageCount,
-				modified: s.modified.getTime(),
-				source: "web",
-				pinned: pinnedPaths.has(resolve(s.path)),
-			});
+			sessions.set(s.path, { ...sessionSummary(s), pinned: pinnedPaths.has(resolve(s.path)) });
 		}
 		return [...sessions.values()].sort((a, b) => b.modified - a.modified).slice(0, 200);
 	}
@@ -8942,7 +8945,7 @@ export class ClientSession {
 			// lands inside its 3s TTL and would otherwise re-serve a listing that
 			// still contains the deleted transcript.
 			this.invalidateSessionInfos();
-			await Promise.all([this.refreshSessions(), this.refreshArchivedSessions(), this.refreshPinnedSessions()]);
+			await Promise.all([this.refreshSessions(), this.refreshSavedSessions("both")]);
 		} catch (err) {
 			this.emit({
 				type: "notice",
@@ -8968,7 +8971,7 @@ export class ClientSession {
 			this.sessionArchives.set(abs, archived);
 			if (archived) this.sessionPins.set(abs, false);
 			this.invalidateSessionInfos();
-			await Promise.all([this.refreshSessions(), this.refreshArchivedSessions(), this.refreshPinnedSessions()]);
+			await Promise.all([this.refreshSessions(), this.refreshSavedSessions("both")]);
 		} catch (err) {
 			this.emit({
 				type: "notice",
@@ -8995,45 +8998,41 @@ export class ClientSession {
 		}
 	}
 
-	async refreshPinnedSessions(): Promise<void> {
-		const pins = this.sessionPins.entries();
-		if (pins.size === 0) {
-			this.emit({ type: "pinned_sessions", sessions: [] });
-			return;
-		}
-		const infos = await SessionManager.listAll(piSessionsRoot());
-		const sessions = infos
-			.filter((info) => pins.has(resolve(info.path)))
-			.map((info) => ({
-				path: info.path,
-				name: info.name,
-				firstMessage: info.firstMessage,
-				messageCount: info.messageCount,
-				modified: info.modified.getTime(),
-				source: "web" as const,
-				cwd: info.cwd,
-				pinned: true,
-			}))
-			.sort((a, b) => (pins.get(resolve(b.path)) ?? 0) - (pins.get(resolve(a.path)) ?? 0));
-		this.emit({ type: "pinned_sessions", sessions });
+	refreshPinnedSessions(): Promise<void> {
+		return this.refreshSavedSessions("pinned");
 	}
 
-	async refreshArchivedSessions(): Promise<void> {
-		const archivedPaths = this.sessionArchives.paths();
-		const infos = await SessionManager.listAll(piSessionsRoot());
-		const sessions = infos
-			.filter((info) => archivedPaths.has(resolve(info.path)))
-			.map((info) => ({
-				path: info.path,
-				name: info.name,
-				firstMessage: info.firstMessage,
-				messageCount: info.messageCount,
-				modified: info.modified.getTime(),
-				source: "web" as const,
-				cwd: info.cwd,
-			}))
-			.sort((a, b) => b.modified - a.modified);
-		this.emit({ type: "archived_sessions", sessions });
+	refreshArchivedSessions(): Promise<void> {
+		return this.refreshSavedSessions("archived");
+	}
+
+	/** Delete/archive refresh both lists from one scan. Never reuse a scan across operations. */
+	private async refreshSavedSessions(scope: "pinned" | "archived" | "both"): Promise<void> {
+		const pins = scope === "archived" ? undefined : this.sessionPins.entries();
+		const archives = scope === "pinned" ? undefined : this.sessionArchives.paths();
+		if (pins?.size === 0) this.emit({ type: "pinned_sessions", sessions: [] });
+		if (archives?.size === 0) this.emit({ type: "archived_sessions", sessions: [] });
+		if (!pins?.size && !archives?.size) return;
+
+		const pinned: SessionSummary[] = [];
+		const archived: SessionSummary[] = [];
+		for (const info of await SessionManager.listAll(piSessionsRoot())) {
+			const path = resolve(info.path);
+			const isPinned = pins?.has(path);
+			const isArchived = archives?.has(path);
+			if (!isPinned && !isArchived) continue;
+			const summary = { ...sessionSummary(info), cwd: info.cwd };
+			if (isArchived) archived.push(summary);
+			if (isPinned) pinned.push({ ...summary, pinned: true });
+		}
+		if (archives?.size) {
+			archived.sort((a, b) => b.modified - a.modified);
+			this.emit({ type: "archived_sessions", sessions: archived });
+		}
+		if (pins?.size) {
+			pinned.sort((a, b) => (pins.get(resolve(b.path)) ?? 0) - (pins.get(resolve(a.path)) ?? 0));
+			this.emit({ type: "pinned_sessions", sessions: pinned });
+		}
 	}
 
 	/** Rename a persisted session by appending a session_info entry — the same
@@ -10292,14 +10291,7 @@ export class ClientSession {
 				.sort((a, b) => b.modified.getTime() - a.modified.getTime())
 				.slice(0, 50)
 				.map((s) => {
-					const base: SessionSummary = {
-						path: s.path,
-						name: s.name,
-						firstMessage: s.firstMessage,
-						messageCount: s.messageCount,
-						modified: s.modified.getTime(),
-						source: "web",
-					};
+					const base = sessionSummary(s);
 					// 命中会话里再定位具体消息（供点击跳转）；仅元数据命中则无锚点
 					return { ...base, anchors: collectSessionAnchors(s.path, q) };
 				});

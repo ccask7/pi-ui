@@ -127,6 +127,10 @@ Windows 桌面安装版的「设置 → 通用 → 检查更新」通过 Electro
 - `switch_session`（恢复持久会话）会为目标会话创建独立 runtime，再按上述生命周期把当前对话移到后台；若目标会话已在运行列表中则直接复用其 conversation，绝不因打开历史记录中断当前生成。回归测试：`tests/switch-session-background-test.mjs`。`edit_message` 在**当前**对话内 fork；`dispose` 遍历销毁全部对话；attachSink 重连时补推 conversations。
 - 前端：左栏「运行的对话」区（≥1 个时显示，活跃高亮 + `当前` 副标签、流式绿点；空白新对话不显示该区），MessageList 以 conversationId 为 key 强制切换重挂载。跨项目分组见 `web/src/conv-groups.ts`（纯函数 + 单测）：**当前项目那组不显示组标题**，判定以「当前对话在哪个组」为准（`currentCwd` 只当回落）——`conversations` 推送先到、带新 cwd 的快照后到，只按 `cwd` 判定会让当前项目在切换那一帧被当成「别的项目」而闪一下项目名（bin 浏览器逐帧回归 `tests/conv-group-flash-test.mjs`）。
 
+### 会话归档与置顶
+
+删除或调整归档时，归档与置顶列表共用本次操作的一次全局扫描，均为空时跳过扫描。两类列表仍可单独刷新，分别按修改时间和置顶时间倒序排列。项目历史沿用独立查询。
+
 ## 其他桥接
 
 ### 工具结束实时状态（`tool_status`）
