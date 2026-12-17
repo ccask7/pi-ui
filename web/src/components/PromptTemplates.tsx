@@ -485,7 +485,6 @@ export function TemplateProvider({
 			{pickerOpen && (
 				<PickerModal
 					templates={templates}
-					resetConfirm={resetConfirm}
 					onFill={pickFill}
 					onEditTpl={pickEdit}
 					onNew={pickNew}
@@ -540,7 +539,7 @@ export function TemplateProvider({
 
 export function EmptyTemplateCards() {
 	const t = useT();
-	const { templates, fill, openEdit, toggleReset, resetConfirm } = useTemplates();
+	const { templates, fill, openEdit, toggleReset } = useTemplates();
 
 	return (
 		<div className="empty-templates">
@@ -622,7 +621,6 @@ function TemplateCard({
 
 function PickerModal({
 	templates,
-	resetConfirm,
 	onFill,
 	onEditTpl,
 	onNew,
@@ -630,7 +628,6 @@ function PickerModal({
 	onClose,
 }: {
 	templates: Template[];
-	resetConfirm: boolean;
 	onFill: (tpl: Template) => void;
 	onEditTpl: (tpl: Template) => void;
 	onNew: () => void;

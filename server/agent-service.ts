@@ -17,10 +17,9 @@ import "./patch-remote-catalog.js";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
-import { appendFileSync, existsSync, readFileSync, rmSync, statSync, mkdirSync, watch, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, rmSync, statSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
+import { basename, delimiter, dirname, join, resolve, sep } from "node:path";
 import {
 	createAgentSessionFromServices,
 	createAgentSessionRuntime,
@@ -42,7 +41,6 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { BgServerTracker } from "./bg-servers.js";
-import { compareVersions as compareSemver } from "./sdk-origin.js";
 import { hasActiveSubagentRun, hasPendingWaitSubscription, shouldRetainActive } from "./wait-subscription-scan.js";
 import {
 	COMPACTION_PENDING_TYPE,
@@ -3211,22 +3209,6 @@ export class ClientSession {
 	/** pi-config readiness check, cached briefly so 60ms snapshots don't hit disk. */
 	private piCheckCache: { at: number; configured: boolean } | null = null;
 
-	/** fs.watch on the currently-listed directory — file changes push an instant
-	 *  refresh (`file_changed`) so the tree updates without waiting for the 10s
-	 *  poll. Only the listed directory is watched (one level); navigating
-	 *  re-watches the new target. fs.watch isn't available on every platform /
-	 *  filesystem — failures silently fall back to the poll. */
-	private fsWatcher: ReturnType<typeof watch> | null = null;
-	private watchPath: string | null = null;
-	/** fs.watch on the active repo's git dir — external changes (CLI commit,
-	 *  IDE branch switch) push `scm_changed` so the panel refreshes itself.
-	 *  One watcher per client session, re-targeted when the queried cwd
-	 *  changes; failures (bare repo, unsupported fs) silently disable it. */
-	private gitWatcher: ReturnType<typeof watch> | null = null;
-	private gitWatchCwd: string | null = null;
-	private gitDirtyTimer: ReturnType<typeof setTimeout> | null = null;
-	private watchTimer: ReturnType<typeof setTimeout> | null = null;
-
 	/** 子代理模板库（全局共享，<dataDir>/subagent-templates.json）。 */
 	private readonly subagentTemplates: SubagentTemplatesStore;
 	/** 审批规则库（全局共享，<dataDir>/approval-rules.json）。 */
@@ -5052,11 +5034,6 @@ export class ClientSession {
 		this.emitConversations();
 	}
 
-	/** Serialize a persisted message with a STABLE id + cached object reference. */
-	private serializeCached(m: AgentMessage): UiMessage | null {
-		return this.serializeCachedFor(this.conv, m);
-	}
-
 	/** 稳定缓存键 + 该消息的序号种子 n（见 serializeCachedFor）。
 	 *
 	 *  messagesOf 一次扫描里同时要 key（建 live 集合）与 n（算 user seq），所以
@@ -5077,7 +5054,7 @@ export class ClientSession {
 		return { cacheKey: `${key}#${n}`, n };
 	}
 
-	/** serializeCached 的按对话版本（插件快照读非活跃对话用；缓存仍按对话隔离）。
+	/** 序列化消息，按对话隔离缓存，供插件快照读取非活跃对话。
 	 *  key 可由 messagesOf 预计算传入（同一次扫描里它已经算过一遍）。 */
 	private serializeCachedFor(
 		conv: Conversation,
@@ -5104,7 +5081,7 @@ export class ClientSession {
 	}
 
 	/** Current messages array (with the existing sig-reuse optimization).
-	 *  Element objects are reference-stable (serializeCached cache), which is
+	 *  Element objects are reference-stable (serializeCachedFor cache), which is
 	 *  what lets emitSnapshotNow detect append-only growth via identity walk. */
 	private currentMessages(): UiMessage[] {
 		return this.messagesOf(this.conv);
@@ -5269,7 +5246,7 @@ export class ClientSession {
 	/** Emit one snapshot update — incremental when possible, full otherwise.
 	 *
 	 *  Persisted messages are content-immutable with reference-stable objects
-	 *  (serializeCached), so an IDENTITY WALK over the previous array detects
+	 *  (serializeCachedFor), so an IDENTITY WALK over the previous array detects
 	 *  append-only growth in O(n) pointer compares. Appends travel as
 	 *  snapshot_delta carrying only the new tail + light fields; any mid-array
 	 *  change/truncation (switch session, edit fork, compaction) or a forced
@@ -5959,32 +5936,6 @@ export class ClientSession {
 		});
 	}
 
-	/**
-	 * Auto-install the pi agent: ensure the config dir exists and install the
-	 * pi CLI globally (npm i -g). Auth is configured afterwards via the API key
-	 * form or by running `pi` in a terminal.
-	 */
-
-	/**
-	 * Version of the RUNNING ccui package (read from its own package.json,
-	 * resolved from this compiled module: <pkg>/dist/server → <pkg>).
-	 */
-	private static currentAppVersion(): string {
-		try {
-			const here = dirname(fileURLToPath(import.meta.url));
-			const pkgRoot = resolve(here, "..", "..");
-			const pkg = JSON.parse(readFileSync(join(pkgRoot, "package.json"), "utf8")) as { version?: string };
-			return pkg.version ?? "0.0.0";
-		} catch {
-			return "0.0.0";
-		}
-	}
-
-	/** Simple numeric semver compare: >0 means a newer than b. */
-	private static compareVersions(a: string, b: string): number {
-		return compareSemver(a, b);
-	}
-
 	/** Set by index.ts: called when /ccui:quit is invoked. */
 	onQuit: (() => boolean) | undefined = undefined;
 	/** 本客户端成功切换工作区（set_cwd）后触发，参数为新绝对路径 + 该项目的额外
@@ -6622,11 +6573,6 @@ export class ClientSession {
 	/** 删除一个子代理模板。 */
 	async deleteSubagentTemplate(name: string): Promise<void> {
 		return this.settingsSvc.deleteTemplate(name);
-	}
-
-	/** Make settings effective in the running runtime（流式中则延迟到 agent_end）。 */
-	private async applyRuntimeSettings(): Promise<void> {
-		return this.settingsSvc.applyRuntime();
 	}
 
 	/** 按会话对象反查所属对话的预设（创建早期对话还没进 map 时返回 undefined，

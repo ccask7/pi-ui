@@ -11,7 +11,7 @@ import {
 } from "react-icons/fi";
 import { appSend } from "../app-globals";
 import { useT } from "../i18n";
-import type { PlanState, PlanStep, PlanStepStatus } from "../types";
+import type { PlanState, PlanStepStatus } from "../types";
 
 interface PlanBoardProps {
 	plan: PlanState | null | undefined;
