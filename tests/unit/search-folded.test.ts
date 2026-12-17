@@ -72,29 +72,28 @@ describe("collectFoldedHits", () => {
 	const messages = [
 		msg("folded-1", [{ type: "text", text: "这里有 NEEDLE 和 needle 还有 NEEDLE" }]),
 		msg("folded-2", [{ type: "thinking", thinking: "NEEDLE 只在思考里" }]),
-		msg("rendered-1", [{ type: "text", text: "NEEDLE 但这条已渲染" }]), // 不在 collapsedIds
 		msg("folded-3", [{ type: "toolCall", id: "call-1", name: "bash", argumentsText: '{"command":"echo hi"}' }]),
+		msg("rendered-1", [{ type: "text", text: "NEEDLE 但这条已渲染" }]),
 	];
 
 	it("只统计折叠消息，大小写不敏感，出现次数计入", () => {
-		const hits = collectFoldedHits(messages, new Set(["folded-1", "folded-2", "folded-3"]), "needle", RES);
+		const hits = collectFoldedHits(messages, 3, "needle", RES);
 		expect(hits.get("folded-1")).toBe(3);
 		expect(hits.get("folded-2")).toBe(1);
 		expect(hits.get("rendered-1")).toBeUndefined();
-		// 宿主 toolResult 的文本也可命中
-		hits.set("folded-3", (hits.get("folded-3") ?? 0) + 0);
+		expect(collectFoldedHits(messages, 1, "needle", RES).has("folded-2")).toBe(false);
 	});
 
 	it("toolResult 文本并入宿主后可搜到", () => {
-		const hits = collectFoldedHits(messages, new Set(["folded-3"]), "OUT", RES);
+		const hits = collectFoldedHits(messages, 3, "OUT", RES);
 		expect(hits.get("folded-3")).toBe(1);
 	});
 
 	it("空查询返回空 Map", () => {
-		expect(collectFoldedHits(messages, new Set(["folded-1"]), "  ", RES).size).toBe(0);
+		expect(collectFoldedHits(messages, 1, "", RES).size).toBe(0);
 	});
 
 	it("无折叠消息时返回空", () => {
-		expect(collectFoldedHits(messages, new Set(), "NEEDLE", RES).size).toBe(0);
+		expect(collectFoldedHits(messages, 0, "NEEDLE", RES).size).toBe(0);
 	});
 });

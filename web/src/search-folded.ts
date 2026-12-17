@@ -77,19 +77,19 @@ function countOccurrences(text: string, needle: string): number {
 
 /**
  * 折叠消息命中计数：msgId → 命中次数（大小写不敏感）。
- * 只统计 `collapsedIds` 里的消息——已渲染的消息走 DOM 收集，不在这里重复。
+ * 未加载页始终是连续前缀，已渲染部分走 DOM 收集。
  */
 export function collectFoldedHits(
 	messages: readonly FoldedMessage[],
-	collapsedIds: ReadonlySet<string>,
+	startIndex: number,
 	query: string,
 	results: ReadonlyMap<string, FoldedResultMessage>,
 ): Map<string, number> {
 	const out = new Map<string, number>();
 	const needle = query.toLowerCase();
 	if (!needle) return out;
-	for (const m of messages) {
-		if (!collapsedIds.has(m.id)) continue;
+	for (let i = 0; i < startIndex && i < messages.length; i++) {
+		const m = messages[i];
 		const n = countOccurrences(foldedSearchText(m, results).toLowerCase(), needle);
 		if (n > 0) out.set(m.id, n);
 	}

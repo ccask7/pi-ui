@@ -280,17 +280,12 @@ export function MessageList({
 		}
 		return null;
 	}, [state.messages, visibleStreamingMessage]);
-	/** 未加载页使用搜索的非 DOM 索引；向前加载后恢复完整消息，不再二次折叠。 */
-	const collapsedIds = useMemo(() => {
-		const s = new Set<string>();
-		for (let i = 0; i < startIndex; i++) s.add(state.messages[i].id);
-		return s;
-	}, [state.messages, startIndex]);
 
 	// All user questions of the current conversation — the source for the
 	// floating question-nav rail (memoized on the stable messages array).
-	const questions = useMemo(() => {
-		const qs: { id: string; text: string }[] = [];
+	const { questions, qnIndex } = useMemo(() => {
+		const questions: { id: string; text: string }[] = [];
+		const qnIndex = new Map<string, number>();
 		for (const m of state.messages) {
 			if (m.role !== "user") continue;
 			const joined = m.content
@@ -302,27 +297,24 @@ export function MessageList({
 			const sb = parseSkillBlock(joined);
 			const text = sb ? (sb.userMessage ?? `skill:${sb.name}`) : joined.trim();
 			if (!text) continue;
-			qs.push({ id: m.id, text });
+			qnIndex.set(m.id, questions.length);
+			questions.push({ id: m.id, text });
 		}
-		return qs;
+		return { questions, qnIndex };
 	}, [state.messages]);
-
-	/** Question ordinal by message id — each user question renders its own tag. */
-	const qnIndex = useMemo(() => {
-		const m = new Map<string, number>();
-		questions.forEach((q, i) => m.set(q.id, i));
-		return m;
-	}, [questions]);
 
 	// -- floating question-nav rail --------------------------------------------
 	/** Index of the question currently on screen (or last jumped to); -1 = none. */
 	const [activeIdx, setActiveIdx] = useState(-1);
 	const activeIdxRef = useRef(-1);
 	// 未加载的问题仍参与全局编号与跳转，但滚动时无需在 DOM 中查找它们。
-	const firstLoadedQuestion = useMemo(
-		() => questions.findIndex((q) => !collapsedIds.has(q.id)),
-		[questions, collapsedIds],
-	);
+	const firstLoadedQuestion = useMemo(() => {
+		for (let i = startIndex; i < state.messages.length; i++) {
+			const index = qnIndex.get(state.messages[i].id);
+			if (index !== undefined) return index;
+		}
+		return -1;
+	}, [qnIndex, state.messages, startIndex]);
 
 	// Which question is currently on screen (drives the bar highlight).
 	const updateActiveFromScroll = useCallback(() => {
@@ -947,7 +939,7 @@ export function MessageList({
 			<SearchBar
 				containerRef={scrollRef}
 				messages={searchMessages}
-				collapsedIds={collapsedIds}
+				startIndex={startIndex}
 				toolResults={toolResults}
 				onExpand={ensureMessageVisible}
 				onProgrammaticScroll={escapeBottom}

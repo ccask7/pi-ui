@@ -36,8 +36,8 @@ interface SearchBarProps {
 	containerRef: RefObject<HTMLDivElement | null>;
 	/** 消息集（作为依赖）：新消息 / 内容更新时重新收集命中区间。 */
 	messages: readonly UiMessage[];
-	/** 未加载页的消息 id。 */
-	collapsedIds: ReadonlySet<string>;
+	/** 已加载页在完整消息列表中的起始下标。 */
+	startIndex: number;
 	/** toolCallId → toolResult 消息：折叠消息的搜索结果并入宿主 toolCall 卡。 */
 	toolResults: ReadonlyMap<string, UiMessage>;
 	/** 扩展分页窗口到目标回合。 */
@@ -85,12 +85,12 @@ function collectAllHits(
 	wrap: HTMLElement,
 	query: string,
 	messages: readonly UiMessage[],
-	collapsedIds: ReadonlySet<string>,
+	startIndex: number,
 	toolResults: ReadonlyMap<string, UiMessage>,
 ): SearchHit[] {
 	const foldedCounts = collectFoldedHits(
 		messages,
-		collapsedIds,
+		startIndex,
 		query,
 		toolResults as ReadonlyMap<string, FoldedResultMessage>,
 	);
@@ -187,7 +187,7 @@ function scrollRangeIntoView(wrap: HTMLElement, range: Range) {
 export function SearchBar({
 	containerRef,
 	messages,
-	collapsedIds,
+	startIndex,
 	toolResults,
 	onExpand,
 	onProgrammaticScroll,
@@ -277,7 +277,7 @@ export function SearchBar({
 		let raf = 0;
 		raf = requestAnimationFrame(() => {
 			if (cancelled) return;
-			const hits = collectAllHits(wrap, q, messages, collapsedIds, toolResults);
+			const hits = collectAllHits(wrap, q, messages, startIndex, toolResults);
 			hitsRef.current = hits;
 			const n = hits.length;
 			setTotal(n);
@@ -339,7 +339,7 @@ export function SearchBar({
 			setHighlight("msg-search", allRanges);
 
 			if (hit.kind === "folded") {
-				// 加载命中所在回合后，下一轮 collapsedIds 变化会触发重新定位。
+				// 加载命中所在回合后，下一轮 startIndex 变化会触发重新定位。
 				setHighlight("msg-search-active", []);
 				if (userMoved) onExpand(hit.msgId);
 				return;
@@ -354,7 +354,7 @@ export function SearchBar({
 			cancelled = true;
 			cancelAnimationFrame(raf);
 		};
-	}, [open, q, messages, containerRef, activeKey, collapsedIds, toolResults, onExpand, onProgrammaticScroll]);
+	}, [open, q, messages, containerRef, activeKey, startIndex, toolResults, onExpand, onProgrammaticScroll]);
 
 	const step = useCallback((dir: 1 | -1) => {
 		const hits = hitsRef.current;
