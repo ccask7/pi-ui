@@ -2295,6 +2295,7 @@ export type ServerMessage =
 	 *  for the model" instead of an indefinite "running". */
 	| {
 			type: "tool_status";
+			conversationId: string;
 			toolCallId: string;
 			toolName: string;
 			isError: boolean;

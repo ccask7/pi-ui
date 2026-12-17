@@ -119,6 +119,7 @@ async function main() {
 		`tool=${status.toolName} err=${status.isError} exit=${status.exitCode} dur=${status.durationMs}ms`,
 	);
 	check("tool_status carries durationMs", status.durationMs !== undefined);
+	check("tool_status identifies its conversation", !!status.conversationId);
 
 	// 2) tool_status must arrive BEFORE the snapshot containing the toolResult
 	//    (i.e. while the model is still chewing on the result).

@@ -4666,6 +4666,7 @@ export class ClientSession {
 				}
 				this.emit({
 					type: "tool_status",
+					conversationId: conv.id,
 					toolCallId: event.toolCallId,
 					toolName: event.toolName,
 					isError: event.isError,

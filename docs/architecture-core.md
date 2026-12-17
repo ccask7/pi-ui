@@ -23,7 +23,7 @@
 
 也带 `conversationId` + `seq`，与 message_delta 共享同一每对话单调序列（`conv.deltaSeq`）；前端按对话 Map 追踪 seq，仅活动对话缺口触发重同步（后台对话切回时 snapshot 收敛）。
 
-前端按工具调用 ID 保留最新 200,000 个 UTF-16 代码单元，累计省略量独立存储，展开时才生成本地化提示。工具结果到达后清理对应增量和状态。跨助手消息的工具调用由本轮工作记录统一展示。
+前端先按对话 ID 隔离工具输出和结束状态，再按工具调用 ID 保留最新 200,000 个 UTF-16 代码单元，累计省略量独立存储。后台对话切回时由完整快照校正，关闭对话时释放缓存。连续增量快照仅用新增消息清理已完成的工具，空增量不检查历史。当前对话首次收到某个工具的事件时检查结果是否已落地，避免迟到事件重新创建缓存。
 
 ### 协议版本协商
 
@@ -135,7 +135,7 @@ Windows 桌面安装版的「设置 → 通用 → 检查更新」通过 Electro
 
 ### 工具结束实时状态（`tool_status`）
 
-服务端 `onEvent` 监听 `tool_execution_start/end`（AI 调工具路径，注意区别于 `bash_execution_update`——那是 `!cmd`/终端直接执行路径专属）。`tool_execution_end` 触发时立即推 `tool_status`（toolCallId/toolName/isError/exitCode/durationMs），**先于** toolResult 快照落盘——浏览器 tool 卡片随即从「执行中」切到「已结束 · 等模型 · 耗时」，一眼区分「命令还在跑」vs「命令完了在等模型响应」。bash 工具的 details 不带 exitCode（成功时返回 truncation 信息，失败时错误文本含 `Command exited with code N`），服务端从错误文本正则提取；`tool_execution_start` 时刻记在 `conv.toolStartTimes`（按对话隔离）算真实执行耗时。前端 `toolStatuses` Map 在 toolResult 落盘（snapshot prune）后清除，回落到权威的 toolResult 状态。
+服务端 `onEvent` 监听 `tool_execution_start/end`（AI 调工具路径，注意区别于 `bash_execution_update`——那是 `!cmd`/终端直接执行路径专属）。`tool_execution_end` 触发时立即推 `tool_status`（conversationId/toolCallId/toolName/isError/exitCode/durationMs），**先于** toolResult 快照落盘——浏览器 tool 卡片随即从「执行中」切到「已结束 · 等模型 · 耗时」，一眼区分「命令还在跑」vs「命令完了在等模型响应」。bash 工具的 details 不带 exitCode（成功时返回 truncation 信息，失败时错误文本含 `Command exited with code N`），服务端从错误文本正则提取；`tool_execution_start` 时刻记在 `conv.toolStartTimes`（按对话隔离）算真实执行耗时。前端 `toolStatuses` Map 在 toolResult 落盘（snapshot prune）后清除，回落到权威的 toolResult 状态。
 
 ### 工具挂死看门狗
 

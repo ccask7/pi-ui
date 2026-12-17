@@ -72,6 +72,7 @@ import { TemplateProvider } from "./components/PromptTemplates";
 import { FilePreview, type PreviewFile } from "./components/FilePreview";
 import { PluginFilePreview } from "./components/PluginFilePreview";
 import { useChat } from "./use-chat";
+import { EMPTY_TOOLS } from "./live-output";
 import { appUrl } from "./base-url";
 import type { ClientMessage, CommandDef, PromptAttachment, UiMessage } from "./types";
 import { useT, useI18n } from "./i18n";
@@ -1547,8 +1548,7 @@ export function App() {
 												onUiAction={onUiAction}
 												key={chat.state.conversationId ?? "boot"}
 												state={chat.state}
-												liveOutputs={chat.liveOutputs}
-												toolStatuses={chat.toolStatuses}
+												{...(chat.tools.get(chat.state.conversationId) ?? EMPTY_TOOLS)}
 												onEdit={onEditMessage}
 												onKillBash={onKillBash}
 												onRetry={() => {

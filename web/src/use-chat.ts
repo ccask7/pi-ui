@@ -21,7 +21,6 @@ import type {
 	SessionSearchResult,
 	SessionSummary,
 	SlashCommandInfo,
-	ToolStatus,
 	TerminalInfo,
 	PermissionOption,
 	UiAgentPreset,
@@ -37,7 +36,7 @@ import type {
 	UiToolApproval,
 } from "./types";
 
-import { appendLiveOutput, pruneToolState, type LiveOutput } from "./live-output";
+import { pruneToolState, recordToolEvent, type ConversationTools, type ToolEvent } from "./live-output";
 import { applyMessageDelta, type MessageDeltaMsg } from "./message-delta";
 import { resolvePendingQuestion, type QuestionSource } from "./pending-question";
 import { setAppGlobals, setAppSend } from "./app-globals";
@@ -94,15 +93,8 @@ export interface ChatState {
 	state: UiState | null;
 	/** Latest host server CPU and memory usage from heartbeat. */
 	hostMetrics: UiHostMetrics | null;
-	/** Live tool output accumulated from tool_delta messages, keyed by toolCallId. */
-	liveOutputs: Map<string, LiveOutput>;
-	/**
-	 * Tools that FINISHED executing (tool_status from tool_execution_end), keyed
-	 * by toolCallId. Lets the card show "done · waiting for the model" even
-	 * while the session is still streaming. Cleared once the toolResult message
-	 * lands in the snapshot (it carries the authoritative result).
-	 */
-	toolStatuses: Map<string, ToolStatus>;
+	/** The same call ID may occur in multiple concurrent conversations. */
+	tools: ConversationTools;
 	notices: Notice[];
 	serverVersion?: string;
 	/** ccui's own version, from `ready`. `serverVersion` is the pi SDK's. */
@@ -306,33 +298,26 @@ export interface ChatState {
 
 type Action =
 	| { type: "status"; status: ConnStatus }
-	| { type: "snapshot"; state: UiState }
-	| { type: "snapshot_delta"; msg: Extract<ServerMessage, { type: "snapshot_delta" }> }
 	| { type: "protocol_mismatch" }
-	| { type: "tool_delta"; toolCallId: string; delta: string }
+	| ToolEvent
 	| { type: "message_delta"; msg: MessageDeltaMsg }
-	| { type: "tool_status"; status: ToolStatus }
 	| { type: "notice"; notice: Notice }
 	| { type: "dismiss_notice"; id: number }
-	| {
-			type: "ready";
-			serverVersion: string;
-			protocolVersion?: number;
-			appVersion?: string;
-			buildId?: string;
-			tabs?: string[];
-	  }
-	| { type: "sessions"; sessions: SessionSummary[] }
-	| { type: "project_sessions"; path: string; sessions: SessionSummary[] }
-	| { type: "archived_sessions"; sessions: SessionSummary[] }
-	| { type: "pinned_sessions"; sessions: SessionSummary[] }
-	| {
-			type: "conversations";
-			conversations: ConversationSummary[];
-			activeId: string;
-			elsewhere?: ElsewhereRunning[];
-	  }
-	| { type: "projects"; projects: ProjectSummary[] }
+	| Extract<
+			ServerMessage,
+			{
+				type:
+					| "ready"
+					| "snapshot"
+					| "snapshot_delta"
+					| "sessions"
+					| "project_sessions"
+					| "archived_sessions"
+					| "pinned_sessions"
+					| "conversations"
+					| "projects";
+			}
+	  >
 	| { type: "files"; files: FileListing }
 	| { type: "file_changed"; path: string }
 	| { type: "file_content"; content: FileContent }
@@ -562,7 +547,7 @@ function makeTerminalBridge() {
 	};
 }
 
-function reducer(state: ChatState, action: Action): ChatState {
+export function chatReducer(state: ChatState, action: Action): ChatState {
 	switch (action.type) {
 		case "status":
 			return {
@@ -598,7 +583,7 @@ function reducer(state: ChatState, action: Action): ChatState {
 				state: action.state,
 				approval: action.state.pendingApproval ?? null,
 				activeConversationId: action.state.conversationId,
-				...pruneToolState(state, action.state.messages),
+				tools: pruneToolState(state.tools, action.state.conversationId, action.state.messages),
 			};
 		case "snapshot_delta": {
 			// Incremental checkpoint from the server. Apply ONLY when it chains
@@ -608,7 +593,7 @@ function reducer(state: ChatState, action: Action): ChatState {
 			// array (element references preserved → React memo keeps working);
 			// light fields replace wholesale.
 			const ui = state.state;
-			const d = action.msg;
+			const d = action;
 			if (!ui || ui.conversationId !== d.conversationId || ui.rev !== d.baseRev) return state;
 			const merged: UiState = {
 				...ui,
@@ -621,15 +606,15 @@ function reducer(state: ChatState, action: Action): ChatState {
 				state: merged,
 				approval: merged.pendingApproval !== undefined ? (merged.pendingApproval ?? null) : state.approval,
 				activeConversationId: merged.conversationId,
-				...pruneToolState(state, merged.messages),
+				tools: pruneToolState(state.tools, d.conversationId, d.appended),
 			};
 		}
 		case "tool_approval":
 			return { ...state, approval: action.approval };
-		case "tool_delta": {
-			const liveOutputs = new Map(state.liveOutputs);
-			liveOutputs.set(action.toolCallId, appendLiveOutput(liveOutputs.get(action.toolCallId), action.delta));
-			return { ...state, liveOutputs };
+		case "tool_delta":
+		case "tool_status": {
+			const tools = recordToolEvent(state.tools, state.state, action);
+			return tools === state.tools ? state : { ...state, tools };
 		}
 		case "message_delta": {
 			const ui = state.state;
@@ -639,11 +624,6 @@ function reducer(state: ChatState, action: Action): ChatState {
 			// applyMessageDelta is pure/immutable (StrictMode double-invokes reducers).
 			return { ...state, state: applyMessageDelta(ui, action.msg) };
 		}
-		case "tool_status":
-			return {
-				...state,
-				toolStatuses: new Map(state.toolStatuses).set(action.status.toolCallId, action.status),
-			};
 		case "notice":
 			return { ...state, notices: [...state.notices, action.notice].slice(-6) };
 		case "dismiss_notice":
@@ -662,13 +642,19 @@ function reducer(state: ChatState, action: Action): ChatState {
 			return { ...state, archivedSessions: action.sessions };
 		case "pinned_sessions":
 			return { ...state, pinnedSessions: action.sessions };
-		case "conversations":
+		case "conversations": {
+			const tools = new Map(state.tools);
+			for (const id of tools.keys()) {
+				if (id !== action.activeId && !action.conversations.some((c) => c.id === id)) tools.delete(id);
+			}
 			return {
 				...state,
+				tools,
 				conversations: action.conversations,
 				elsewhere: action.elsewhere ?? [],
 				activeConversationId: action.activeId,
 			};
+		}
 		case "projects":
 			return { ...state, projects: action.projects };
 		case "files":
@@ -882,14 +868,13 @@ function wsUrl(): string {
 	return withToken(`${proto}//${location.host}${appUrl("/ws")}`);
 }
 
-export function useChat() {
-	const [chat, dispatch] = useReducer(reducer, {
+export function initialChatState(): ChatState {
+	return {
 		status: "connecting",
 		ready: false,
 		state: null,
 		hostMetrics: null,
-		liveOutputs: new Map(),
-		toolStatuses: new Map(),
+		tools: new Map(),
 		notices: [],
 		sessions: [],
 		projectSessions: {},
@@ -949,7 +934,13 @@ export function useChat() {
 		agentPresets: null,
 		permissionPresets: null,
 		protocolMismatch: false,
-	});
+	};
+}
+
+export function useChat() {
+	const [chat, dispatch] = useReducer(chatReducer, undefined, initialChatState);
+	const chatRef = useRef(chat);
+	chatRef.current = chat;
 	const wsRef = useRef<WebSocket | null>(null);
 	/** Terminal output bridge (writers keyed by terminalId). */
 	const bridgeRef = useRef(makeTerminalBridge());
@@ -998,7 +989,7 @@ export function useChat() {
 		const map = lastDeltaSeqRef.current;
 		const last = map.get(conversationId);
 		if (last !== undefined && seq !== last + 1) {
-			const c = chatApi.current.chat;
+			const c = chatRef.current;
 			const active = c.activeConversationId || c.state?.conversationId;
 			if (conversationId === active) {
 				// Missed deltas (should not happen on a healthy WS) — resync via a
@@ -1027,7 +1018,7 @@ export function useChat() {
 				if (msg.owner) {
 					// 跨页作答：只收跨页对话框。id 是对方会话作用域，绝不进 answered
 					// 集合 —— 否则会误杀本会话未来同号问卷（两边计数器都从 q1 起）。
-					const cur = chatApi.current.chat.remoteQuestion;
+					const cur = chatRef.current.remoteQuestion;
 					if (cur && cur.id === msg.id) dispatch({ type: "remote_question", question: null });
 				} else {
 					// 记住这个 id：快照恢复时跳过它（回答消息与快照在途时会交错，服务端
@@ -1054,7 +1045,7 @@ export function useChat() {
 	 *  判定规则（含三条边界）全在纯函数 resolvePendingQuestion。 */
 	const syncPendingQuestion = useCallback((p: UiPendingQuestion | null | undefined, activeConversationId: string) => {
 		const decision = resolvePendingQuestion({
-			current: chatApi.current.chat.question,
+			current: chatRef.current.question,
 			source: questionSourceRef.current,
 			snapshot: p,
 			answered: answeredQuestionsRef.current,
@@ -1130,13 +1121,7 @@ export function useChat() {
 						appVersion: msg.appVersion,
 						serverVersion: msg.serverVersion,
 					});
-					dispatch({
-						type: "ready",
-						serverVersion: msg.serverVersion,
-						protocolVersion: msg.protocolVersion,
-						appVersion: msg.appVersion,
-						tabs: msg.tabs,
-					});
+					dispatch(msg);
 					// Reconnect/attach: clear answered questions cache and stale dialog so
 					// freshly started server runs don't collide on restarted question counters (e.g. q-1).
 					answeredQuestionsRef.current.clear();
@@ -1156,7 +1141,7 @@ export function useChat() {
 				case "snapshot":
 					// Snapshot is authoritative — delta sequence tracking restarts.
 					lastDeltaSeqRef.current = new Map();
-					dispatch({ type: "snapshot", state: msg.state });
+					dispatch(msg);
 					// 重连/刷新后从这里把待答问卷恢复出来（见 syncPendingQuestion）。
 					syncPendingQuestion(msg.state.pendingQuestion, msg.state.conversationId);
 					break;
@@ -1164,22 +1149,18 @@ export function useChat() {
 					// Gap detection BEFORE dispatch: if this incremental checkpoint
 					// doesn't chain onto our current rev (a message was dropped under
 					// backpressure, or we're stale), schedule one debounced full resync.
-					const cur = chatApi.current.chat.state;
+					const cur = chatRef.current.state;
 					if (!cur || cur.conversationId !== msg.conversationId || cur.rev !== msg.baseRev) scheduleResync();
-					dispatch({ type: "snapshot_delta", msg });
+					dispatch(msg);
 					syncPendingQuestion(msg.state.pendingQuestion, msg.conversationId);
 					break;
 				}
 				case "tool_delta":
 					noteDeltaSeq(msg.conversationId, msg.seq);
-					dispatch({
-						type: "tool_delta",
-						toolCallId: msg.toolCallId,
-						delta: msg.delta,
-					});
+					dispatch(msg);
 					break;
 				case "tool_status":
-					dispatch({ type: "tool_status", status: msg });
+					dispatch(msg);
 					break;
 				case "message_delta": {
 					noteDeltaSeq(msg.conversationId, msg.seq);
@@ -1199,27 +1180,12 @@ export function useChat() {
 					break;
 				}
 				case "sessions":
-					dispatch({ type: "sessions", sessions: msg.sessions });
-					break;
 				case "project_sessions":
-					dispatch({ type: "project_sessions", path: msg.path, sessions: msg.sessions });
-					break;
 				case "archived_sessions":
-					dispatch({ type: "archived_sessions", sessions: msg.sessions });
-					break;
 				case "pinned_sessions":
-					dispatch({ type: "pinned_sessions", sessions: msg.sessions });
-					break;
 				case "conversations":
-					dispatch({
-						type: "conversations",
-						conversations: msg.conversations,
-						activeId: msg.activeId,
-						elsewhere: msg.elsewhere,
-					});
-					break;
 				case "projects":
-					dispatch({ type: "projects", projects: msg.projects });
+					dispatch(msg);
 					break;
 				case "files":
 					dispatch({ type: "files", files: msg });
@@ -1416,7 +1382,7 @@ export function useChat() {
 					// 问卷被搬走/取消（手动过户到另一会话）：源页面正在展示该 id 即立即收起。
 					// 快照为 null 收不掉 live 面板（见 pending-question.ts 规则 3），必须显式撤回；
 					// 记入 answered，迟到的旧快照也不会把它复活。
-					const cur = chatApi.current.chat.question;
+					const cur = chatRef.current.question;
 					if (cur && cur.id === msg.id) {
 						answeredQuestionsRef.current.add(msg.id);
 						if (answeredQuestionsRef.current.size > 64) {
@@ -1488,11 +1454,7 @@ export function useChat() {
 					break;
 				}
 				case "terminal_output":
-					bridgeRef.current.write(
-						msg.conversationId ?? chatApi.current.chat.activeConversationId,
-						msg.terminalId,
-						msg.data,
-					);
+					bridgeRef.current.write(msg.conversationId ?? chatRef.current.activeConversationId, msg.terminalId, msg.data);
 					break;
 				case "terminal_exit":
 					dispatch({
@@ -1714,20 +1676,7 @@ export function useChat() {
 		[],
 	);
 
-	const chatApi = useRef({
-		chat,
-		send,
-		pushNotice,
-		dismissNotice,
-		terminal: {
-			create: terminalCreate,
-			close: terminalClose,
-			register: terminalRegister,
-			restart: terminalRestart,
-			select: terminalSelect,
-		},
-	});
-	chatApi.current = {
+	return {
 		chat,
 		send,
 		pushNotice,
@@ -1740,5 +1689,4 @@ export function useChat() {
 			select: terminalSelect,
 		},
 	};
-	return chatApi.current;
 }

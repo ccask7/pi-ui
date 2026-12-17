@@ -23,12 +23,11 @@ it("prunes completed calls once, leaving the previous snapshot and unrelated ent
 		{ role: "toolResult", toolCallId: "done" },
 		{ role: "bashExecution", id: "1" },
 	] as UiMessage[];
-	const next = pruneToolState(state, messages);
+	const tools = pruneToolState(new Map([["A", state]]), "A", messages);
+	const next = tools.get("A")!;
 	expect([...next.liveOutputs.keys()]).toEqual(["running"]);
 	expect([...next.toolStatuses.keys()]).toEqual(["bash-1", "running"]);
 	expect([...state.liveOutputs.keys()]).toEqual(ids);
 	expect([...state.toolStatuses.keys()]).toEqual(ids);
-	const again = pruneToolState(next, messages);
-	expect(again.liveOutputs).toBe(next.liveOutputs);
-	expect(again.toolStatuses).toBe(next.toolStatuses);
+	expect(pruneToolState(tools, "A", messages)).toBe(tools);
 });
