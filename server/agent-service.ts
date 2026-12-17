@@ -8687,7 +8687,8 @@ export class ClientSession {
 	 * pushSessions() and searchSessions() share this fridge — opening the
 	 * panel warms it, then every keystroke inside the TTL is free.
 	 */
-	private sessionInfosCache: { cwd: string; infos: SessionInfo[]; at: number } | null = null;
+	private sessionInfosCache: { key: string; infos: SessionInfo[]; at: number } | null = null;
+	private sessionReads = new Map<string, Promise<SessionInfo[]>>();
 	private static readonly SESSION_INFO_CACHE_TTL = 3000;
 
 	/** 最近项目列表缓存：pushProjects 的全量扫盘（SessionManager.listAll +
@@ -8698,14 +8699,24 @@ export class ClientSession {
 	private projectsInFlight: Promise<ProjectSummary[] | null> | null = null;
 
 	private async loadSessionInfos(cwd = this.cwd): Promise<SessionInfo[]> {
+		const root = piSessionsRoot();
+		const key = JSON.stringify([root, cwd]);
 		const now = Date.now();
 		const c = this.sessionInfosCache;
-		if (c && c.cwd === cwd && now - c.at < ClientSession.SESSION_INFO_CACHE_TTL) {
-			return c.infos;
-		}
-		const infos = await SessionManager.list(cwd, piSessionsRoot());
-		this.sessionInfosCache = { cwd, infos, at: now };
-		return infos;
+		if (c && c.key === key && now - c.at < ClientSession.SESSION_INFO_CACHE_TTL) return c.infos;
+		const reads = this.sessionReads;
+		const pending = reads.get(key);
+		if (pending) return pending;
+		const read = SessionManager.list(cwd, root)
+			.then((infos) => {
+				// A mutation during I/O retires this read. Never publish its stale list.
+				if (reads !== this.sessionReads) return this.loadSessionInfos(cwd);
+				this.sessionInfosCache = { key, infos, at: now };
+				return infos;
+			})
+			.finally(() => reads.delete(key));
+		reads.set(key, read);
+		return read;
 	}
 
 	/** Session files on disk changed (delete / new-transcript) — drop the brief
@@ -8714,6 +8725,7 @@ export class ClientSession {
 	 *  window, which would re-push the just-removed session). */
 	private invalidateSessionInfos(): void {
 		this.sessionInfosCache = null;
+		this.sessionReads = new Map();
 	}
 
 	/** Push the persisted session list to the client (client-requested). */
@@ -8728,19 +8740,7 @@ export class ClientSession {
 	async refreshProjectSessions(path: string): Promise<void> {
 		if (!path) return;
 		this.projectSessionsRequested.add(path);
-		await this.pushProjectSessions(path);
-	}
-
-	private async refreshRequestedProjectSessions(): Promise<void> {
-		await Promise.all([...this.projectSessionsRequested].map((path) => this.pushProjectSessions(path)));
-	}
-
-	private async pushProjectSessions(path: string): Promise<void> {
-		try {
-			this.emit({ type: "project_sessions", path, sessions: await this.listSessions(path) });
-		} catch {
-			this.emit({ type: "project_sessions", path, sessions: [] });
-		}
+		await this.pushSessions(path);
 	}
 
 	/** 切项目时的会话列表刷新：历史面板没打开过就不扫盘（只清缓存），打开过
@@ -8750,11 +8750,7 @@ export class ClientSession {
 		if (this.sessionsRequested) void this.refreshSessions();
 	}
 
-	private async listSessions(cwd: string): Promise<SessionSummary[]> {
-		// Sessions live in the SDK default per-project dir
-		// (<agentDir>/sessions/--<cwd>--/), the same files the pi CLI/TUI use.
-		const infos = await this.loadSessionInfos(cwd);
-
+	private listSessions(infos: SessionInfo[], archives: Set<string>, pins: Map<string, number>): SessionSummary[] {
 		// 隐藏「被 fork 掉的父会话」，历史列表只保留每条 fork 链最新的链尾会话
 		// （全文搜索 searchSessions 保留全部会话，不受此影响）。
 		const normSessionPath = (p: string) => String(p).replace(/\\/g, "/").replace(/\/$/, "").toLowerCase();
@@ -8764,32 +8760,42 @@ export class ClientSession {
 				forkedParentPaths.add(normSessionPath(info.parentSessionPath));
 			}
 		}
-		const visibleInfos =
-			forkedParentPaths.size > 0
-				? (() => {
-						const kept = infos.filter((info) => !forkedParentPaths.has(normSessionPath(info.path)));
-						return kept.length > 0 ? kept : infos;
-					})()
-				: infos;
-
-		const archivedPaths = this.sessionArchives.paths();
-		const pinnedPaths = new Set(this.sessionPins.entries().keys());
+		const leaves = forkedParentPaths.size
+			? infos.filter((s) => !forkedParentPaths.has(normSessionPath(s.path)))
+			: infos;
 		const sessions = new Map<string, SessionSummary>();
-		for (const s of visibleInfos) {
-			if (archivedPaths.has(resolve(s.path))) continue;
-			sessions.set(s.path, { ...sessionSummary(s), pinned: pinnedPaths.has(resolve(s.path)) });
+		for (const s of leaves.length ? leaves : infos) {
+			const path = resolve(s.path);
+			if (!archives.has(path)) sessions.set(s.path, { ...sessionSummary(s), pinned: pins.has(path) });
 		}
 		return [...sessions.values()].sort((a, b) => b.modified - a.modified).slice(0, 200);
 	}
 
-	private async pushSessions(): Promise<void> {
-		if (!this.sessionsRequested) return;
-		try {
-			this.emit({ type: "sessions", sessions: await this.listSessions(this.cwd) });
-		} catch {
-			this.emit({ type: "sessions", sessions: [] });
-		}
-		await this.refreshRequestedProjectSessions();
+	private async pushSessions(project?: string): Promise<void> {
+		if (!project && !this.sessionsRequested) return;
+		const cwd = this.cwd;
+		// Share metadata only within this refresh. A project can also be the active cwd.
+		const readFlags = () => ({
+			reads: this.sessionReads,
+			archives: this.sessionArchives.paths(),
+			pins: this.sessionPins.entries(),
+		});
+		let flags: ReturnType<typeof readFlags> | undefined;
+		const push = async (path: string) => {
+			let sessions: SessionSummary[] = [];
+			try {
+				const infos = await this.loadSessionInfos(path);
+				if (!flags || flags.reads !== this.sessionReads) flags = readFlags();
+				sessions = this.listSessions(infos, flags.archives, flags.pins);
+			} catch {
+				// A failed project read must not suppress the other lists.
+			}
+			if (!project && path === cwd && cwd === this.cwd) this.emit({ type: "sessions", sessions });
+			if (this.projectSessionsRequested.has(path)) this.emit({ type: "project_sessions", path, sessions });
+		};
+		if (project) return push(project);
+		await push(cwd);
+		await Promise.all([...this.projectSessionsRequested].filter((path) => path !== cwd).map(push));
 	}
 
 	/** Remove an entry from the client's recent-project list (UI state only). */
@@ -8934,6 +8940,7 @@ export class ClientSession {
 			const abs = resolve(path);
 			if (!isInsideSessionsDir(this.agentDir, abs) || this.sessionArchives.has(abs)) return;
 			this.sessionPins.set(abs, pinned);
+			this.sessionReads = new Map();
 			await Promise.all([this.refreshSessions(), this.refreshPinnedSessions()]);
 		} catch (err) {
 			this.emit({
