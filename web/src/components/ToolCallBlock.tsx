@@ -1,3 +1,4 @@
+import type { LiveOutput } from "../live-output";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -25,18 +26,6 @@ import { PRESENT_FILES_TOOL_NAME } from "../../../server/tool-manager.js";
 import { parsePresentArgs } from "../present-items";
 import { PresentedFiles } from "./PresentedFiles";
 
-export interface ToolView {
-	/** Tool result message if the tool already finished. */
-	result?: UiMessage;
-	/** Live output accumulated from tool_delta while running. */
-	liveOutput?: string;
-	/** True when the session is streaming (tool may still be running). */
-	streaming: boolean;
-	/** Set the moment tool_execution_end fires (tool_status) — the command
-	 *  exited but the model hasn't responded yet. */
-	status?: ToolStatus;
-}
-
 /** Kill just the running bash command(s) — the agent run itself continues. */
 export type KillBashHandler = () => void;
 
@@ -59,7 +48,10 @@ function toolIcon(name: string): string {
 
 export const ToolCallBlock = memo(function ToolCallBlock({
 	block,
-	view,
+	result,
+	liveOutput,
+	streaming,
+	status,
 	onKillBash,
 	wrap = true,
 	showImages = true,
@@ -68,7 +60,10 @@ export const ToolCallBlock = memo(function ToolCallBlock({
 	onUiAction,
 }: {
 	block: UiToolCallBlock;
-	view: ToolView;
+	result?: UiMessage;
+	liveOutput?: LiveOutput;
+	streaming: boolean;
+	status?: ToolStatus;
 	/** Kill the running bash command (bash cards only, while running). */
 	onKillBash?: KillBashHandler;
 	/** 设置面板「完整显示工具」开关：true（开）→ 工具始终完整展开；
@@ -99,32 +94,28 @@ export const ToolCallBlock = memo(function ToolCallBlock({
 	const shown = expanded || forceOpen;
 	const [copied, setCopied] = useState(false);
 
-	const running = !view.result && view.streaming && !view.status;
+	const running = !result && streaming && !status;
 	const isBashRunning = block.name === "bash" && running;
-	const done = view.result !== undefined;
+	const done = result !== undefined;
 	/** Command finished (tool_status fired) but the authoritative toolResult
 	 *  message hasn't landed in a snapshot yet — the model is still chewing on
 	 *  the result. */
-	const waitingModel = !view.result && !!view.status;
-	const isError = view.result?.isError ?? view.status?.isError ?? false;
+	const waitingModel = !result && !!status;
+	const isError = result?.isError ?? status?.isError ?? false;
 
-	const rawOutput = view.result
-		? view.result.content.map((b) => (b.type === "text" ? b.text : "")).join("")
-		: (view.liveOutput ?? "");
-	const output = rawOutput.replace(/…\[LIVE_OMIT:(\d+)\]…\n/, (_, n) => t("liveOutputOmitted", { n }));
 	/** 工具结果里的图片（web_shot 截图、read 读到的图……）：开关开着就在卡片里
 	 *  直接出缩略图（折叠态也可见 —— 「直接显示出来」），点击进灯箱看大图。
 	 *  只认 data: 内联图（服务端 serialize.ts 只下发这种；远端 URL 不内联展示）。 */
 	const resultImages = useMemo(() => {
 		if (!showImages) return [];
-		const content = view.result?.content ?? [];
+		const content = result?.content ?? [];
 		return content.filter(
 			(b): b is UiImageBlock =>
 				b.type === "image" &&
 				typeof (b as UiImageBlock).dataUrl === "string" &&
 				((b as UiImageBlock).dataUrl as string).startsWith("data:"),
 		);
-	}, [showImages, view.result]);
+	}, [showImages, result]);
 	const [zoomed, setZoomed] = useState<string | null>(null);
 	useEffect(() => {
 		if (!zoomed) return;
@@ -145,26 +136,32 @@ export const ToolCallBlock = memo(function ToolCallBlock({
 	// 跳到子代理对话：首选结果 details 里的 convId（服务端拼装时写入），
 	// 老快照没有 details 时从结果文本里认 sa-<8hex>（与 spawn 文案格式对应）。
 	const detailsConv =
-		isDelegate && view.result && typeof view.result.details === "object" && view.result.details !== null
-			? ((view.result.details as Record<string, unknown>).convId as string | undefined)
+		isDelegate && result && typeof result.details === "object" && result.details !== null
+			? ((result.details as Record<string, unknown>).convId as string | undefined)
 			: undefined;
-	const delegateConvId =
-		typeof detailsConv === "string" && detailsConv ? detailsConv : /sa-[0-9a-f]{8}/.exec(rawOutput)?.[0];
+	const lookupDelegate = isDelegate && done && (typeof detailsConv !== "string" || !detailsConv);
+	const rawOutput = useMemo(() => {
+		if (!shown && !lookupDelegate) return "";
+		return result ? result.content.map((b) => (b.type === "text" ? b.text : "")).join("") : (liveOutput?.text ?? "");
+	}, [shown, lookupDelegate, result, liveOutput]);
+	const delegateConvId = lookupDelegate ? /sa-[0-9a-f]{8}/.exec(rawOutput)?.[0] : detailsConv;
+	const output =
+		shown && !result && liveOutput?.omitted ? t("liveOutputOmitted", { n: liveOutput.omitted }) + rawOutput : rawOutput;
 
 	// 记录工具执行耗时：
-	// 1. 优先取 view.result?.durationMs（若服务端在 toolResult 消息上附带了耗时）
-	// 2. 其次取 view.status?.durationMs（流式阶段 tool_status 事件带回的实时耗时）
+	// 1. 优先取 result?.durationMs（若服务端在 toolResult 消息上附带了耗时）
+	// 2. 其次取 status?.durationMs（流式阶段 tool_status 事件带回的实时耗时）
 	// 3. 用 ref 缓存曾经捕获到的 durationMs，确保 status 被 prune 或状态切到 done 后耗时不丢失
 	const durationMsRef = useRef<number | undefined>(undefined);
-	if (view.status?.durationMs !== undefined) {
-		durationMsRef.current = view.status.durationMs;
+	if (status?.durationMs !== undefined) {
+		durationMsRef.current = status.durationMs;
 	}
-	const resultDuration = (view.result as unknown as { durationMs?: number } | undefined)?.durationMs;
+	const resultDuration = (result as unknown as { durationMs?: number } | undefined)?.durationMs;
 	if (typeof resultDuration === "number") {
 		durationMsRef.current = resultDuration;
 	}
 	const durationMs =
-		typeof resultDuration === "number" ? resultDuration : (view.status?.durationMs ?? durationMsRef.current);
+		typeof resultDuration === "number" ? resultDuration : (status?.durationMs ?? durationMsRef.current);
 
 	const statusClass = isError ? "err" : done ? "ok" : running || waitingModel ? "run" : "idle";
 	let statusLabel = isError
@@ -181,7 +178,7 @@ export const ToolCallBlock = memo(function ToolCallBlock({
 
 	// tool_status doesn't carry the exit code for successful bash runs (only
 	// failures embed "exited with code N" in the error text); show it when known.
-	const exitHint = waitingModel && view.status?.exitCode !== undefined ? `exit ${view.status.exitCode}` : "";
+	const exitHint = waitingModel && status?.exitCode !== undefined ? `exit ${status.exitCode}` : "";
 
 	// 卡头右侧提示：任何工具都从参数里安全取路径/超时（AI 填错也只是不显示，见
 	// tool-args.ts）；bash 类的命令行给正文的终端行，折叠时卡头跟一小段预览。
@@ -380,9 +377,9 @@ export const ToolCallBlock = memo(function ToolCallBlock({
 					{isPresent && presentArgs ? (
 						<PresentedFiles
 							args={presentArgs}
-							details={view.result?.details}
-							toolCallId={view.result?.toolCallId ?? block.id}
-							resultTimestamp={view.result?.timestamp}
+							details={result?.details}
+							toolCallId={result?.toolCallId ?? block.id}
+							resultTimestamp={result?.timestamp}
 						/>
 					) : isDelegate ? (
 						<DelegateBrief args={delegateArgs} />

@@ -37,6 +37,7 @@ import type {
 	UiToolApproval,
 } from "./types";
 
+import { appendLiveOutput, pruneToolState, type LiveOutput } from "./live-output";
 import { applyMessageDelta, type MessageDeltaMsg } from "./message-delta";
 import { resolvePendingQuestion, type QuestionSource } from "./pending-question";
 import { setAppGlobals, setAppSend } from "./app-globals";
@@ -94,7 +95,7 @@ export interface ChatState {
 	/** Latest host server CPU and memory usage from heartbeat. */
 	hostMetrics: UiHostMetrics | null;
 	/** Live tool output accumulated from tool_delta messages, keyed by toolCallId. */
-	liveOutputs: Map<string, { toolName: string; text: string }>;
+	liveOutputs: Map<string, LiveOutput>;
 	/**
 	 * Tools that FINISHED executing (tool_status from tool_execution_end), keyed
 	 * by toolCallId. Lets the card show "done · waiting for the model" even
@@ -308,7 +309,7 @@ type Action =
 	| { type: "snapshot"; state: UiState }
 	| { type: "snapshot_delta"; msg: Extract<ServerMessage, { type: "snapshot_delta" }> }
 	| { type: "protocol_mismatch" }
-	| { type: "tool_delta"; toolCallId: string; toolName: string; delta: string }
+	| { type: "tool_delta"; toolCallId: string; delta: string }
 	| { type: "message_delta"; msg: MessageDeltaMsg }
 	| { type: "tool_status"; status: ToolStatus }
 	| { type: "notice"; notice: Notice }
@@ -467,11 +468,7 @@ type Action =
 	| { type: "permission_presets"; options: PermissionOption[]; defaultPreset: string }
 	| { type: "host_metrics"; metrics: UiHostMetrics };
 
-const MAX_LIVE_OUTPUT = 200_000;
 const MAX_TERM_BUFFER = 200_000;
-/** Marker for truncated live output (was "…[前 N 字符已省略]…" / "…[N chars omitted above]…").
- *  ToolCallBlock maps it through the liveOutputOmitted i18n key so only one language shows. */
-const LIVE_OMIT_MARK = "LIVE_OMIT";
 
 /** Initial (inactive) goal status before the server pushes the first one. */
 const DEFAULT_GOAL: GoalStatus = {
@@ -565,46 +562,6 @@ function makeTerminalBridge() {
 	};
 }
 
-function pruneLiveOutputs(
-	live: Map<string, { toolName: string; text: string }>,
-	state: UiState,
-): Map<string, { toolName: string; text: string }> {
-	if (live.size === 0) return live;
-	const completed = new Set<string>();
-	for (const m of state.messages) {
-		if (m.role === "toolResult" && m.toolCallId) completed.add(m.toolCallId);
-		// bashExecution transcript messages supersede live bash deltas
-		if (m.role === "bashExecution") completed.add(`bash-${m.id}`);
-	}
-	let changed = false;
-	for (const id of live.keys()) {
-		if (completed.has(id)) {
-			live.delete(id);
-			changed = true;
-		}
-	}
-	return changed ? new Map(live) : live;
-}
-
-/** Drop tool_status entries once the authoritative toolResult message lands.
- *  Builds the landed-id Set once (O(messages)) instead of scanning all
- *  messages per status entry (was O(statuses × messages) every snapshot). */
-function pruneToolStatuses(statuses: Map<string, ToolStatus>, state: UiState): Map<string, ToolStatus> {
-	if (statuses.size === 0) return statuses;
-	const landed = new Set<string>();
-	for (const m of state.messages) {
-		if (m.role === "toolResult" && m.toolCallId) landed.add(m.toolCallId);
-	}
-	let changed = false;
-	for (const id of statuses.keys()) {
-		if (landed.has(id)) {
-			statuses.delete(id);
-			changed = true;
-		}
-	}
-	return changed ? new Map(statuses) : statuses;
-}
-
 function reducer(state: ChatState, action: Action): ChatState {
 	switch (action.type) {
 		case "status":
@@ -641,8 +598,7 @@ function reducer(state: ChatState, action: Action): ChatState {
 				state: action.state,
 				approval: action.state.pendingApproval ?? null,
 				activeConversationId: action.state.conversationId,
-				liveOutputs: pruneLiveOutputs(state.liveOutputs, action.state),
-				toolStatuses: pruneToolStatuses(state.toolStatuses, action.state),
+				...pruneToolState(state, action.state.messages),
 			};
 		case "snapshot_delta": {
 			// Incremental checkpoint from the server. Apply ONLY when it chains
@@ -665,29 +621,14 @@ function reducer(state: ChatState, action: Action): ChatState {
 				state: merged,
 				approval: merged.pendingApproval !== undefined ? (merged.pendingApproval ?? null) : state.approval,
 				activeConversationId: merged.conversationId,
-				liveOutputs: pruneLiveOutputs(state.liveOutputs, merged),
-				toolStatuses: pruneToolStatuses(state.toolStatuses, merged),
+				...pruneToolState(state, merged.messages),
 			};
 		}
 		case "tool_approval":
 			return { ...state, approval: action.approval };
 		case "tool_delta": {
-			const prev = state.liveOutputs.get(action.toolCallId);
-			// Keep the TAIL when over the cap (not the head): for a long-running
-			// tool what matters is the LATEST output — keeping the head would show
-			// only the earliest 200K chars and freeze visually while the tool is
-			// still streaming. The terminal-bridge buffer below already keeps the
-			// newest data; this unifies the semantics.
-			const text = (prev?.text ?? "") + action.delta;
-			const capped =
-				text.length > MAX_LIVE_OUTPUT
-					? `…[${LIVE_OMIT_MARK}:${text.length - MAX_LIVE_OUTPUT}]…\n` + text.slice(text.length - MAX_LIVE_OUTPUT)
-					: text;
 			const liveOutputs = new Map(state.liveOutputs);
-			liveOutputs.set(action.toolCallId, {
-				toolName: action.toolName,
-				text: capped,
-			});
+			liveOutputs.set(action.toolCallId, appendLiveOutput(liveOutputs.get(action.toolCallId), action.delta));
 			return { ...state, liveOutputs };
 		}
 		case "message_delta": {
@@ -1234,7 +1175,6 @@ export function useChat() {
 					dispatch({
 						type: "tool_delta",
 						toolCallId: msg.toolCallId,
-						toolName: msg.toolName,
 						delta: msg.delta,
 					});
 					break;

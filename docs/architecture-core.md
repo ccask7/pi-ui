@@ -23,6 +23,8 @@
 
 也带 `conversationId` + `seq`，与 message_delta 共享同一每对话单调序列（`conv.deltaSeq`）；前端按对话 Map 追踪 seq，仅活动对话缺口触发重同步（后台对话切回时 snapshot 收敛）。
 
+前端按工具调用 ID 保留最新 200,000 个 UTF-16 代码单元，累计省略量独立存储，展开时才生成本地化提示。工具结果到达后清理对应增量和状态。跨助手消息的工具调用由本轮工作记录统一展示。
+
 ### 协议版本协商
 
 `hello` 可带 `protocolVersion`，`ready` 回带服务端版本；前端比对不一致时显示持久刷新横幅（应用原地更新后「界面新的/WS 旧的」混跑防护）。常量在 server/ 与 web/ 各一份 protocol-version.ts，`check:protocol` 校验两份一致——改协议时必须同步 bump。

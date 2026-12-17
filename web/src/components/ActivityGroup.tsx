@@ -1,24 +1,12 @@
+import { asToolCall, asThinking } from "../activity-turns";
+import type { LiveOutput } from "../live-output";
 import { memo, useEffect, useRef, useState } from "react";
 import { FiCheck, FiChevronDown, FiChevronRight, FiLoader, FiX } from "react-icons/fi";
-import type { ToolStatus, UiContentBlock, UiMessage, UiThinkingBlock, UiToolCallBlock } from "../types";
+import type { ToolStatus, UiContentBlock, UiMessage } from "../types";
 import { useT } from "../i18n";
 import type { UiSlotEntry } from "../ui-slots";
 import { ThinkingBlock } from "./ThinkingBlock";
-import { ToolCallBlock, type ToolView } from "./ToolCallBlock";
-
-function asThinking(block: UiContentBlock): UiThinkingBlock | null {
-	return block.type === "thinking" && typeof (block as UiThinkingBlock).thinking === "string"
-		? (block as UiThinkingBlock)
-		: null;
-}
-
-function asToolCall(block: UiContentBlock): UiToolCallBlock | null {
-	return block.type === "toolCall" &&
-		typeof (block as UiToolCallBlock).id === "string" &&
-		typeof (block as UiToolCallBlock).name === "string"
-		? (block as UiToolCallBlock)
-		: null;
-}
+import { ToolCallBlock } from "./ToolCallBlock";
 
 /** Codex 风格的短耗时：汇总行只承担定位，不展示拥挤的长文本。 */
 export function formatActivityDuration(seconds: number): string {
@@ -36,7 +24,7 @@ interface ActivityGroupProps {
 	blocks: UiContentBlock[];
 	startedAt: number;
 	toolResults: ReadonlyMap<string, UiMessage>;
-	liveOutputs: ReadonlyMap<string, { toolName: string; text: string }>;
+	liveOutputs: ReadonlyMap<string, LiveOutput>;
 	toolStatuses: ReadonlyMap<string, ToolStatus>;
 	streaming: boolean;
 	onKillBash?: () => void;
@@ -129,19 +117,14 @@ export const ActivityGroup = memo(function ActivityGroup({
 						}
 						const tool = asToolCall(block);
 						if (!tool) return null;
-						const result = toolResults.get(tool.id);
-						const live = liveOutputs.get(tool.id);
-						const view: ToolView = {
-							result,
-							liveOutput: live?.text,
-							streaming,
-							status: toolStatuses.get(tool.id),
-						};
 						return (
 							<ToolCallBlock
 								key={tool.id}
 								block={tool}
-								view={view}
+								result={toolResults.get(tool.id)}
+								liveOutput={liveOutputs.get(tool.id)}
+								streaming={streaming}
+								status={toolStatuses.get(tool.id)}
 								onKillBash={onKillBash}
 								wrap={toolsWrap}
 								showImages={toolImages ?? true}

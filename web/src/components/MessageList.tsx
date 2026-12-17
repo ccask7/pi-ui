@@ -1,3 +1,4 @@
+import type { LiveOutput } from "../live-output";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 
@@ -17,13 +18,13 @@ import { renderSlotToolbar } from "../slot-toolbar";
 import { useT } from "../i18n";
 import { isExportableMessage, setExportMessageCatalog, useExportImage } from "../export-image-state";
 import { SaveImageDialog } from "./SaveImageDialog";
-import { collectTurnActivities } from "../activity-turns";
+import { asToolCall, collectTurnActivities } from "../activity-turns";
 import { computeMessageWindowStart, ensureMessageInWindow, extendMessageWindowStart } from "../message-window";
 import { reconcileStreamingMessage } from "../stream-reconcile";
 
 /** Stable shared empty map — passing this (instead of a fresh Map) lets
  *  React.memo skip messages that have no live tool output to show. */
-const EMPTY_LIVE = new Map<string, { toolName: string; text: string }>();
+const EMPTY_LIVE = new Map<string, LiveOutput>();
 
 /** Grace window after a programmatic scroll during which onScroll ignores
  *  negative scrollTop jumps from our own snap() re-asserts.
@@ -127,10 +128,6 @@ function CompactionBanner({ compaction }: { compaction: NonNullable<UiState["com
 	);
 }
 
-function hasToolCall(m: UiMessage): boolean {
-	return m.content.some((b) => b.type === "toolCall");
-}
-
 interface MessageListProps {
 	/** 消息工具条条目（message.actions 槽位：内置 + 插件的最终结果）。 */
 	uiMessageActions?: import("../ui-slots").UiSlotEntry[];
@@ -143,7 +140,7 @@ interface MessageListProps {
 	/** 条目的动作分发（view 切视图 / action 交给插件）。 */
 	onUiAction?: (item: import("../ui-slots").UiSlotEntry) => void;
 	state: UiState;
-	liveOutputs: ReadonlyMap<string, { toolName: string; text: string }>;
+	liveOutputs: ReadonlyMap<string, LiveOutput>;
 	toolStatuses: ReadonlyMap<string, ToolStatus>;
 	/** Edit-and-re-ask handler (forwarded to user message bubbles). */
 	onEdit?: (messageId: string, text: string, attachments?: PromptAttachment[]) => void;
@@ -857,6 +854,14 @@ export function MessageList({
 					) {
 						return null;
 					}
+					// A turn can display tools from several assistant messages on one owner.
+					const blocks = turn ? (turn.ownerId === m.id ? turn.blocks : undefined) : m.content;
+					const hasLive =
+						liveOutputs.size > 0 &&
+						blocks?.some((block) => {
+							const tool = asToolCall(block);
+							return tool && liveOutputs.has(tool.id);
+						});
 					const qIdx = m.role === "user" ? qnIndex.get(m.id) : undefined;
 					return (
 						<div key={m.id} data-lazy-id={m.id}>
@@ -872,11 +877,11 @@ export function MessageList({
 									qnActive={qIdx !== undefined ? qIdx === activeIdx : undefined}
 									onJump={jumpTo}
 									toolResults={toolResults}
-									liveOutputs={hasToolCall(m) || turn?.ownerId === m.id ? liveOutputs : EMPTY_LIVE}
+									liveOutputs={hasLive ? liveOutputs : EMPTY_LIVE}
 									toolStatuses={toolStatuses}
 									streaming={state.isStreaming || isLive}
 									onKillBash={onKillBash}
-									onRetry={m.id === lastId ? onRetry : undefined}
+									onRetry={m.id === lastId && m.errorMessage ? onRetry : undefined}
 									toolsWrap={toolsWrap}
 									toolImages={toolImages}
 									thinkingWrap={thinkingWrap}

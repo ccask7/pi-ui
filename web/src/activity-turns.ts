@@ -1,4 +1,18 @@
-import type { UiContentBlock, UiMessage } from "./types";
+import type { UiContentBlock, UiMessage, UiThinkingBlock, UiToolCallBlock } from "./types";
+
+export function asThinking(block: UiContentBlock): UiThinkingBlock | null {
+	return block.type === "thinking" && typeof (block as UiThinkingBlock).thinking === "string"
+		? (block as UiThinkingBlock)
+		: null;
+}
+
+export function asToolCall(block: UiContentBlock): UiToolCallBlock | null {
+	return block.type === "toolCall" &&
+		typeof (block as UiToolCallBlock).id === "string" &&
+		typeof (block as UiToolCallBlock).name === "string"
+		? (block as UiToolCallBlock)
+		: null;
+}
 
 export interface TurnActivity {
 	/** 同一轮所有助手消息中的思考与工具调用，保持原始顺序。 */

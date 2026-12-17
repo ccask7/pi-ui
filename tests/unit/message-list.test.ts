@@ -4,7 +4,8 @@ import { createRoot } from "react-dom/client";
 import { expect, it, onTestFinished, vi } from "vitest";
 import { MessageList } from "../../web/src/components/MessageList.js";
 import { LanguageProvider } from "../../web/src/i18n.js";
-import type { UiMessage, UiState } from "../../web/src/types.js";
+import type { LiveOutput } from "../../web/src/live-output.js";
+import type { ToolStatus, UiMessage, UiState } from "../../web/src/types.js";
 
 function message(id: string, role: string): UiMessage {
 	return { id, role, content: [{ type: "text", text: id }] };
@@ -22,10 +23,12 @@ function mountList() {
 		vi.unstubAllGlobals();
 	});
 	const onRetry = vi.fn();
+	const toolStatuses = new Map<string, ToolStatus>();
 	const render = (
 		messages: UiMessage[],
 		streamingMessage: UiMessage | null = null,
 		isStreaming = !!streamingMessage,
+		liveOutputs = new Map<string, LiveOutput>(),
 	) => {
 		const state: Partial<UiState> = {
 			messages,
@@ -41,8 +44,9 @@ function mountList() {
 					createElement(MessageList, {
 						state: state as UiState,
 						onRetry,
-						liveOutputs: new Map(),
-						toolStatuses: new Map(),
+						liveOutputs,
+						toolStatuses,
+						toolsWrap: false,
 					}),
 				),
 			),
@@ -50,6 +54,71 @@ function mountList() {
 	};
 	return { box, render, onRetry };
 }
+
+it("同轮后续工具的增量跟随工作记录，折叠再展开取最新值，定稿替换省略提示", () => {
+	const { box, render } = mountList();
+	const messages: UiMessage[] = [
+		message("user", "user"),
+		{ id: "owner", role: "assistant", content: [{ type: "thinking", thinking: "first" }] },
+		{ id: "later", role: "assistant", content: [{ type: "toolCall", name: "bash", id: "t", argumentsText: "{}" }] },
+	];
+	const update = (text: string) => render(messages, null, true, new Map([["t", { text, omitted: 3000 }]]));
+	const click = (selector: string) => act(() => box.querySelector<HTMLButtonElement>(selector)!.click());
+	const output = () => box.querySelector(".toolcall-output pre")?.textContent;
+	update("before");
+	click(".activity-head");
+	expect(output()).toBeUndefined();
+	click(".toolcall-head");
+	expect(output()).toMatch(/3000.*\nbefore$/);
+	click(".toolcall-head");
+	update("after");
+	expect(output()).toBeUndefined();
+	click(".toolcall-head");
+	expect(output()).toMatch(/3000.*\nafter$/);
+	const literal = "…[LIVE_OMIT:12]…\nfinal";
+	render([...messages, { id: "r", role: "toolResult", toolCallId: "t", content: [{ type: "text", text: literal }] }]);
+	expect(output()).toBe(literal);
+});
+
+it("折叠时保留旧子代理跳转和缩略图，普通工具展开后才读取正文", () => {
+	const { box, render } = mountList();
+	const text = vi.fn(() => "large result");
+	render([
+		{
+			id: "a",
+			role: "assistant",
+			content: [
+				{ type: "toolCall", name: "delegate_task", id: "sub", argumentsText: "{}" },
+				{ type: "toolCall", name: "read", id: "read", argumentsText: "{}" },
+			],
+		},
+		{ id: "r1", role: "toolResult", toolCallId: "sub", content: [{ type: "text", text: "old sa-12345678" }] },
+		{
+			id: "r2",
+			role: "toolResult",
+			toolCallId: "read",
+			content: [
+				{
+					type: "text",
+					get text() {
+						return text();
+					},
+				},
+				{ type: "image", dataUrl: "data:image/png;base64,YQ==" },
+			],
+		},
+	]);
+	act(() => box.querySelector<HTMLButtonElement>(".activity-head")!.click());
+	expect(box.querySelector(".toolcall-image")).not.toBeNull();
+	const jump = vi.fn();
+	window.addEventListener("ccui:switch-conversation", jump, { once: true });
+	onTestFinished(() => window.removeEventListener("ccui:switch-conversation", jump));
+	box.querySelector<HTMLButtonElement>(".toolcall-open")!.click();
+	expect(jump).toHaveBeenCalledWith(expect.objectContaining({ detail: "sa-12345678" }));
+	expect(text).not.toHaveBeenCalled();
+	act(() => box.querySelectorAll<HTMLButtonElement>(".toolcall-head")[1].click());
+	expect(box.querySelector(".toolcall-output pre")?.textContent).toBe("large result");
+});
 
 it("分页窗口在追加和定稿时保持起点，锚点失效时回落到最近一页", () => {
 	const { box, render } = mountList();

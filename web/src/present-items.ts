@@ -247,7 +247,7 @@ export function shouldAutoOpenPresent(o: {
 	return age >= 0 && age <= o.maxAgeMs;
 }
 
-/** 工具结果消息（ToolCallBlock 的 view.result）→ details，类型收窄集中在这里。 */
+/** 工具结果消息（ToolCallBlock 的 result）→ details，类型收窄集中在这里。 */
 export function presentResultDetails(result: UiMessage | undefined): unknown {
 	return result?.details;
 }

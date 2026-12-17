@@ -1,3 +1,4 @@
+import type { LiveOutput } from "../live-output";
 import { memo, useRef, useState, type ReactNode } from "react";
 import {
 	FiArchive,
@@ -24,15 +25,13 @@ import type {
 	UiImageBlock,
 	UiMessage,
 	UiTextBlock,
-	UiThinkingBlock,
-	UiToolCallBlock,
 } from "../types";
 import { Markdown, PluginWidgetBlock } from "./Markdown";
 import { StreamMarkdown } from "./StreamMarkdown";
 import { ThinkingBlock } from "./ThinkingBlock";
-import { ToolCallBlock, type ToolView } from "./ToolCallBlock";
+import { ToolCallBlock } from "./ToolCallBlock";
 import { ActivityGroup } from "./ActivityGroup";
-import { isStageAssistantMessage, type TurnActivity } from "../activity-turns";
+import { asThinking, asToolCall, isStageAssistantMessage, type TurnActivity } from "../activity-turns";
 import { useT, type Translate } from "../i18n";
 import { parseSkillBlock, type SkillBlock } from "../skill-block";
 import { isRasterImage, fileToProcessedImage } from "../image-paste";
@@ -55,20 +54,6 @@ const MAX_EDIT_UPLOAD_BYTES = 20 * 1024 * 1024;
 
 export function asText(block: UiContentBlock): UiTextBlock | null {
 	return block.type === "text" && typeof (block as UiTextBlock).text === "string" ? (block as UiTextBlock) : null;
-}
-
-export function asThinking(block: UiContentBlock): UiThinkingBlock | null {
-	return block.type === "thinking" && typeof (block as UiThinkingBlock).thinking === "string"
-		? (block as UiThinkingBlock)
-		: null;
-}
-
-export function asToolCall(block: UiContentBlock): UiToolCallBlock | null {
-	return block.type === "toolCall" &&
-		typeof (block as UiToolCallBlock).id === "string" &&
-		typeof (block as UiToolCallBlock).name === "string"
-		? (block as UiToolCallBlock)
-		: null;
 }
 
 export function asImage(block: UiContentBlock): UiImageBlock | null {
@@ -146,7 +131,7 @@ interface MessageProps {
 	turnActivity?: TurnActivity;
 	/** toolResult messages by toolCallId (precomputed in MessageList, memoized). */
 	toolResults: ReadonlyMap<string, UiMessage>;
-	liveOutputs: ReadonlyMap<string, { toolName: string; text: string }>;
+	liveOutputs: ReadonlyMap<string, LiveOutput>;
 	/** tool_status entries (tool_execution_end) by toolCallId. */
 	toolStatuses: ReadonlyMap<string, ToolStatus>;
 	streaming: boolean;
@@ -653,21 +638,18 @@ export const Message = memo(function Message({
 
 	/** 一次用户回合只保留一个过程收纳；自然语言文本仍按原顺序独立显示。 */
 	const renderContent = (skipText = false): ReactNode[] => {
-		const ownActivity =
-			message.role === "assistant" ? message.content.filter((block) => asThinking(block) || asToolCall(block)) : [];
-		const activity = turnActivity?.blocks ?? ownActivity;
 		const ownsActivity = !turnActivity || turnActivity.ownerId === message.id;
 		let activityInserted = false;
 		const nodes: ReactNode[] = [];
 		message.content.forEach((block, i) => {
 			if (skipText && block.type === "text") return;
-			if (ownActivity.length > 0 && (asThinking(block) || asToolCall(block))) {
+			if (message.role === "assistant" && (asThinking(block) || asToolCall(block))) {
 				if (activityInserted || !ownsActivity) return;
 				activityInserted = true;
 				nodes.push(
 					<ActivityGroup
 						key={`${turnActivity?.ownerId ?? message.id}-activity`}
-						blocks={activity}
+						blocks={turnActivity?.blocks ?? message.content.filter((b) => asThinking(b) || asToolCall(b))}
 						startedAt={turnActivity?.startedAt ?? message.timestamp ?? Date.now()}
 						toolResults={toolResults}
 						liveOutputs={liveOutputs}
@@ -1238,7 +1220,7 @@ function Block({
 }: {
 	block: UiContentBlock;
 	toolResults: ReadonlyMap<string, UiMessage>;
-	liveOutputs: ReadonlyMap<string, { toolName: string; text: string }>;
+	liveOutputs: ReadonlyMap<string, LiveOutput>;
 	toolStatuses: ReadonlyMap<string, ToolStatus>;
 	streaming: boolean;
 	isLast: boolean;
@@ -1327,18 +1309,13 @@ function Block({
 
 	const toolCall = asToolCall(block);
 	if (toolCall) {
-		const result = toolResults.get(toolCall.id);
-		const live = liveOutputs.get(toolCall.id);
-		const view: ToolView = {
-			result,
-			liveOutput: live?.text,
-			streaming,
-			status: toolStatuses.get(toolCall.id),
-		};
 		return (
 			<ToolCallBlock
 				block={toolCall}
-				view={view}
+				result={toolResults.get(toolCall.id)}
+				liveOutput={liveOutputs.get(toolCall.id)}
+				streaming={streaming}
+				status={toolStatuses.get(toolCall.id)}
 				onKillBash={onKillBash}
 				wrap={toolsWrap}
 				showImages={toolImages ?? true}
