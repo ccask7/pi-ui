@@ -114,7 +114,7 @@ const waitForPort = async (port, timeout = 15000) => {
 	const started = Date.now();
 	while (Date.now() - started < timeout) {
 		try {
-			const response = await fetch(`http://127.0.0.1:${port}/health`);
+			const response = await fetch(`http://127.0.0.1:${port}/api/health`);
 			if (response.ok) return;
 		} catch {
 			/* starting */

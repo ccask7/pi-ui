@@ -117,7 +117,7 @@ const waitForPort = async (port, timeout = 15000) => {
 	const started = Date.now();
 	while (Date.now() - started < timeout) {
 		try {
-			const response = await fetch(`http://127.0.0.1:${port}/health`);
+			const response = await fetch(`http://127.0.0.1:${port}/api/health`);
 			if (response.ok) return;
 		} catch {
 			/* starting */
@@ -246,6 +246,7 @@ try {
 	);
 	check("finished active conversation stays listed", Boolean(client.row(firstConvId)));
 	check("messageCount counts user + assistant", (client.row(firstConvId)?.messageCount ?? 0) >= 2);
+	const firstFile = client.state.sessionFile;
 
 	// 4. 当前对话那一行的 ✕（dismiss_conversation）真的能移出：让出 active 后释放
 	client.send({ type: "dismiss_conversation", id: firstConvId });
@@ -288,12 +289,23 @@ try {
 	);
 	check("switching back keeps the conversation in the list", Boolean(client.row(backgroundId)));
 
-	// 7. 只是切回看过、没有继续发问，再切走时自动关闭标签。
+	// 7. 本次打开期间发过消息的对话，切回看过再切走仍然保留。
 	client.send({ type: "new_chat" });
 	await client.waitForState((state) => state.conversationId !== backgroundId);
-	await client.waitFor(() => !client.row(backgroundId), "uncontinued open tab to close after switching away");
-	check("uncontinued conversation closes after switching away without a new prompt", !client.row(backgroundId));
+	await client.waitFor(() => client.activeId === client.state.conversationId, "new active conversation");
+	check("switching away again retains a previously prompted conversation", Boolean(client.row(backgroundId)));
 	check("the new blank chat is still not listed", !client.row(client.state.conversationId));
+
+	// 8. 只从历史重新打开、未发新消息的对话才会自动关闭。
+	if (!firstFile) throw new Error("missing saved session");
+	client.send({ type: "switch_session", path: firstFile });
+	await client.waitForState((state) => state.sessionFile === firstFile);
+	const reopened = client.state.conversationId;
+	await client.waitFor(() => Boolean(client.row(reopened)), "restored history row");
+	client.send({ type: "new_chat" });
+	await client.waitForState((state) => state.conversationId !== reopened);
+	await client.waitFor(() => !client.row(reopened), "uncontinued history tab to close after switching away");
+	check("uncontinued history closes without affecting the prompted tab", Boolean(client.row(backgroundId)));
 } catch (error) {
 	console.error(`✗ ${error.message}`);
 	process.exitCode = 1;
