@@ -27,6 +27,8 @@ import type {
 	UiTextBlock,
 } from "../types";
 import { Markdown, PluginWidgetBlock } from "./Markdown";
+import { openFilePreview } from "../file-preview-bridge";
+import { localFileLink } from "../local-file-link";
 import { StreamMarkdown } from "./StreamMarkdown";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCallBlock } from "./ToolCallBlock";
@@ -926,6 +928,15 @@ function AttachmentCard({ message, forceOpen = false }: { message: UiMessage; fo
 	const isBridged = details.mode === "bridged";
 	const isPage = details.mode === "page";
 	const isConversation = details.mode === "conversation";
+	const target =
+		details.path && !isFolder && !isPage && !isConversation
+			? localFileLink("pi-file://" + encodeURIComponent(details.path))
+			: null;
+	const preview = () => {
+		if (target) openFilePreview({ ...target, line: details.startLine });
+	};
+	const openReference = isReference && target;
+	const activate = () => (openReference ? preview() : setOpen((v) => forceOpen || !v));
 
 	const text = message.content
 		.filter((b): b is { type: "text"; text: string } => b.type === "text")
@@ -944,14 +955,14 @@ function AttachmentCard({ message, forceOpen = false }: { message: UiMessage; fo
 				className="chead attachcard-head"
 				role="button"
 				tabIndex={0}
-				aria-expanded={shown}
-				title={shown ? t("collapseMsg") : t("expandMsg")}
-				onClick={() => setOpen((v) => (forceOpen ? true : !v))}
+				aria-expanded={openReference ? undefined : shown}
+				title={openReference ? t("previewFile") : shown ? t("collapseMsg") : t("expandMsg")}
+				onClick={activate}
 				onKeyDown={(e) => {
 					if (e.target !== e.currentTarget) return;
 					if (e.key === "Enter" || e.key === " ") {
 						e.preventDefault();
-						setOpen((v) => (forceOpen ? true : !v));
+						activate();
 					}
 				}}
 			>
@@ -967,6 +978,20 @@ function AttachmentCard({ message, forceOpen = false }: { message: UiMessage; fo
 						<a className="attachcard-path attachcard-link" href={details.path} target="_blank" rel="noreferrer">
 							{details.path}
 						</a>
+					) : openReference ? (
+						<span className="attachcard-path attachcard-link">{details.path}</span>
+					) : target ? (
+						<button
+							type="button"
+							className="attachcard-path attachcard-link"
+							title={target.path}
+							onClick={(e) => {
+								e.stopPropagation();
+								preview();
+							}}
+						>
+							{details.path}
+						</button>
 					) : (
 						<span className="attachcard-path">{details.path}</span>
 					))}

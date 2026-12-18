@@ -305,7 +305,7 @@ export function App() {
 		previewOpenRef.current = previewFile !== null;
 		pluginFileOpenRef.current = pluginFile;
 	}, [previewFile, pluginFile]);
-	const openFile = useCallback((path: string, name: string) => {
+	const openFile = useCallback((path: string, name: string, line?: number) => {
 		const entry = findFileHandler(name);
 		if (entry) {
 			setPreviewFile(null);
@@ -313,11 +313,11 @@ export function App() {
 			return;
 		}
 		setPluginFile(null);
-		setPreviewFile({ path, name });
+		setPreviewFile({ path, name, line });
 	}, []);
 	useEffect(() => {
 		registerFilePreviewHost({
-			open: (f) => openFile(f.path, f.name),
+			open: (f) => openFile(f.path, f.name, f.line),
 			isOpen: () => previewOpenRef.current || pluginFileOpenRef.current !== null,
 		});
 		return () => registerFilePreviewHost(null);

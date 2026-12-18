@@ -28,6 +28,7 @@ import { appSend } from "../app-globals";
 const MAX_PREVIEW_LINES = 5000;
 
 export interface PreviewFile {
+	line?: number;
 	path: string;
 	name: string;
 }
@@ -96,12 +97,12 @@ export function FilePreview({
 		setSel(null);
 		setEditing(false);
 		setDraft("");
-		setMarkdownPreview(true);
-		setHtmlPreview(true);
+		setMarkdownPreview(!file.line);
+		setHtmlPreview(!file.line);
 		setAllowJs(false);
 		editViewRef.current = false;
 		appSend({ type: "read_file", path: file.path });
-	}, [file.path]);
+	}, [file.path, file.line]);
 
 	// Accept responses only for the file currently shown (stale responses for
 	// previously previewed files are ignored).
@@ -111,7 +112,7 @@ export function FilePreview({
 			if (!editing) setDraft(content.text);
 			setLoading(false);
 		}
-	}, [content, editing, file.path]);
+	}, [content, editing, file.path, file.line]);
 
 	// Escape closes; Ctrl/Cmd+A selects everything in the preview.
 	useEffect(() => {
@@ -157,6 +158,14 @@ export function FilePreview({
 		return parts.slice(0, MAX_PREVIEW_LINES);
 	}, [loaded]);
 
+	const jumpRef = useRef<HTMLDivElement>(null);
+	useEffect(() => {
+		const line = file.line;
+		if (!line || loaded?.path !== file.path || line > lines.length || !jumpRef.current) return;
+		anchorRef.current = line;
+		setSel({ start: line, end: line });
+		jumpRef.current.scrollIntoView?.({ block: "center" });
+	}, [file.line, file.path, loaded?.path, lines.length]);
 	const lineCount = loaded?.lines ?? 0;
 	const truncatedLines = lineCount > MAX_PREVIEW_LINES;
 
@@ -513,6 +522,7 @@ export function FilePreview({
 							return (
 								<div
 									key={n}
+									ref={n === file.line ? jumpRef : undefined}
 									className={`fp-line ${active ? "sel" : ""}`}
 									onMouseDown={(e) => {
 										if (e.button !== 0) return;

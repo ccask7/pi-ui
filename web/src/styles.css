@@ -2633,6 +2633,12 @@ button.session-item.elsewhere-item.confirm {
 	text-decoration: none;
 	max-width: 60%;
 }
+button.attachcard-link {
+	background: transparent;
+	border: 0;
+	padding: 0;
+	cursor: pointer;
+}
 .attachcard-link:hover {
 	text-decoration: underline;
 }

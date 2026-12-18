@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { JSX } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
+import { localFileLink, quoteWindowsLinks } from "../local-file-link";
 import type { PluggableList } from "unified";
 import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
@@ -57,12 +58,12 @@ export const rehypePlugins: PluggableList = [
  * - 支持工作区相对路径，如 @src/App.tsx、@package.json。
  */
 export function linkifyFileMentions(text: string): string {
-	if (!text || !text.includes("@")) return text;
+	if (!text || (!text.includes("@") && !text.includes("]("))) return text;
 	const segments = text.split(new RegExp("(```[\\s\\S]*?```|`[^`\\r\\n]+`)", "g"));
 	const fileRegex = /(^|[\s(（“"'[])@((?:[\w.-]+\/)*[\w.-]+\.(?:[a-zA-Z0-9]{1,10}))(?=[)\s\],.;:!?，。！？’”"']|$)/g;
 	for (let i = 0; i < segments.length; i += 2) {
 		if (segments[i]) {
-			segments[i] = segments[i].replace(fileRegex, (match, prefix, path) => {
+			segments[i] = quoteWindowsLinks(segments[i]).replace(fileRegex, (match, prefix, path) => {
 				return prefix + "[" + "@" + path + "](pi-file://" + encodeURIComponent(path) + ")";
 			});
 		}
@@ -87,6 +88,9 @@ export function MarkdownBody({
 		<ReactMarkdown
 			remarkPlugins={hardBreaks ? remarkPluginsHardBreaks : remarkPlugins}
 			rehypePlugins={rh}
+			urlTransform={(url, key, node) =>
+				key === "href" && node.tagName === "a" && localFileLink(url) ? url : defaultUrlTransform(url)
+			}
 			components={{ pre: PreWithCopy, a: MdLink }}
 		>
 			{processedText}
@@ -108,35 +112,29 @@ export const Markdown = memo(function Markdown({ text, rawHtml = false, hardBrea
  * 两笔账都算得上：网页版里是「新标签页打开」这种更符合预期的行为（和界面里手写
  * 外链的写法一致）；桌面壳里 `target=_blank` 的点击走 `setWindowOpenHandler` 被
  * 转给系统浏览器 —— 而裸 `href` 会触发同帧导航把应用窗口带走（issue #154，
- * 桌面壳另有 `will-navigate` 守卫兜底脚本发起的跳转）。站内锚点（`#…`）与相对
- * 路径不动：它们本来就是应用内导航。 */
+ * 桌面壳另有 `will-navigate` 守卫兜底脚本发起的跳转）。本地文件交给预览，站内锚点与页面路由保持原样。 */
 function MdLink({ href, children, ...rest }: JSX.IntrinsicElements["a"]) {
 	const target = String(href ?? "");
-	if (target.startsWith("pi-file://")) {
-		const rawPath = target.slice("pi-file://".length);
-		let filePath = rawPath;
-		try {
-			filePath = decodeURIComponent(rawPath);
-		} catch {
-			filePath = rawPath;
-		}
-		const fileName =
-			typeof children === "string" && children.trim() ? children.trim() : (filePath.split("/").pop() ?? filePath);
+	const file = localFileLink(target);
+	if (file) {
+		const mention = target.startsWith("pi-file://");
 		return (
 			<button
 				type="button"
 				className="file-pill"
-				title={"点击预览文件: " + filePath}
+				title={file.path}
 				onClick={(e) => {
 					e.preventDefault();
 					e.stopPropagation();
-					openFilePreview({ path: filePath, name: fileName.replace(/^@/, "") });
+					openFilePreview(file);
 				}}
 			>
-				<span className="file-pill-icon" aria-hidden="true">
-					📄
-				</span>
-				<span className="file-pill-name">{fileName}</span>
+				{mention && (
+					<span className="file-pill-icon" aria-hidden="true">
+						📄
+					</span>
+				)}
+				<span className="file-pill-name">{children || file.name}</span>
 			</button>
 		);
 	}

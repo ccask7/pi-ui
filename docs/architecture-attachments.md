@@ -65,6 +65,8 @@
 
 ## 文件预览协议
 
+聊天正文中的 Markdown 本地文件链接、@文件提及和已发送的文件附件路径共用文件预览入口。支持工作区相对文件、Windows 盘符路径及本地 file URI。带空格的链接推荐写成 `[文档](<D:/项目 资料/说明.md#L12>)`。内置文本预览在已加载范围内定位并选中目标行，也支持 `:行:列` 格式，列号不参与定位。引用附件点击标题即可打开，行附件点击路径定位。链接只在用户点击时打开，网络共享不作为本地文件处理，网页外链继续走原有浏览器路径。
+
 - 客户端发 `{ type: "read_file", path }` → 服务端回 `{ type: "file_content", path, name, text, truncated, binary, lines, size }`。
 - 只读文件前 **512KB**（`MAX_PREVIEW_BYTES`）；**内容嗅探决定文本还是二进制**：无 NUL、控制字符占比 < 2% 即按文本预览（`looksLikeText`）——未知/无扩展名文件（jsonl、.log.1 等）也能打开；**文本解码带 GBK 回退**（`decodeText`：严格 UTF-8 失败 → GBK → latin1，预览/行附件都用它），Windows 老中文文件不再乱码；二进制返回 `binary: true`，`text` 为前 4KB 的**十六进制视图**（`hexDump`，前端 `.fp-hex` 渲染，可下载完整文件）。路径经 `resolve + relative` 校验，`..` 越界直接拒。
 - **媒体预览走 HTTP**：image/video 经 `/api/file?clientId=…&path=…` 流式返回（`sendFile` 支持 Range），路径按**该客户端的会话 cwd**（打开的项目）解析，而非服务启动目录——两者可能不一致；`clientId` 缺失或会话不存在时回退到服务启动 `CWD`。路径校验统一走 `workspacePath()`（agent-service 导出）。
