@@ -149,6 +149,29 @@ describe("FooterBar 连接状态", () => {
 		expect(ctxWrapper?.title).toBe("");
 	});
 
+	it("本轮用量入口保留原底栏，按输出大小排列工具", () => {
+		const chat = makeChatState();
+		const stats = chat.state!.stats;
+		stats.tokens.input = 32;
+		stats.task = {
+			calls: 2,
+			retries: 1,
+			input: 32,
+			output: 10,
+			cacheRead: 90,
+			cacheWrite: 0,
+			cost: 0.001,
+			promptChars: 50,
+			schemaChars: 80,
+			savedChars: 45,
+			toolChars: { read: 12, bash: 34 },
+			paused: true,
+		};
+		const { container } = mountFooter(chat);
+		expect(container.querySelector(".status-token-stats")?.getAttribute("popovertarget")).toBe("task-usage");
+		expect(container.querySelector("#task-usage")?.textContent).toContain("32 / 10 / 90 / 0");
+		expect(container.querySelector("#task-usage")?.textContent).toContain("bash34read12");
+	});
 	it("token 统计按终端字段显示，零值项不占位", () => {
 		const chat = makeChatState({
 			state: {

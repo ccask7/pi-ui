@@ -87,6 +87,7 @@ export function estimateMessagesTotalTokens(messages: AgentMessage[]): number {
 }
 
 export interface TrimToolOutputOptions {
+	eligible?: (message: AgentMessage) => boolean;
 	/** 最小裁剪行数，默认 20。 */
 	minLines?: number;
 	/** 最小裁剪字节数，默认 1000。 */
@@ -148,7 +149,7 @@ export function trimDistantToolOutputs(
 
 	const newMessages: AgentMessage[] = messages.map((m, index) => {
 		// 近期消息不裁剪，保护最近的关键工作上下文
-		if (index >= cutoffIndex) {
+		if (index >= cutoffIndex || (options.eligible && !options.eligible(m))) {
 			return m;
 		}
 

@@ -13,6 +13,7 @@
  * 取消/git diff 等宿主能力走回调，便于独立测试。UI 文案直接中文（服务端 notice 约定）。
  */
 import { join } from "node:path";
+import { meters, trackExtra } from "./token-policy.js";
 import { Type } from "typebox";
 import {
 	createAgentSessionFromServices,
@@ -1030,6 +1031,7 @@ export class GoalService {
 		// asynchronous reviewer mutate the new conversation's goal state.
 		const mainConv = this.host.getConv(conv.id) ?? conv;
 		const mainSession = mainConv.session;
+		const task = meters.get(mainSession)?.usage;
 		// A terminal verdict is history, never a new instruction (including during streaming).
 		const recordVerdict = (content: string) =>
 			mainSession.sendCustomMessage({ customType: "goal-review", content, display: true }, { triggerTurn: false });
@@ -1202,10 +1204,17 @@ export class GoalService {
 				});
 				const reviewCap = g.locked && g.maxRounds > 0 ? g.maxRounds : 0; // 0 = no cap
 				const reviewer = srv.session;
-				await reviewer.prompt(this.reviewerPrompt(goalText, g.round, reviewCap, finalText, diff, reviewPrompt));
+				const stopTracking = trackExtra(task, reviewer, "review");
+				let raw: string;
+				try {
+					await reviewer.prompt(this.reviewerPrompt(goalText, g.round, reviewCap, finalText, diff, reviewPrompt));
+					raw = reviewer.getLastAssistantText() ?? "";
+				} finally {
+					stopTracking();
+					await reviewer.dispose();
+				}
 
 				// Parse the reviewer's final output (expected to be a JSON object).
-				const raw = reviewer.getLastAssistantText() ?? "";
 				const m = raw.match(/\{\s*"verdict"\s*:\s*"(pass|fail)"[^}]*\}/);
 				if (m) {
 					reviewerVerdict = m[1] as "pass" | "fail";
@@ -1216,7 +1225,6 @@ export class GoalService {
 					reviewerVerdict = "fail";
 					reviewerFeedback = raw.slice(0, 2000);
 				}
-				await srv.session.dispose();
 			} catch (err) {
 				const reviewErrMsg = (err as Error).message;
 				reviewerVerdict = "fail";

@@ -118,6 +118,7 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 
 	if (!state) return null;
 	const s = state.stats;
+	const usage = s.task;
 
 	const cache = cacheMetrics(s.tokens);
 	const hitPct = cache.hitRate * 100;
@@ -212,12 +213,18 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 			const hasCacheActivity = cache.read > 0 || cache.write > 0;
 			if (parts.length === 0 && !hasCacheActivity) return null;
 			return (
-				<span className="status-item status-token-stats">
+				<button
+					type="button"
+					disabled={!usage?.calls}
+					className="status-item status-token-stats"
+					popoverTarget="task-usage"
+					title={usage?.calls ? t("tokenTask") : undefined}
+				>
 					{parts.map((part) => (
 						<span key={part}>{part}</span>
 					))}
 					{hasCacheActivity && <b className={`cache-pct ${hitClass}`}>CH{hitText}</b>}
-				</span>
+				</button>
 			);
 		})(),
 		"host:msg-count": (
@@ -494,6 +501,70 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 
 	return (
 		<footer className="statusbar">
+			{usage && usage.calls > 0 && (
+				<section key={state.conversationId} popover="auto" id="task-usage" aria-label={t("tokenTask")}>
+					<strong>
+						{t("tokenTask")} · ${formatCost(usage.cost)}
+					</strong>
+					{usage.paused && <p>{t("tokenPaused")}</p>}
+					<dl>
+						<dt>{t("tokenCalls")}</dt>
+						<dd>
+							{usage.calls} / {usage.retries}
+						</dd>
+						<dt>{t("tokenFlow")}</dt>
+						<dd>
+							{[usage.input, usage.output, usage.cacheRead, usage.cacheWrite]
+								.map((n) => n.toLocaleString())
+								.join(" / ")}
+						</dd>
+						{usage.reasoning ? (
+							<>
+								<dt>{t("thinking")}</dt>
+								<dd>{usage.reasoning.toLocaleString()}</dd>
+							</>
+						) : null}
+						{(
+							[
+								["review", "settingsReview"],
+								["compaction", "role.compaction"],
+								["subagent", "subagentBadge"],
+							] as const
+						).map(([kind, label]) => {
+							const extra = usage.extra?.[kind];
+							return extra ? (
+								<Fragment key={kind}>
+									<dt>+ {t(label)}</dt>
+									<dd>
+										{extra.tokens.toLocaleString()} tokens · ${formatCost(extra.cost)}
+									</dd>
+								</Fragment>
+							) : null;
+						})}
+						<dt>{t("tokenPrefix")}</dt>
+						<dd>
+							{usage.promptChars.toLocaleString()} / {usage.schemaChars.toLocaleString()}
+						</dd>
+						<dt>{t("tokenSaved")}</dt>
+						<dd>{usage.savedChars.toLocaleString()}</dd>
+					</dl>
+					{Object.keys(usage.toolChars).length > 0 && (
+						<>
+							<strong>{t("tokenOutputs")}</strong>
+							<dl>
+								{Object.entries(usage.toolChars)
+									.sort((a, b) => b[1] - a[1])
+									.map(([name, size]) => (
+										<Fragment key={name}>
+											<dt>{name}</dt>
+											<dd>{size.toLocaleString()}</dd>
+										</Fragment>
+									))}
+							</dl>
+						</>
+					)}
+				</section>
+			)}
 			<div className="statusbar-left">{renderGroup(leftItems)}</div>
 			{centerItems.length > 0 && <div className="statusbar-center">{renderGroup(centerItems)}</div>}
 			<div className="statusbar-right">{renderGroup(rightItems)}</div>

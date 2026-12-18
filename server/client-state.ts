@@ -10,7 +10,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { normalizeSoftCapByModel, normalizeSoftCapTokens } from "./soft-cap.js";
 import { deriveLegacy, legacyToDisabled, normalizeDisabledAgentTools } from "./tool-manager.js";
-import type { UiAlign, UiLayoutPrefs } from "./protocol.js";
+import type { TokenPolicy, UiAlign, UiLayoutPrefs } from "./protocol.js";
 
 /** System-prompt mode: append the custom text to the built prompt, or replace
  *  the whole system prompt with it. (遗留字段：主会话已迁移到 compose 模板，
@@ -225,6 +225,7 @@ export interface ClientSettings {
 	toolApprovalEnabled: boolean;
 	/** 同项目并行提醒开关（默认开）。关 → 同一项目另有对话在跑时不再发 notice，
 	 *  也不给 AI 注提醒、不通知对端。纯运行开关，不进预设、不需 reload。 */
+	tokenPolicy?: TokenPolicy;
 	parallelReminderEnabled: boolean;
 	/** 目标模式（目标条 + 调研向导 + 审查循环）总开关（默认开）。关 → 目标条
 	 *  隐藏、无法设目标/启动调研/触发审查。纯运行开关，不进预设、不需 reload。 */
@@ -305,6 +306,7 @@ export interface SettingsPreset extends Omit<
 	| "scmCommitMsgPrompt"
 	| "questionnaireEnabled"
 	| "goalModeEnabled"
+	| "tokenPolicy"
 	| "parallelReminderEnabled"
 	// 纯运行行为开关（不进预设：应用预设时保持当前值）。
 	| "readDirEnabled"
@@ -714,6 +716,7 @@ export class ClientStateStore {
 					? deriveLegacy(legacyToDisabled(stored)).questionnaireEnabled
 					: (stored?.questionnaireEnabled ?? true),
 			goalModeEnabled: stored?.goalModeEnabled ?? true,
+			tokenPolicy: stored?.tokenPolicy,
 			parallelReminderEnabled: stored?.parallelReminderEnabled ?? true,
 			thinkingWrap: stored?.thinkingWrap ?? false,
 			devNoCache: stored?.devNoCache,
@@ -774,6 +777,7 @@ export class ClientStateStore {
 			editSoftEnabled: settings.editSoftEnabled ?? cur.editSoftEnabled ?? false,
 			questionnaireEnabled: settings.questionnaireEnabled ?? cur.questionnaireEnabled ?? true,
 			goalModeEnabled: settings.goalModeEnabled ?? cur.goalModeEnabled ?? true,
+			tokenPolicy: settings.tokenPolicy ?? cur.tokenPolicy,
 			parallelReminderEnabled: settings.parallelReminderEnabled ?? cur.parallelReminderEnabled ?? true,
 			thinkingWrap: settings.thinkingWrap ?? cur.thinkingWrap ?? false,
 			devNoCache: settings.devNoCache ?? cur.devNoCache,

@@ -131,7 +131,7 @@ import {
 } from "./tool-manager.js";
 import { WebUIContext } from "./webui-context.js";
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, effectiveSoftCap, softCapToReserve } from "./soft-cap.js";
-import { pruneContextHierarchically } from "./context-budget.js";
+import { addExtra, codingTools, meters, projectHistory, TaskMeter, trackExtra } from "./token-policy.js";
 import { decodeText } from "./text-sniff.js";
 import { makeEditSoftTool } from "./edit-soft-tool.js";
 // 覆盖 SDK 内置 read：路径是目录时列出目录条目（行为开关 readDirEnabled，默认开）。
@@ -302,15 +302,8 @@ const PI_DOC_PATHS = (() => {
  *  programs wait for input that never comes. Legacy Chinese files are often
  *  GBK/GB2312 — read them with the right encoding, never paste mojibake into
  *  reasoning/answers. */
-const WINDOWS_PERSONA = `You are a coding agent running on Windows. The bash tool runs Git Bash (bash.exe), not PowerShell. Follow these rules to avoid hanging the session:
-
-
-
-- ALWAYS pass a timeout parameter to the bash tool (in seconds). There is NO default timeout — a command that never finishes (servers, watchers, infinite loops, slow downloads/installs) will hang the entire conversation indefinitely. Pick a generous timeout for long-running work, but never omit it.
-- NEVER run interactive or foreground long-running commands through the bash tool (vi, less, top, python -, node -, npm run dev, sleep 10000). For servers/daemons use background execution with output redirected to a log file, then poll the log; stop them when done.
-- In the interactive terminal (TTY) — which is Git Bash too, not PowerShell — NEVER use heredocs (<<'EOF' ... EOF) or here-strings, and NEVER start interactive programs (vi, less, python -, node -, npm init): they wait for keyboard input that never arrives and hang the terminal forever. Prefer writing a temp script file (e.g. .pi-tmp.sh) and running it non-interactively. ALWAYS pass a timeout to long-running commands (e.g. \`timeout 120 npm run dev\`).
-
-Many legacy Chinese text files (.html/.txt/.md/.log, exported documents) are GBK/GB2312 encoded: the read tool decodes UTF-8 only and will show mojibake (乱码) for them. If a file's content looks garbled, read it through the terminal instead: in Git Bash use \`cat file | iconv -f GBK -t UTF-8\` (or \`iconv -f GBK -t UTF-8 file\`); in cmd use \`chcp 65001 && type file\`; in PowerShell use \`Get-Content -Encoding Default file\`. Never paste mojibake into your reasoning or answer — describe the decoded content instead.`;
+const WINDOWS_PERSONA = `Windows uses Git Bash for bash and the interactive terminal (TTY). Always set bash timeout in seconds (no default), and use timeout for long TTY commands. Never run interactive programs, foreground servers, watchers or long sleeps. Run daemons in the background with output redirected, poll logs, then stop them. In TTY, avoid heredocs and here-strings. Use non-interactive script files instead.
+For garbled legacy Chinese text (GBK/GB2312), decode with iconv -f GBK -t UTF-8 file or PowerShell Get-Content -Encoding Default. Never repeat mojibake.`;
 
 /**
  * Killable bash tool: wraps the SDK bash tool (native process spawn, NO terminal).
@@ -2307,6 +2300,7 @@ export class ClientSession {
 		// 看着别的项目，读 active 会跟错模型、把相对 cwd 解析到错误的项目下。
 		const spawner = parentId ? this.convs.get(parentId) : undefined;
 		const spawnerSession = spawner?.session ?? this.session;
+		const parentTask = meters.get(spawnerSession)?.usage;
 		const baseCwd = spawner?.cwd ?? this.cwd;
 		// 相对 cwd 按派发者所在目录解析：直接透传会相对 server 进程 cwd 落到别处。
 		const resolvedCwd = cwd ? resolve(baseCwd, cwd) : baseCwd;
@@ -2427,14 +2421,18 @@ export class ClientSession {
 			}
 		}
 		// 触发回合（后台执行；失败转识为通知）。
-		void conv.session.sendUserMessage(prompt).catch((err) => {
-			this.emit({
-				type: "notice",
-				level: "error",
-				text: `子代理 ${conversationId} 启动失败: ${err instanceof Error ? err.message : String(err)}`,
-				textEn: `Subagent ${conversationId} failed to start: ${err instanceof Error ? err.message : String(err)}`,
+		const stopTracking = trackExtra(parentTask, conv.session, "subagent");
+		void conv.session
+			.sendUserMessage(prompt)
+			.finally(stopTracking)
+			.catch((err) => {
+				this.emit({
+					type: "notice",
+					level: "error",
+					text: `子代理 ${conversationId} 启动失败: ${err instanceof Error ? err.message : String(err)}`,
+					textEn: `Subagent ${conversationId} failed to start: ${err instanceof Error ? err.message : String(err)}`,
+				});
 			});
-		});
 		if (persist) {
 			this.pushProjects().catch(() => {});
 		}
@@ -2768,48 +2766,6 @@ export class ClientSession {
 
 		this.emitConversations();
 		this.flushSnapshot();
-	}
-
-	/**
-	 * 多级分层上下文预算裁剪（Hierarchical Context Budgeting）：
-	 * 当上下文达到预警水位（例如 70%）时，自动执行第一级（远期工具输出裁剪）和
-	 * 第二级（已完成步骤折叠），推迟触发全量 LLM 压缩，保留近期关键代码的细节。
-	 */
-	applyContextBudgetPruning(conv: Conversation): void {
-		if (!conv?.session) return;
-		try {
-			const contextWindow = contextWindowOf(conv.session);
-			if (!contextWindow || contextWindow <= 0) return;
-			const s = this.settingsSvc.current;
-			const modelId = modelKeyOf(conv.session);
-			const cap = effectiveSoftCap(s.softCapTokens, s.softCapByModel, modelId);
-			const reserve = softCapToReserve(contextWindow, cap) ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
-
-			const messages = conv.session.agent.state.messages;
-			if (!messages || messages.length === 0) return;
-
-			const result = pruneContextHierarchically(messages, {
-				contextWindow,
-				reserveTokens: reserve,
-				softCap: cap > 0 ? cap : null,
-			});
-
-			if (result.tier1.trimmedCount > 0 || result.tier2.foldedCount > 0) {
-				conv.session.agent.state.messages = result.messages;
-				const saved = result.tokensBefore - result.tokensAfter;
-				this.emit({
-					type: "notice",
-					level: "info",
-					text: `分层上下文预算裁剪生效：已释放约 ${saved.toLocaleString()} tokens（裁剪远期工具输出/折叠已完成步骤），推迟全量压缩`,
-					textEn: `Hierarchical context pruning active: freed ~${saved.toLocaleString()} tokens (trimmed tool outputs / folded steps), deferring full compaction`,
-				});
-				if (conv.id === this.conv.id) {
-					this.flushSnapshot();
-				}
-			}
-		} catch {
-			/* 预算裁剪尽力而为，不阻断主流程 */
-		}
 	}
 
 	private subagentHost: SubagentToolHost = {
@@ -3488,6 +3444,9 @@ export class ClientSession {
 		initialModel?: Parameters<AgentSession["setModel"]>[0],
 	): CreateAgentSessionRuntimeFactory {
 		return async ({ cwd: effectiveCwd, sessionManager }) => {
+			const meter = new TaskMeter();
+			const bridgeAnchor: { session?: AgentSession } = {};
+			const host = () => (bridgeAnchor.session && this.findConversationHome?.(bridgeAnchor.session)?.session) || this;
 			const services = await createAgentSessionServices({
 				cwd: effectiveCwd,
 				modelRuntime: this.sharedModelRuntime,
@@ -3589,7 +3548,51 @@ export class ClientSession {
 							name: "pi-webui-persona",
 							hidden: true,
 							factory: (pi) => {
+								let restore: (() => void) | undefined;
+								pi.on("agent_settled", () => {
+									const done = restore;
+									restore = undefined;
+									done?.();
+								});
+								pi.on("tool_call", () => {
+									const cs = host();
+									if (!meter.overBudget(cs.settingsSvc.current.tokenPolicy?.taskLimit)) return;
+									if (!meter.usage.paused) {
+										meter.usage.paused = true;
+										cs.emit({
+											type: "notice",
+											level: "warning",
+											text: "本轮 Token 预算已用完，已暂停工具执行。发送新消息可继续。",
+											textEn: "Token budget reached. Tools paused. Send a new message to continue.",
+										});
+									}
+									return { block: true, terminate: true, reason: "Task token budget reached. Tool was not executed." };
+								});
 								pi.on("before_agent_start", (event) => {
+									const cs = host();
+									const session = bridgeAnchor.session;
+									const current = cs.settingsSvc.current;
+									if (
+										session &&
+										!apply &&
+										current.tokenPolicy?.smartTools &&
+										(cs.presetOfSession(session) ?? current.defaultAgentPreset ?? "standard") === "standard"
+									) {
+										const all = pi.getActiveTools();
+										const selected = event.systemPromptOptions.selectedTools;
+										const reduced = codingTools(event.prompt, selected);
+										const matches = (a: string[], b: string[]) =>
+											a.length === b.length && a.every((t, i) => t === b[i]);
+										if (reduced.length < selected.length && matches(all, selected)) {
+											event.systemPromptOptions.selectedTools = reduced;
+											// Restore only our own temporary reduction. Respect live permission and tool changes.
+											restore = () => {
+												if (!matches(pi.getActiveTools(), reduced)) return;
+												const disabled = new Set(effectiveDisabledAgentTools(host().settingsSvc.current));
+												pi.setActiveTools(all.filter((t) => !disabled.has(t)));
+											};
+										}
+									}
 									// 子代理模板 replace（无 SYSTEM.md 时）：默认分支拼好的提示词里
 									// 把灵魂段换成模板提示词，自动段保留；SYSTEM.md 情形已在
 									// systemPromptOverride 整体替换，此处边界不存在会自然跳过。
@@ -3640,7 +3643,6 @@ export class ClientSession {
 			// 桥接工具目标（问卷 / 页面）：每次调用都解析「现在谁持有这条对话」，
 			// 而不是认这个 runtime 是在哪个 ClientSession 里建出来的（过户会换主）。
 			// anchor 在拿到 created.session 后回填（SDK 的 runtime.session 就是它）。
-			const bridgeAnchor: { session?: AgentSession } = {};
 			const bridge = this.bridgeTarget(bridgeAnchor, ownerId);
 
 			// 为全新会话（0 条消息的空白对话/新对话）提前解析目标模型并注入，
@@ -3881,6 +3883,27 @@ export class ClientSession {
 			// 桥接工具归属锚点：SDK 会话对象在本 runtime 生命周期内稳定，过户只搬对话
 			// 不改它（见 ClientSession.findConversationHome）。
 			bridgeAnchor.session = created.session;
+			meters.set(created.session, meter);
+			// Keep the SDK/extension chain intact. Only the outgoing copy is condensed.
+			const agent = created.session.agent;
+			const transform = agent.transformContext?.bind(agent);
+			agent.transformContext = async (messages, signal) => {
+				const original = transform ? await transform(messages, signal) : messages;
+				const s = host().settingsSvc.current;
+				const policy = s.tokenPolicy;
+				meter.usage.savedChars = 0;
+				if (!policy?.compactOutput && !policy?.pruneHistory) return original;
+				try {
+					const window = created.session.model?.contextWindow ?? 0;
+					const cap = effectiveSoftCap(s.softCapTokens, s.softCapByModel, modelKeyOf(created.session));
+					const reserve = softCapToReserve(window, cap) ?? DEFAULT_COMPACTION_RESERVE_TOKENS;
+					const projected = projectHistory(original, policy, Math.min(cap || Infinity, window - reserve));
+					meter.usage.savedChars = projected.savedChars;
+					return projected.messages;
+				} catch {
+					return original;
+				}
+			};
 			// 终端工具开关从创建起就生效（工具始终注册进注册表，只调活跃集）。
 			this.applyToolGating(created.session);
 			return {
@@ -4709,6 +4732,7 @@ export class ClientSession {
 				break;
 			}
 			case "compaction_end": {
+				addExtra(meters.get(conv.session)?.usage, "compaction", event.result?.usage);
 				this.clearCompactionPending(
 					conv,
 					event.errorMessage
@@ -4753,6 +4777,8 @@ export class ClientSession {
 				break;
 			}
 			case "auto_retry_start": {
+				const meter = meters.get(conv.session);
+				if (meter) meter.usage.retries++;
 				// 大模型 API 瞬时报错，SDK 退避重试：填实重试信息。末尾 error
 				// 消息已被（或即将被）SDK 从 state 摘掉，currentMessages() 凭此旗
 				// 过滤，快照只显示温和的重试条。落盘由底部检查点立即 flush。
@@ -4846,7 +4872,21 @@ export class ClientSession {
 					this.emitConversations();
 				}
 				// Goal review hook lives in GoalService.onAgentEnd(conv, false).
-				this.goalSvc.onAgentEnd(conv, false);
+				const meter = meters.get(conv.session);
+				if (
+					conv.goal.goal &&
+					meter?.overBudget(this.settingsSvc.current.tokenPolicy?.taskLimit) &&
+					!meter.usage.paused
+				) {
+					meter.usage.paused = true;
+					this.emit({
+						type: "notice",
+						level: "warning",
+						text: "本轮 Token 预算已用完，目标审查已暂停。发送新消息可继续。",
+						textEn: "Token budget reached. Goal review paused. Send a new message to continue.",
+					});
+				}
+				if (!meter?.usage.paused) this.goalSvc.onAgentEnd(conv, false);
 				// Deferred settings reload: settings (system prompt / skills /
 				// extensions) changed while the run was streaming — applying now
 				// would have torn down the in-flight run.
@@ -4904,6 +4944,17 @@ export class ClientSession {
 				break;
 			}
 			case "message_end": {
+				if (
+					meters.get(conv.session)?.observe(event.message, conv.session) &&
+					this.settingsSvc.current.tokenPolicy?.loopWarning !== false
+				) {
+					this.emit({
+						type: "notice",
+						level: "warning",
+						text: "连续三次工具返回相同内容，请检查任务是否停滞。",
+						textEn: "Three consecutive tool results match. Check whether the task is making progress.",
+					});
+				}
 				// 轨迹事件：一条消息定稿（user/assistant 都收；custom display:false
 				// 的 serializeMessage 返回 null 时跳过）。
 				try {
@@ -5149,6 +5200,7 @@ export class ClientSession {
 			const s = this.sessionStats();
 			stats = {
 				totalMessages: s.totalMessages,
+				task: meters.get(conv.session)?.usage,
 				tokens: s.tokens,
 				cost: s.cost,
 				contextUsage: (() => {
@@ -6455,6 +6507,7 @@ export class ClientSession {
 		readDirEnabled?: boolean;
 		editSoftEnabled?: boolean;
 		questionnaireEnabled?: boolean;
+		tokenPolicy?: import("./protocol.js").TokenPolicy;
 		parallelReminderEnabled?: boolean;
 		thinkingWrap?: boolean;
 		toolsWrap?: boolean;

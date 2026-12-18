@@ -88,6 +88,31 @@ export interface UiHostMetrics {
 	memoryPercent: number;
 }
 
+export interface TokenPolicy {
+	compactOutput?: boolean;
+	pruneHistory?: boolean;
+	smartTools?: boolean;
+	loopWarning?: boolean;
+	taskLimit?: number;
+}
+
+export interface TaskUsage {
+	calls: number;
+	retries: number;
+	input: number;
+	cacheRead: number;
+	cacheWrite: number;
+	output: number;
+	cost: number;
+	reasoning?: number;
+	extra?: Partial<Record<"subagent" | "review" | "compaction", { tokens: number; cost: number }>>;
+	toolChars: Record<string, number>;
+	promptChars: number;
+	schemaChars: number;
+	savedChars: number;
+	paused: boolean;
+}
+
 export interface UiState {
 	clientId: string;
 	cwd: string;
@@ -213,6 +238,7 @@ export interface UiState {
 	piAgentInstalled: boolean;
 	/** Live session stats for the footer status bar. */
 	stats: {
+		task?: TaskUsage;
 		totalMessages: number;
 		tokens: {
 			input: number;
@@ -744,6 +770,7 @@ export type ClientMessage =
 			 *  检测直接放行、插件 pre guard 的 ask 也按放行处理（纯运行开关，live 生效，无需 reload）。 */
 			toolApprovalEnabled?: boolean;
 			/** 同项目并行提醒开关（默认开）。关 → 同项目另有对话在跑时不发 notice、不给 AI 注提醒、不通知对端。纯运行开关，无需 reload。 */
+			tokenPolicy?: TokenPolicy;
 			parallelReminderEnabled?: boolean;
 			/** 目标模式（目标条 + 调研向导 + 审查循环）总开关（默认开）。关 → 目标条
 			 *  隐藏、无法设目标/启动调研/触发审查。纯运行开关，无需 reload。 */
@@ -2113,6 +2140,7 @@ export interface UiSettingsState {
 	/** 审批规则列表（全局共享；<dataDir>/approval-rules.json；支持自定义拦截/放行/直接拒绝）。 */
 	approvalRules: UiApprovalRule[];
 	/** 同项目并行提醒开关（默认开）。关 → 同项目并行时不发 notice、不给 AI 注提醒、不通知对端。纯运行开关，无需 reload。 */
+	tokenPolicy?: TokenPolicy;
 	parallelReminderEnabled: boolean;
 	/** 目标模式（目标条 + 调研向导 + 审查循环）总开关（默认开）。关 → 目标条
 	 *  隐藏、无法设目标/启动调研/触发审查。纯运行开关，无需 reload。 */

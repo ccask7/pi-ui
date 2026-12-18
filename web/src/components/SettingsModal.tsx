@@ -641,6 +641,7 @@ export function SettingsModal({
 		editSoftEnabled?: boolean;
 		questionnaireEnabled?: boolean;
 		goalModeEnabled?: boolean;
+		tokenPolicy?: UiSettingsState["tokenPolicy"];
 		parallelReminderEnabled?: boolean;
 		thinkingWrap?: boolean;
 		toolsWrap?: boolean;
@@ -1574,6 +1575,45 @@ export function SettingsModal({
 									<FiMessageSquare className="set-section-icon" />
 									{t("settingsMessageDisplay")}
 								</div>
+								{(
+									[
+										["compactOutput", "tokenCompact"],
+										["pruneHistory", "tokenPrune"],
+										["smartTools", "tokenSmart"],
+										["loopWarning", "tokenLoop"],
+									] as const
+								).map(([key, label]) => {
+									const enabled = settings.tokenPolicy?.[key] ?? key === "loopWarning";
+									return (
+										<ToggleRow
+											key={key}
+											title={t(label)}
+											enabled={enabled}
+											onToggle={() => setPartial({ tokenPolicy: { [key]: !enabled } })}
+										/>
+									);
+								})}
+								<FieldRow label={t("tokenLimit")} tip={t("tokenLimitTip")} htmlFor="task-limit">
+									<input
+										key={settings.tokenPolicy?.taskLimit ?? 0}
+										id="task-limit"
+										className="set-input"
+										type="number"
+										min="0"
+										step="1"
+										defaultValue={settings.tokenPolicy?.taskLimit ?? 0}
+										onBlur={(e) => {
+											const current = settings.tokenPolicy?.taskLimit ?? 0;
+											const n = e.currentTarget.valueAsNumber;
+											if (Number.isSafeInteger(n) && n >= 0 && n !== current)
+												setPartial({ tokenPolicy: { taskLimit: n } });
+											else e.currentTarget.value = String(current);
+										}}
+										onKeyDown={(e) => {
+											if (e.key === "Enter") e.currentTarget.blur();
+										}}
+									/>
+								</FieldRow>
 								<FieldRow label={t("softCapTokens")} tip={t("softCapHint")} htmlFor="soft-cap-max">
 									<input
 										id="soft-cap-max"

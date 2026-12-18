@@ -357,6 +357,7 @@ export class SettingsService {
 				approvalRules: this.approvalRules?.list() ?? [],
 				editSoftEnabled: legacyTools.editSoftEnabled,
 				questionnaireEnabled: legacyTools.questionnaireEnabled,
+				tokenPolicy: this.settings.tokenPolicy,
 				parallelReminderEnabled: this.settings.parallelReminderEnabled ?? true,
 				goalModeEnabled: this.settings.goalModeEnabled,
 				devNoCache: this.settings.devNoCache ?? this.defaultDevNoCache(),
@@ -479,6 +480,7 @@ export class SettingsService {
 		editSoftEnabled?: boolean;
 		questionnaireEnabled?: boolean;
 		/** 同项目并行提醒开关（默认开；纯运行开关，下一轮即生效，无需 reload）。 */
+		tokenPolicy?: ClientSettings["tokenPolicy"];
 		parallelReminderEnabled?: boolean;
 		goalModeEnabled?: boolean;
 		thinkingWrap?: boolean;
@@ -608,6 +610,16 @@ export class SettingsService {
 			this.settings.goalModeEnabled = partial.goalModeEnabled;
 		}
 		// 同项目并行提醒开关：同上，发送入口逐轮实时读取，无需 reload。
+		if (partial.tokenPolicy && typeof partial.tokenPolicy === "object") {
+			const patch = partial.tokenPolicy;
+			const policy = { ...this.settings.tokenPolicy };
+			for (const k of ["compactOutput", "smartTools", "pruneHistory", "loopWarning"] as const) {
+				if (typeof patch[k] === "boolean") policy[k] = patch[k];
+			}
+			if (typeof patch.taskLimit === "number" && Number.isSafeInteger(patch.taskLimit) && patch.taskLimit >= 0)
+				policy.taskLimit = patch.taskLimit;
+			this.settings.tokenPolicy = policy;
+		}
 		if (partial.parallelReminderEnabled !== undefined) {
 			this.settings.parallelReminderEnabled = partial.parallelReminderEnabled;
 		}
@@ -795,6 +807,7 @@ export class SettingsService {
 			// 问卷开关不进预设——保留当前值。
 			questionnaireEnabled: this.settings.questionnaireEnabled,
 			// 同项目并行提醒开关不进预设——保留当前值。
+			tokenPolicy: this.settings.tokenPolicy,
 			parallelReminderEnabled: this.settings.parallelReminderEnabled ?? true,
 			// 目标模式总开关不进预设——保留当前值。
 			goalModeEnabled: this.settings.goalModeEnabled,
