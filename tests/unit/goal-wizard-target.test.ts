@@ -11,7 +11,7 @@
  * 这里只覆盖 setGoal 的落点语义（纯逻辑、不碰模型）；startGoalWizard 的
  * 端到端流程见 tests/ 下的手工 smoke。
  */
-import { describe, expect, it, beforeEach } from "vitest";
+import { vi, describe, expect, it, beforeEach } from "vitest";
 import { GoalService, type GoalConversation, type GoalHost } from "../../server/goal-service.js";
 import type { ServerMessage } from "../../server/protocol.js";
 
@@ -125,3 +125,32 @@ describe("setGoal 落点（issue #292）", () => {
 		expect(convs.get("conv-a")!.goal.goal).toBeNull();
 	});
 });
+
+it.each(["pass", "blocked", "fail", "revise"])(
+	"goal result %s only requests another turn for revision",
+	async (result) => {
+		const { svc, convs } = makeService();
+		const c = convs.get("conv-a")!;
+		await svc.setGoal("test", { autoStart: false });
+		Object.assign(c.goal, { locked: result === "revise", maxRounds: 2, reviewModel: null });
+		if (result === "blocked") c.stagnantRounds = 1;
+		const notify = vi.fn(),
+			prompt = vi.fn();
+		Object.assign(c.session, {
+			sendUserMessage: prompt,
+			sendCustomMessage: notify,
+			getLastAssistantText: () => (result === "pass" ? "GOAL COMPLETED" : "error: repeated"),
+		});
+		await svc["runGoalReview"](c);
+		if (result === "revise") {
+			expect(prompt).toHaveBeenCalledOnce();
+			expect(notify).not.toHaveBeenCalled();
+		} else {
+			expect(c.goal.verdict).toBe(result);
+			expect(prompt).not.toHaveBeenCalled();
+			expect(notify).toHaveBeenCalledWith(expect.objectContaining({ customType: "goal-review", display: true }), {
+				triggerTurn: false,
+			});
+		}
+	},
+);

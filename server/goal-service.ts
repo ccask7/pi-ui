@@ -1030,6 +1030,9 @@ export class GoalService {
 		// asynchronous reviewer mutate the new conversation's goal state.
 		const mainConv = this.host.getConv(conv.id) ?? conv;
 		const mainSession = mainConv.session;
+		// A terminal verdict is history, never a new instruction (including during streaming).
+		const recordVerdict = (content: string) =>
+			mainSession.sendCustomMessage({ customType: "goal-review", content, display: true }, { triggerTurn: false });
 		const g = conv.goal;
 		if (!g.goal || g.conversationId !== conv.id || g.reviewing || conv.wizardRunning || this.host.isDisposed()) return;
 		const goalGeneration = conv.goalGeneration;
@@ -1254,10 +1257,6 @@ export class GoalService {
 			g.conversationId = null;
 			g.goal = null; // a passed goal is done and cleared
 			this.emitGoalStatus();
-			// Pass = the review result goes straight into the conversation as an
-			// ordinary user message (NO separate goal-review card). It both tells the
-			// USER the outcome and hands the main agent back out of "goal mode", so a
-			// follow-up instruction like "发布" is a normal request — not a confirm echo.
 			try {
 				const passText = pick(
 					this.lang(),
@@ -1266,7 +1265,7 @@ export class GoalService {
 					"goal.review.pass",
 					{ round: round, goalText: goalText, feedback: feedback },
 				);
-				await mainSession.sendUserMessage(passText, { deliverAs: mainSession.isStreaming ? "steer" : "followUp" });
+				await recordVerdict(passText);
 			} catch {
 				// Best-effort.
 			}
@@ -1291,9 +1290,7 @@ export class GoalService {
 					"goal.review.blocked_msg",
 					{ round, goalText, feedback },
 				);
-				await mainSession.sendUserMessage(blockedText, {
-					deliverAs: mainSession.isStreaming ? "steer" : "followUp",
-				});
+				await recordVerdict(blockedText);
 			} catch {
 				// Best-effort.
 			}
@@ -1342,9 +1339,6 @@ export class GoalService {
 			return;
 		}
 
-		// Rounds exhausted (finite cap reached / single-shot failed). Deliver the
-		// fail result as an ordinary user message (no separate card), like the pass
-		// and revise paths — the review result always lands in the conversation.
 		if (g.locked && g.maxRounds > 0) {
 			g.status = `已达最大轮数（${g.maxRounds}），目标仍未通过`;
 			g.statusEn = `Max rounds reached (${g.maxRounds}), goal still failing`;
@@ -1355,7 +1349,7 @@ export class GoalService {
 		try {
 			const capped = budgetForCard > 0 ? budgetForCard : "不限";
 			const cappedEn = budgetForCard > 0 ? budgetForCard : "unlimited";
-			await mainSession.sendUserMessage(
+			await recordVerdict(
 				pick(
 					this.lang(),
 					`❌ 目标未通过审查（第 ${round}/${capped} 轮）。\n\n目标：${goalText}\n\n审查意见：${feedback}`,
@@ -1363,7 +1357,6 @@ export class GoalService {
 					"goal.review.fail",
 					{ round: round, capped: capped, goalText: goalText, feedback: feedback, cappedEn: cappedEn },
 				),
-				{ deliverAs: mainSession.isStreaming ? "steer" : "followUp" },
 			);
 		} catch {
 			// Best-effort.

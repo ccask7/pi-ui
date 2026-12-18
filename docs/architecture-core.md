@@ -270,3 +270,7 @@ pointer-events:none、2.2s 淡出），避免用户以为页面自己在动。�
 扩展的 `setWidget/setStatus/notify/select/confirm/input` → `widgets/statuses/notice/dialog` 消息；对话框经 `dialog_response` 回传，Esc 视为取消。`Dialog.tsx`（扩展对话框）与 `DshQuestionDialog.tsx`（模型提问桥）的正文/选项/详情/预览都走 `Markdown(rawHtml)` 富渲染（markdown + 原始 HTML 混排，模型自选、信任模型；默认 `rawHtml=false` 的聊天正文渲染不受影响），可选项 `preview` 展示「选项预览」框。
 
 `snapshot` 里 `streamingMessage` 是进行中的消息（60ms 粒度流式），`messages` 是已落盘的。
+
+## 目标审查结束通知
+
+审查通过、受阻、轮次耗尽时用可见的 `goal-review` 消息记录结论，显式设置 `triggerTurn: false`。仅需修改的反馈继续使用 `sendUserMessage` 启动下一轮。
