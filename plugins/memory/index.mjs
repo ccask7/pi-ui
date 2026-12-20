@@ -35,6 +35,7 @@ import {
 import { basename, isAbsolute, join } from "node:path";
 import * as C from "./client/core.mjs";
 import { createObserver } from "./lib/observe.mjs";
+import { createStore, serialize } from "./lib/store.mjs";
 import { createPolicy } from "./lib/policy.mjs";
 import { migrateRecords, previewMigration } from "./lib/migrate.mjs";
 
@@ -87,6 +88,7 @@ export default {
 		let state = { version: 3, provided: {}, cost: {}, tasks: {}, lastHousekeep: 0, undo: [], lastMigration: null, lastMigrationPreview: null };
 		let v31Migration = null;
 		let readonly = false;
+		let txAudit = null;
 
 		function ensureDirs() {
 			try {
@@ -99,6 +101,44 @@ export default {
 			}
 		}
 		ensureDirs();
+
+		const dataFiles = {
+			records: file,
+			trash: trashFile,
+			blacklist: blacklistFile,
+			handoffs: handoffsFile,
+			modes: modesFile,
+			excludes: excludesFile,
+			state: stateFile,
+		};
+		const serializeData = (key, value) => {
+			if (key === "blacklist") return JSON.stringify({ entries: (value ?? []).slice(-500) });
+			if (key === "state") {
+				const provided = {};
+				for (const [k, arr] of Object.entries(value?.provided ?? {})) {
+					provided[k] = Array.isArray(arr) && arr.length > 5 ? arr.slice(-5) : arr;
+				}
+				return JSON.stringify({ ...value, provided });
+			}
+			return serialize(["records", "trash", "handoffs"].includes(key) ? "jsonl" : "json", value);
+		};
+		let store;
+		try {
+			store = createStore({
+				dir,
+				files: dataFiles,
+				log: (lvl, msg) => host.log(lvl, msg),
+				beforeReplace: (info) => host.__memoryBeforeReplace?.(info),
+				serializeValue: serializeData,
+			});
+			store.recover();
+		} catch (err) {
+			readonly = true;
+			host.log("error", `记忆事务恢复失败，进入只读保护：${err instanceof Error ? err.message : String(err)}`);
+			host.notify("warning", `记忆库存在未完成写入且恢复失败，已进入只读保护：${dir}`);
+			store = createStore({ dir, files: dataFiles, log: () => {}, serializeValue: serializeData });
+		}
+		let dataEpoch = 0;
 
 		function safeSize(p) {
 			try {
@@ -118,18 +158,19 @@ export default {
 
 		function writeJsonAtomic(p, value) {
 			if (readonly) return false;
-			const tmp = `${p}.tmp`;
-			writeFileSync(tmp, JSON.stringify(value, null, 0), "utf8");
-			renameSync(tmp, p);
+			store.writeAtomic(p, JSON.stringify(value, null, 0));
 			return true;
 		}
 
 		function writeJsonlAtomic(p, list, tmpSuffix = "") {
 			if (readonly) return false;
-			const tmp = `${p}${tmpSuffix}.tmp`;
-			const body = list.map((r) => JSON.stringify(r)).join("\n");
-			writeFileSync(tmp, body ? `${body}\n` : "", "utf8");
-			renameSync(tmp, p);
+			const body = serialize("jsonl", list);
+			if (!tmpSuffix && p === file) store.writeAtomic(p, body);
+			else {
+				const tmp = `${p}${tmpSuffix}.tmp`;
+				writeFileSync(tmp, body, "utf8");
+				renameSync(tmp, p);
+			}
 			return true;
 		}
 
@@ -379,7 +420,7 @@ export default {
 		// 串行写队列
 		let queue = Promise.resolve();
 		let busy = 0;
-		function serialize(fn, { droppable = false } = {}) {
+		function serializeUnit(fn, { droppable = false } = {}) {
 			if (droppable && busy > 0) return Promise.resolve({ dropped: true });
 			busy += 1;
 			const run = queue.then(fn, fn);
@@ -431,77 +472,71 @@ export default {
 			}
 		}
 
-		/** 带持久化回滚的写操作：落盘失败恢复内存并明确失败（绝不假装已记住）。 */
+		/** 带持久化回滚的写操作：所有变更文件经事务提交，失败时恢复正式文件与内存。 */
 		async function mutate(fn, { droppable = false } = {}) {
-			return serialize(
+			return serializeUnit(
 				() => {
-					const before = {
-						records: JSON.stringify(records),
-						trash: JSON.stringify(trash),
-						blacklist: JSON.stringify(blacklist),
-						handoffs: JSON.stringify(handoffs),
-						modes: JSON.stringify(modes),
-						excludes: JSON.stringify(excludes),
-						state: JSON.stringify(state),
-					};
+					const valueOf = () => ({ records, trash, blacklist, handoffs, modes, excludes, state });
+					const rawOf = (vals) => Object.fromEntries(Object.entries(vals).map(([k, v]) => [k, JSON.stringify(v)]));
+					const serOf = (vals) => Object.fromEntries(Object.entries(vals).map(([k, v]) => [k, serializeData(k, v)]));
+					const initialVals = valueOf();
+					const beforeRaw = rawOf(initialVals);
+					const beforeSer = serOf(initialVals);
+					const before = { ...beforeRaw, __ser: beforeSer };
+					const prevAudit = txAudit;
+					txAudit = [];
 					let res;
 					try {
 						res = fn();
 						if (res && typeof res.then === "function") {
-							return res.then((r) => finish(r, before));
+							return res.then((r) => finish(r, before, prevAudit), (err) => failure(err, before, prevAudit));
 						}
-						return finish(res, before);
+						return finish(res, before, prevAudit);
 					} catch (err) {
-						restore(before);
-						return { ok: false, text: `保存失败：${err instanceof Error ? err.message : String(err)}` };
+						return failure(err, before, prevAudit);
 					}
-					function finish(r, before) {
+					function finish(r, base, prev) {
 						try {
-							// 操作返回失败时回滚所有已发生的字段修改，绝不留下部分变更或落盘。
 							if (r && typeof r === "object" && r.ok === false) {
-								restore(before);
+								restore(base);
+								flushAudit(txAudit, prev, true);
 								return r;
 							}
-							// 只写真正变化的数据文件；被拒绝/无变更的操作不触碰磁盘（关闭/只读模式零写入）。
-							const now = {
-								records: JSON.stringify(records),
-								trash: JSON.stringify(trash),
-								blacklist: JSON.stringify(blacklist),
-								handoffs: JSON.stringify(handoffs),
-								modes: JSON.stringify(modes),
-								excludes: JSON.stringify(excludes),
-								state: JSON.stringify(state),
-							};
-							const changed = Object.keys(now).filter((k) => now[k] !== before[k]);
-							if (!changed.length) return r;
+							const afterVals = valueOf();
+							const changed = [];
+							for (const k of Object.keys(afterVals)) {
+								if (serializeData(k, afterVals[k]) !== base.__ser[k]) changed.push([k, afterVals[k]]);
+							}
+							if (!changed.length) {
+								flushAudit(txAudit, prev, false);
+								return r;
+							}
 							if (readonly) throw new Error("记忆库目录不可写（只读）");
-							const writers = {
-								records: persist,
-								trash: persistTrash,
-								blacklist: persistBlacklist,
-								modes: persistModes,
-								excludes: persistExcludes,
-								handoffs: persistHandoffs,
-								state: persistState,
-							};
-							const saved = changed.map((k) => writers[k]());
-							if (saved.some((ok) => ok === false)) throw new Error("写入磁盘失败");
+							store.commit(changed);
+							dataEpoch += 1;
+							flushAudit(txAudit, prev, false);
 							return r;
 						} catch (err) {
-							restore(before);
+							restore(base);
+							flushAudit(txAudit, prev, true);
 							return { ok: false, text: `保存失败：${err instanceof Error ? err.message : String(err)}` };
 						}
 					}
-					function restore(before) {
+					function failure(err, base, prev) {
+						restore(base);
+						flushAudit(txAudit, prev, true);
+						return { ok: false, text: `保存失败：${err instanceof Error ? err.message : String(err)}` };
+					}
+					function restore(base) {
 						try {
-							records = JSON.parse(before.records);
-							trash = JSON.parse(before.trash);
+							records = JSON.parse(base.records);
+							trash = JSON.parse(base.trash);
 							blacklist.length = 0;
-							blacklist.push(...JSON.parse(before.blacklist));
-							handoffs = JSON.parse(before.handoffs);
-							modes = JSON.parse(before.modes);
-							excludes = JSON.parse(before.excludes);
-							state = JSON.parse(before.state);
+							blacklist.push(...JSON.parse(base.blacklist));
+							handoffs = JSON.parse(base.handoffs);
+							modes = JSON.parse(base.modes);
+							excludes = JSON.parse(base.excludes);
+							state = JSON.parse(base.state);
 							rebuild();
 						} catch {
 							/* 回滚失败时保持现状 */
@@ -512,7 +547,21 @@ export default {
 			);
 		}
 
+		function flushAudit(buffered, prev, onlyReject) {
+			const list = buffered ?? [];
+			txAudit = prev;
+			for (const entry of list) {
+				if (onlyReject && !String(entry?.op ?? "").startsWith("reject-")) continue;
+				appendAudit(entry);
+			}
+		}
+
 		function audit(entry) {
+			if (txAudit) txAudit.push(entry);
+			else appendAudit(entry);
+		}
+
+		function appendAudit(entry) {
 			try {
 				// 审计只留元数据：绝不写入 content/excerpt/quote/text 等正文。
 				const safe = {};
@@ -1986,6 +2035,24 @@ export default {
 			return `[${h.rec.id}] 历史版本 v${v.version}（不作为现行建议）· ${date} · ${scope}${statusLabel} — ${v.content}${basis}${src}${replaced}`;
 		}
 
+		function searchCacheSignature(binding, perm) {
+			const convId = binding?.conversationId || "";
+			const runId = binding?.runId || "";
+			const flag = runId ? modes.runFlags?.[runId] : null;
+			return HASH(
+				JSON.stringify({
+					perm,
+					modes: [...(perm.modes ?? [])].sort(),
+					mode: effectiveMode(convId, binding),
+					projectOnly: binding?.projectId ? isProjectOnly(binding.projectId) : false,
+					projectId: binding?.projectId ?? "",
+					taskId: currentTaskIdOf(binding),
+					epoch: dataEpoch,
+					excludeOld: !!(flag?.excludeOld || flag?.noOld || flag?.reevaluate),
+				}),
+			);
+		}
+
 		function searchText(query, opts, binding, toolCallId) {
 			if (!binding && typeof host.getConversationBinding === "function") {
 				return "无法确定当前项目或对话身份，已停止检索（不猜前台窗口）。";
@@ -1997,11 +2064,15 @@ export default {
 				return "当前对话已关闭记忆，无法检索。";
 			}
 			const budget = budgetOf(binding);
-			if (toolCallId && budget.calls.has(toolCallId)) return budget.calls.get(toolCallId);
-			if (budget.exhausted) {
-				if (toolCallId) budget.calls.set(toolCallId, "");
-				return "";
-			}
+			const cacheSig = searchCacheSignature(binding, perm);
+			const cacheKey = toolCallId ? String(toolCallId) : "";
+			const cached = cacheKey ? budget.calls.get(cacheKey) : null;
+			if (cached && cached.sig === cacheSig) return cached.text;
+			const remember = (text) => {
+				if (cacheKey) budget.calls.set(cacheKey, { sig: cacheSig, text });
+				return text;
+			};
+			if (budget.exhausted) return remember("");
 			const chargeSmall = (text) => {
 				const cost = C.estimateTokens(text);
 				if (budget.detailTokens + cost > DETAIL_RUN_TOKENS) {
@@ -2014,11 +2085,7 @@ export default {
 			const history = opts?.includeHistory === true || opts?.includeInvalidated === true;
 			const hits = searchMemories(query, { ...opts, binding, limit: 30 });
 			const versionHits = history ? searchHistoryVersions(query, opts, binding, 3) : [];
-			if (!hits.length && !versionHits.length) {
-				const none = chargeSmall("没有相关记忆。");
-				if (toolCallId) budget.calls.set(toolCallId, none);
-				return none;
-			}
+			if (!hits.length && !versionHits.length) return remember(chargeSmall("没有相关记忆。"));
 			const remaining = () => DETAIL_RUN_TOKENS - budget.detailTokens;
 			const entries = [];
 			const maxCandidates = Math.max(1, Math.min(Number(opts?.limit) || 3, 3));
@@ -2043,14 +2110,9 @@ export default {
 			}
 			entries.splice(maxCandidates); // 每次最多 3 个候选（现行+历史合计）
 			if (!entries.length) {
-				if (budget.noNewNotified) {
-					if (toolCallId) budget.calls.set(toolCallId, "");
-					return "";
-				}
+				if (budget.noNewNotified) return remember("");
 				budget.noNewNotified = true;
-				const none = chargeSmall("（已提供过的同一版本不重复展开）");
-				if (toolCallId) budget.calls.set(toolCallId, none);
-				return none;
+				return remember(chargeSmall("（已提供过的同一版本不重复展开）"));
 			}
 			const lines = [];
 			let spent = 0;
@@ -2089,9 +2151,7 @@ export default {
 				}
 			}
 			budget.detailTokens += spent;
-			const result = `${lines.join("\n")}${tail}`;
-			if (toolCallId) budget.calls.set(toolCallId, result);
-			return result;
+			return remember(`${lines.join("\n")}${tail}`);
 		}
 
 		function historyTail(opts) {
@@ -2604,6 +2664,8 @@ export default {
 		/** 同一运行内相同工具调用/相同参数重试只提交一次（幂等）。 */
 		function withToolIdempotency(tool) {
 			const exec = tool.execute;
+			// 检索缓存统一由运行预算内的 budget.calls 管理（需先校验当前权限与数据版本）
+			if (tool.name === "memory_search") return { ...tool, execute: exec };
 			return {
 				...tool,
 				async execute(toolCallId, params = {}, signal, onUpdate, bindingArg) {
@@ -2617,11 +2679,10 @@ export default {
 					const keyCall = `${runId}:${tool.name}:${toolCallId}:${paramHash}`;
 					const keyParams = `${runId}:${tool.name}:${paramHash}`;
 					if (meta.idem.has(keyCall)) return meta.idem.get(keyCall);
-					// 详细检索按每次请求计费（仅同 toolCallId 重放免费）；写入类同参数重试去重
-					if (tool.name !== "memory_search" && meta.idem.has(keyParams)) return meta.idem.get(keyParams);
+					if (meta.idem.has(keyParams)) return meta.idem.get(keyParams);
 					const result = await exec(toolCallId, params, signal, onUpdate, bindingArg);
 					meta.idem.set(keyCall, result);
-					if (tool.name !== "memory_search") meta.idem.set(keyParams, result);
+					meta.idem.set(keyParams, result);
 					return result;
 				},
 			};

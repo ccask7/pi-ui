@@ -116,12 +116,16 @@ describe("C01–C04 一致性与缓存", () => {
 		const p = await open();
 		const base = await p.op({ op: "save", content: "记住：基准保留记录 8899", scope: "project" });
 		assert.equal(base.ok, true);
-		const statePath = join(p.dir, "plugins", "memory", "data", "state.json");
-		rmSync(statePath, { force: true, recursive: true });
-		mkdirSync(statePath, { recursive: true });
+		const dataDir = join(p.dir, "plugins", "memory", "data");
+		// 模拟第二个文件替换时磁盘失败：第一个文件已经替换，必须回滚到操作前
+		p.host.__memoryBeforeReplace = ({ key }) => {
+			if (key === "state") throw new Error("simulated disk failure");
+		};
 		const failed = await p.op({ op: "save", content: "记住：不应落盘的半更新记录 9900", scope: "project" });
 		assert.equal(failed.ok, false, "部分写入失败必须明确失败");
-		rmSync(statePath, { force: true, recursive: true });
+		p.host.__memoryBeforeReplace = undefined;
+		const disk = readFileSync(join(dataDir, "memories.jsonl"), "utf8");
+		assert.equal(disk.includes("不应落盘的半更新记录"), false, "失败操作必须回滚已替换的正式文件");
 		const p2 = await open(p.dir);
 		const ids = p2.store().records.map((r) => r.content);
 		assert.ok(ids.some((x) => x.includes("基准保留记录")));
@@ -133,14 +137,28 @@ describe("C01–C04 一致性与缓存", () => {
 		const base = await p.op({ op: "save", content: "记住：异常恢复保留记录 7788", scope: "project" });
 		assert.equal(base.ok, true);
 		const dataDir = join(p.dir, "plugins", "memory", "data");
+		const memFile = join(dataDir, "memories.jsonl");
+		const original = readFileSync(memFile, "utf8");
 		writeFileSync(join(dataDir, "memories.jsonl.tmp"), JSON.stringify({ id: "badtmp", content: "临时文件半条" }) + "\n");
 		writeFileSync(join(dataDir, "state.json.tmp"), "{broken");
+		// 模拟替换第一个正式文件后进程异常退出：留下事务日志、备份与半写入正式文件
+		const txDir = join(dataDir, ".tx");
+		mkdirSync(txDir, { recursive: true });
+		writeFileSync(join(txDir, "records.bak"), original, "utf8");
+		writeFileSync(memFile, original + JSON.stringify({ id: "partial", content: "崩溃半条" }) + "\n", "utf8");
+		writeFileSync(
+			join(txDir, "journal.json"),
+			JSON.stringify({ version: 1, at: Date.now(), files: [{ key: "records", file: memFile, hash: "commit-not-reached", existed: true, backup: "records.bak" }] }),
+			"utf8",
+		);
 		const p2 = await open(p.dir);
 		const contents = p2.store().records.map((r) => r.content);
 		assert.ok(contents.some((x) => x.includes("异常恢复保留记录")));
 		assert.equal(contents.some((x) => x.includes("临时文件半条")), false);
+		assert.equal(contents.some((x) => x.includes("崩溃半条")), false, "未完成事务应回滚备份");
 		assert.equal(existsSync(join(dataDir, "memories.jsonl.tmp")), false, "启动应清理未完成临时文件");
 		assert.equal(existsSync(join(dataDir, "state.json.tmp")), false, "启动应清理未完成临时文件");
+		assert.equal(existsSync(txDir), false, "启动应清理已恢复事务日志");
 	});
 
 	it("C03 关闭记忆后重复同一工具调用不返回旧缓存内容", async () => {
@@ -168,13 +186,16 @@ describe("C01–C04 一致性与缓存", () => {
 		const second = await p.call("memory_search", { query: "端口 8899 7788" }, "cache-1", b);
 		assert.equal(String(second).includes("7788"), false, "权限收紧后不得返回已无权访问的缓存");
 		await p.op({ op: "set-project-only", enabled: false });
-		const third = await p.call("memory_search", { query: "端口 8899" }, "cache-2", b);
+		p.end("c1", "查端口", { runId: rid });
+		const rid2 = p.run("c1", "查端口");
+		const b2 = { ...b, runId: rid2 };
+		const third = await p.call("memory_search", { query: "端口 8899" }, "cache-2", b2);
 		const id = (String(third).match(/\[(m[^\]]+)\]/) ?? [])[1];
 		assert.ok(id);
 		await p.op({ op: "update", id, content: "记住：项目部署端口已改为 9900" });
-		const fourth = await p.call("memory_search", { query: "端口 8899" }, "cache-2", b);
+		const fourth = await p.call("memory_search", { query: "端口 8899" }, "cache-2", b2);
 		assert.ok(String(fourth).includes("9900"), "版本变化后缓存不得返回旧内容");
-		p.end("c1", "查端口", { runId: rid });
+		p.end("c1", "查端口", { runId: rid2 });
 	});
 
 	it("C05 重新选型/评估与历史追溯、日常查询区分", () => {
