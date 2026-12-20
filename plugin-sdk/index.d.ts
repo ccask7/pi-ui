@@ -163,6 +163,7 @@ export interface PluginRequestSnapshot {
 	query: string;
 	cwd: string;
 	projectId: string;
+	sessionFile?: string;
 	temporary?: boolean;
 	subagent?: boolean;
 	parentConversationId?: string;
@@ -222,13 +223,17 @@ export interface PluginHost {
 	/** 当前工具调用绑定的会话/项目/运行上下文（身份缺失回 null）。 */
 	getToolBinding(toolCallId: string): PluginToolBinding | null;
 	/** 按 conversationId 解析项目/会话绑定；未知回 null。 */
-	getConversationBinding(conversationId?: string): {
+	getConversationBinding(
+		conversationId?: string,
+		clientId?: string,
+	): {
 		conversationId: string;
 		cwd: string;
 		projectId: string;
 		workspaceRoots: string[];
 		temporary: boolean;
 		subagent: boolean;
+		sessionFile?: string;
 	} | null;
 	getActiveConversation(): unknown;
 	onConversationChanged(handler: () => void): () => void;

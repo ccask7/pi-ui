@@ -416,8 +416,10 @@ describe("V3 请求前注入、模式与预算", () => {
 		await p.op({ op: "set-project-only", conversationId: "c1", projectId: "d:/proj/a", on: true });
 		const ctx = p.snap("c1", "r3", "回答尽量简短 个人偏好");
 		assert.ok(!ctx || !/简短/.test(ctx.text), "仅本项目关闭个人记忆参与");
+		// 仅本项目由服务端强制禁止创建/提升个人（跨项目）记忆
 		const promote = await p.op({ op: "save", conversationId: "c1", content: "个人偏好提升", scope: "global", scopeExplicit: true });
-		assert.ok(promote.ok);
+		assert.equal(promote.ok, false);
+		assert.match(promote.text, /仅本项目|禁止/);
 	});
 
 	it("A13 请求前注入预算：总量 ≤550 tokens、≤5 条、个人 ≤150；无关零注入", async () => {

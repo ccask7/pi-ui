@@ -4378,9 +4378,17 @@ export class ClientSession {
 		workspaceRoots: string[];
 		temporary: boolean;
 		subagent: boolean;
+		sessionFile?: string;
 	} | null {
 		const conv = conversationId ? this.convs.get(String(conversationId)) : this.convs.get(this.activeId);
 		if (!conv) return null;
+		let sessionFile: string | undefined;
+		try {
+			const f = conv.session.sessionManager.getSessionFile?.();
+			if (typeof f === "string" && f) sessionFile = f;
+		} catch {
+			/* 内存会话没有转录文件 */
+		}
 		return {
 			conversationId: conv.id,
 			cwd: conv.cwd,
@@ -4388,6 +4396,7 @@ export class ClientSession {
 			workspaceRoots: [...(this.roots ?? [])],
 			temporary: !!conv.isEphemeral,
 			subagent: !!conv.isSubagent || !!conv.parentId,
+			...(sessionFile ? { sessionFile } : {}),
 		};
 	}
 
@@ -4397,6 +4406,13 @@ export class ClientSession {
 		if (!conv || !conv.cwd) return "";
 		if (conv.isSubagent || conv.parentId) return "";
 		try {
+			let sessionFile: string | undefined;
+			try {
+				const f = conv.session.sessionManager.getSessionFile?.();
+				if (typeof f === "string" && f) sessionFile = f;
+			} catch {
+				/* ignore */
+			}
 			const snapshot: PluginRequestSnapshot = {
 				conversationId: conv.id,
 				runId: this.convRunIds.get(conv.id),
@@ -4405,6 +4421,7 @@ export class ClientSession {
 				projectId: this.projectKeyOf(conv.cwd),
 				temporary: !!conv.isEphemeral,
 				subagent: false,
+				...(sessionFile ? { sessionFile } : {}),
 			};
 			const res: PluginRequestContextResult | null = this.requestContextCollector(snapshot);
 			return typeof res?.text === "string" ? res.text : "";
@@ -12320,14 +12337,30 @@ export class AgentService {
 	}
 
 	/** 插件扩展点（host.getConversationBinding）：跨客户端解析会话/项目绑定。 */
-	getConversationBindingForPlugins(conversationId?: string): {
+	getConversationBindingForPlugins(
+		conversationId?: string,
+		clientId?: string,
+	): {
 		conversationId: string;
 		cwd: string;
 		projectId: string;
 		workspaceRoots: string[];
 		temporary: boolean;
 		subagent: boolean;
+		sessionFile?: string;
 	} | null {
+		// 指定客户端时严格使用该客户端的会话绑定；未知 clientId 直接返回 null，绝不回退到别的客户端。
+		if (clientId) {
+			const cs = this.clients.get(String(clientId));
+			if (!cs) return null;
+			try {
+				return cs.getConversationBindingForPlugins(conversationId);
+			} catch {
+				return null;
+			}
+		}
+		// 没有 conversationId/clientId 时，多客户端并存即为歧义上下文：返回 null 而不是猜第一个客户端。
+		if (!conversationId && this.clients.size !== 1) return null;
 		for (const cs of this.clients.values()) {
 			try {
 				const b = cs.getConversationBindingForPlugins(conversationId);

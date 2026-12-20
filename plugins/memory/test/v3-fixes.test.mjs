@@ -24,7 +24,15 @@ function makeHost(dir, settings = {}) {
 			.replace(/\/+$/, "")
 			.toLowerCase();
 	let activeConv = "c1";
-	const setConv = (id, meta) => convMeta.set(id, { cwd: "D:/proj/A", temporary: false, subagent: false, ...meta });
+	const clientActive = new Map();
+	const setConv = (id, meta) =>
+		convMeta.set(id, {
+			cwd: "D:/proj/A",
+			temporary: false,
+			subagent: false,
+			sessionFile: `D:/sessions/${id}.jsonl`,
+			...meta,
+		});
 	setConv("c1", {});
 	let historyHits = [];
 	const historyCalls = [];
@@ -64,8 +72,13 @@ function makeHost(dir, settings = {}) {
 			return () => {};
 		},
 		getToolBinding: () => null,
-		getConversationBinding: (conversationId) => {
-			const id = String(conversationId || activeConv || "");
+		getConversationBinding: (conversationId, clientId) => {
+			let id = String(conversationId || "");
+			if (!id && clientId) {
+				id = String(clientActive.get(String(clientId)) ?? "");
+				if (!id) return null; // 指定了未知 clientId：不回退其他客户端
+			}
+			if (!id) id = String(activeConv || "");
 			const meta = convMeta.get(id);
 			if (!meta) return null;
 			return {
@@ -75,6 +88,7 @@ function makeHost(dir, settings = {}) {
 				workspaceRoots: [],
 				temporary: meta.temporary === true,
 				subagent: meta.subagent === true,
+				sessionFile: meta.sessionFile,
 			};
 		},
 		conversations: {
@@ -104,10 +118,47 @@ function makeHost(dir, settings = {}) {
 		setConv,
 		setActive: (id) => (activeConv = id),
 		getActive: () => activeConv,
+		setClientActive: (cid, convId) => clientActive.set(String(cid), String(convId)),
 		setHistory: (h) => (historyHits = h),
 		historyCalls,
 		exports,
 	};
+}
+
+async function openNew(dir, settings = {}) {
+	const h = makeHost(dir, settings);
+	await plugin.activate(h.host);
+	h.handlers.cwd.forEach((fn) => fn("D:/proj/A"));
+	const op = (body) =>
+		new Promise((resolve) => {
+			h.routes.get("POST /op")({ body }, { json: (d) => resolve(d), status: () => ({ json: (d) => resolve(d) }) });
+		});
+	const store = () => {
+		let payload = null;
+		h.routes.get("GET /store")({}, { json: (d) => (payload = d) });
+		return payload;
+	};
+	const snap = (conv, query, runId = "r1") => {
+		const meta = h.convMeta.get(conv) ?? { cwd: "D:/proj/A", temporary: false, subagent: false };
+		return h.handlers.requestContext[0]({
+			conversationId: conv,
+			runId,
+			query,
+			cwd: meta.cwd,
+			projectId: meta.cwd.toLowerCase(),
+			temporary: meta.temporary,
+			subagent: meta.subagent,
+		});
+	};
+	const run = (conv, task) => {
+		const meta = h.convMeta.get(conv) ?? { cwd: "D:/proj/A", temporary: false, subagent: false };
+		const runId = `r-${Math.random().toString(36).slice(2, 8)}`;
+		h.handlers.runEvent[0]({ type: "run_start", conversationId: conv, runId, task, cwd: meta.cwd });
+		return runId;
+	};
+	const endRun = (conv, runId) => h.handlers.runEvent[0]({ type: "run_end", conversationId: conv, runId });
+	const call = async (name, params) => h.tools.get(name).execute("call-1", params);
+	return { ...h, dir, op, store, snap, run, endRun, call };
 }
 
 async function open(settings) {
@@ -473,5 +524,228 @@ describe("审查修复：请求级注入、预算、模式生命周期、历史�
 		const ctx2 = p.snap("c2", "继续上次的任务", "r2");
 		assert.match(ctx2?.text ?? "", /多个近似任务/);
 		assert.match(ctx2?.text ?? "", /另一个任务/);
+	});
+});
+
+
+describe("第三轮审查修复", () => {
+	it("仅本轮关闭/只读/探索在 run_end 之后仍然生效，不自动写入长期记忆或任务记录", async () => {
+		for (const mode of ["off", "readonly", "explore"]) {
+			const p = await open();
+			await p.op({ op: "set-mode", conversationId: "c1", mode, scope: "run" });
+			const rid = p.run("c1", "记住，实验标记 SWITCH5468");
+			p.endRun("c1", rid);
+			await wait(60);
+			assert.equal(
+				p.store().records.some((r) => /SWITCH5468/.test(r.content)),
+				false,
+				`仅本轮 ${mode} 不得写入长期记忆`,
+			);
+			for (const { body } of readAllPluginText(p.dir)) assert.equal(body.includes("SWITCH5468"), false);
+		}
+		// 仅本轮关闭下的普通临时尝试也不得写 state.json 任务记录
+		const p = await open();
+		await p.op({ op: "set-mode", conversationId: "c1", mode: "off", scope: "run" });
+		const rid = p.run("c1", "先试一下临时探索 MARK_OFF_TRIAL");
+		p.endRun("c1", rid);
+		await wait(50);
+		assert.equal(p.store().tasks.c1, undefined);
+		for (const { body } of readAllPluginText(p.dir)) assert.equal(body.includes("MARK_OFF_TRIAL"), false);
+	});
+
+	it("仅本项目强制禁止跨项目记忆；普通名词「个人中心/全局样式」不当作个人范围", async () => {
+		const p = await open();
+		await p.op({ op: "set-project-only", conversationId: "c1", projectId: "d:/proj/a", on: true });
+		const rid = p.run("c1", "记住，个人中心使用蓝色导航");
+		p.endRun("c1", rid);
+		await wait();
+		const rec = p.store().records.find((r) => /个人中心/.test(r.content));
+		assert.ok(rec);
+		assert.equal(rec.scope, "project", "个人中心不能被识别成跨项目个人记忆");
+		p.setConv("c2", { cwd: "D:/proj/B" });
+		assert.equal(p.snap("c2", "个人中心 蓝色导航", "r2"), null);
+		const explicit = await p.op({
+			op: "save",
+			conversationId: "c1",
+			content: "蓝色导航偏好",
+			scope: "global",
+			scopeExplicit: true,
+		});
+		assert.equal(explicit.ok, false);
+		assert.match(explicit.text, /仅本项目|禁止/);
+		const rid2 = p.run("c1", "记住，保存为个人记忆：回答尽量简短");
+		p.endRun("c1", rid2);
+		await wait();
+		assert.equal(p.store().records.some((r) => r.scope === "global" && /回答尽量简短/.test(r.content)), false);
+		const p2 = await open();
+		const rid3 = p2.run("c1", "记住，全局样式使用深色");
+		p2.endRun("c1", rid3);
+		await wait();
+		assert.equal(p2.store().records.find((r) => /全局样式/.test(r.content))?.scope, "project");
+	});
+
+	it("讨论/引用/询问记忆功能不被自动保存，模型写入也被拒绝", async () => {
+		const p = await open();
+		for (const text of [
+			"我担心会被记住，暂时只是一个猜测",
+			"检查“记住密码”的按钮",
+			"请帮我看看你记住了哪些内容？",
+			"我们讨论一下记住功能的边界",
+		]) {
+			const rid = p.run("c1", text);
+			p.endRun("c1", rid);
+			await wait(40);
+		}
+		assert.equal(p.store().records.length, 0, "讨论/引用/询问不得自动生成正式记忆");
+		const rid = p.run("c1", "请帮我看看你记住了哪些内容？");
+		const out = await p.call("memory_write", { type: "fact", content: "记住密码按钮" });
+		p.endRun("c1", rid);
+		await wait();
+		assert.match(out, /拒绝|没有明确的保存授权/);
+		assert.equal(p.store().records.length, 0);
+	});
+
+	it("过期记录不能被 AI 改适用条件/依据或用户普通编辑复活，只有明确确认才重新生效", async () => {
+		const p = await open();
+		const w = await p.op({
+			op: "save",
+			content: "港口代理服务用蓝桥部署",
+			conditions: "仅限本地",
+			type: "decision",
+		});
+		assert.ok(w.ok);
+		const file = dataDirOf(p.dir, "memories.jsonl");
+		const rec = JSON.parse(
+			readFileSync(file, "utf8")
+				.trim()
+				.split(/\r?\n/)
+				.find((l) => JSON.parse(l).id === w.id),
+		);
+		rec.lastVerifiedAt = Date.now() - 31 * C.DAY_MS;
+		writeFileSync(file, `${JSON.stringify(rec)}\n`);
+		const p2 = await openNew(p.dir);
+		assert.equal(p2.snap("c1", "港口代理服务 蓝桥部署", "r1"), null, "过期后退出默认推荐");
+		const rid = p2.run("c1", "普通对话");
+		const aiEdit = await p2.call("memory_update", { id: w.id, conditions: "适用于所有环境" });
+		p2.endRun("c1", rid);
+		await wait();
+		assert.match(aiEdit, /草稿|待确认/);
+		let cur = p2.store().records.find((r) => r.id === w.id);
+		assert.equal(cur.conditions, "仅限本地", "AI 不能直接改原记录的条件");
+		assert.equal(cur.computedStatus, "needs_review");
+		assert.equal(p2.snap("c1", "港口代理服务 蓝桥部署", "r2"), null, "过期记录不得重新进入推荐");
+		const userEdit = await p2.op({ op: "update", id: w.id, conditions: "适用于所有环境" });
+		assert.equal(userEdit.ok, true);
+		cur = p2.store().records.find((r) => r.id === w.id);
+		assert.equal(cur.computedStatus, "needs_review", "编辑条件不等于验证真实性");
+		assert.equal(p2.snap("c1", "港口代理服务 蓝桥部署", "r3"), null);
+		const confirmed = await p2.op({ op: "confirm", id: w.id, conversationId: "c1" });
+		assert.equal(confirmed.ok, true);
+		assert.match(p2.snap("c1", "港口代理服务 蓝桥部署", "r4")?.text ?? "", /蓝桥部署/);
+	});
+
+	it("写入阶段超长内容明确拒绝或完整保存，不静默截断", async () => {
+		const p = await open();
+		const body = `${"甲".repeat(850)} 禁止部署到生产环境。`;
+		const res = await p.op({ op: "save", content: body, type: "convention" });
+		assert.equal(res.ok, true);
+		const rec = p.store().records.find((r) => r.id === res.id);
+		assert.equal(rec.content.length, body.length, "867+ 字符必须完整保存，不得截断到 800");
+		assert.match(rec.content, /禁止部署到生产环境/);
+		const disk = readFileSync(dataDirOf(p.dir, "memories.jsonl"), "utf8");
+		assert.match(disk, /禁止部署到生产环境/);
+		const tooLong = await p.op({ op: "save", content: "乙".repeat(4001), type: "fact" });
+		assert.equal(tooLong.ok, false);
+		assert.match(tooLong.text, /上限|未截断/);
+	});
+
+	it("停用旧记忆的意图优先于新增：不要再参考旧端口 → 停用旧条目不产生新规则", async () => {
+		const p = await open();
+		const w = await p.op({ op: "save", content: "端口 8788", type: "fact" });
+		const rid = p.run("c1", "不要再参考之前的端口 8788");
+		const toolTry = await p.call("memory_write", { type: "convention", content: "不要再参考之前的端口 8788" });
+		p.endRun("c1", rid);
+		await wait(60);
+		assert.match(toolTry, /拒绝|没有明确的保存授权/);
+		const old = p.store().records.find((r) => r.id === w.id);
+		assert.equal(old.computedStatus, "disabled", "旧记忆应被停用");
+		assert.equal(p.store().records.length, 1, "不得另外生成一条相互矛盾的记忆");
+		assert.equal(p.snap("c1", "端口 8788", "r2"), null);
+	});
+
+	it("关闭记忆期间的消息不能通过后续历史检索重新返回（按会话时间窗），关闭前内容仍可查", async () => {
+		const p = await open();
+		const before = Date.now() - 10_000;
+		await p.op({ op: "set-mode", conversationId: "c1", mode: "off", scope: "conversation" });
+		await wait(15);
+		const during = Date.now();
+		await wait(5);
+		await p.op({ op: "set-mode", conversationId: "c1", mode: "standard", scope: "conversation" });
+		p.setConv("c2", { cwd: "D:/proj/A", sessionFile: "D:/sessions/c2.jsonl" });
+		p.setActive("c2");
+		p.setHistory([
+			{
+				conversationId: "D:/sessions/c1.jsonl",
+				title: "c1",
+				messageId: "m-during",
+				role: "user",
+				timestamp: during,
+				excerpt: "关闭期间的临时讨论 橘子",
+			},
+			{
+				conversationId: "D:/sessions/c1.jsonl",
+				title: "c1",
+				messageId: "m-before",
+				role: "user",
+				timestamp: before,
+				excerpt: "关闭之前的正常讨论 橘子",
+			},
+			{
+				conversationId: "D:/sessions/c1.jsonl",
+				title: "c1",
+				messageId: "m-notime",
+				role: "user",
+				timestamp: 0,
+				excerpt: "缺少时间戳 橘子",
+			},
+		]);
+		const res = await p.op({ op: "history-search", conversationId: "c2", query: "橘子" });
+		assert.equal(res.hits.some((h) => h.messageId === "m-during"), false, "关闭期间消息不得返回");
+		assert.equal(res.hits.some((h) => h.messageId === "m-notime"), false);
+		assert.equal(res.hits.some((h) => h.messageId === "m-before"), true, "关闭前历史仍可追溯");
+		for (const { body } of readAllPluginText(p.dir)) assert.equal(body.includes("关闭期间的临时讨论"), false);
+	});
+
+	it("多客户端身份：/store 与 /op 按请求的 clientId 解析各自项目，未知 clientId 不回退他人", async () => {
+		const p = await open();
+		await p.op({ op: "save", content: "A 项目记录 CLIENT_A", type: "fact" });
+		p.setConv("c2", { cwd: "D:/proj/B", sessionFile: "D:/sessions/c2.jsonl" });
+		p.setClientActive("winA", "c1");
+		p.setClientActive("winB", "c2");
+		p.setActive("c1");
+		const getStore = (cid) => {
+			let out = null;
+			p.routes.get("GET /store")({ headers: { "x-pi-client-id": cid } }, { json: (d) => (out = d) });
+			return out;
+		};
+		const a = getStore("winA");
+		const b = getStore("winB");
+		const unknown = getStore("winX");
+		assert.equal(a.projectId, "d:/proj/a");
+		assert.ok(a.records.some((r) => /CLIENT_A/.test(r.content)));
+		assert.equal(b.projectId, "d:/proj/b");
+		assert.equal(b.records.some((r) => /CLIENT_A/.test(r.content)), false);
+		assert.equal(b.records.length, 0);
+		assert.equal(unknown.records.length, 0, "未知 clientId 不得回退到其他客户端的项目");
+		const res = await new Promise((resolve) => {
+			p.routes.get("POST /op")(
+				{ headers: { "x-pi-client-id": "winB" }, body: { op: "save", content: "B 项目记录 CLIENT_B", type: "fact" } },
+				{ json: resolve },
+			);
+		});
+		assert.equal(res.ok, true);
+		const b2 = getStore("winB");
+		assert.ok(b2.records.some((r) => /CLIENT_B/.test(r.content)));
+		assert.equal(b2.projectId, "d:/proj/b");
 	});
 });

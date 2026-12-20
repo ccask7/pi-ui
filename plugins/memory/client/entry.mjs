@@ -126,15 +126,30 @@ function scopeLabel(rec) {
 	return "项目";
 }
 
+function memoryClientId() {
+	try {
+		return String(sessionStorage.getItem("pi-web-client-id") ?? "");
+	} catch {
+		return "";
+	}
+}
+
+function apiHeaders(extra) {
+	const headers = { accept: "application/json", ...(extra ?? {}) };
+	const cid = memoryClientId();
+	if (cid) headers["x-pi-client-id"] = cid;
+	return headers;
+}
+
 async function apiGet(path) {
-	const res = await fetch(`${API}${path}`, { headers: { accept: "application/json" }, credentials: "same-origin" });
+	const res = await fetch(`${API}${path}`, { headers: apiHeaders(), credentials: "same-origin" });
 	return res.json();
 }
 
 async function apiPost(path, body) {
 	const res = await fetch(`${API}${path}`, {
 		method: "POST",
-		headers: { "content-type": "application/json", accept: "application/json" },
+		headers: apiHeaders({ "content-type": "application/json" }),
 		credentials: "same-origin",
 		body: JSON.stringify(body ?? {}),
 	});
@@ -750,7 +765,7 @@ const view = {
 					<h4>备份与导出</h4>
 					<div class="mem-muted">受管快照最多 5 份、保留 ≤30 天；最晚清理时间由保留策略控制。已排除来源 ${d.excludes?.conversations ?? 0} 个会话 / ${d.excludes?.messages ?? 0} 条消息。</div>
 					<div class="mem-actions">
-						<a class="mem-btn" href="${API}/export" target="_blank" rel="noopener">导出整库 JSON</a>
+						<a class="mem-btn" href="${API}/export?clientId=${encodeURIComponent(memoryClientId())}" target="_blank" rel="noopener">导出整库 JSON</a>
 						<button class="mem-btn" data-op="clean-backups">清理旧快照</button>
 					</div>
 					${backups.length ? `<div class="mem-muted" style="margin-top:6px">${backups.map((b) => `${esc(b.name)}（${esc(fmtTime(b.at))}）`).join("<br/>")}</div>` : `<div class="mem-muted">暂无受管快照。</div>`}

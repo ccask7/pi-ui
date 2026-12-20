@@ -45,6 +45,8 @@ const BUDGET_PROJECT_TOKENS = 400;
 const BUDGET_MAX_ITEMS = 5;
 /** 详细检索（工具/追溯）每次运行累计新增上限。 */
 const DETAIL_RUN_TOKENS = 2000;
+/** 单字段存储上限：超过明确拒绝（绝不静默截断后提示保存成功）。 */
+const MAX_FIELD_CHARS = 4000;
 
 const HASH = (text) => createHash("sha256").update(String(text ?? "")).digest("hex").slice(0, 24);
 
@@ -73,13 +75,13 @@ export default {
 
 		const obs = createObserver({ dataDir: dir, log: (lvl, ...args) => host.log(lvl, ...args) });
 		const policy = createPolicy({ now: nowMs });
-		const { parseTemporal, analyzeUtterance, rememberClause, clauseForCorrection, exclusionSegments } = policy;
+		const { parseTemporal, analyzeUtterance, rememberClause, clauseForCorrection, disableClause, exclusionSegments } = policy;
 
 		let records = [];
 		let trash = [];
 		const blacklist = [];
 		let handoffs = [];
-		let modes = { version: 1, modes: {}, runModes: {}, projectOnly: {}, runFlags: {}, activeHandoff: {} };
+		let modes = { version: 1, modes: {}, runModes: {}, projectOnly: {}, runFlags: {}, activeHandoff: {}, closedWindows: {} };
 		let excludes = { version: 1, conversations: [], messages: [], hashes: [], blocks: [] };
 		let state = { version: 3, provided: {}, cost: {}, tasks: {}, lastHousekeep: 0, undo: [] };
 		let readonly = false;
@@ -300,6 +302,8 @@ export default {
 					projectOnly: m.projectOnly && typeof m.projectOnly === "object" ? m.projectOnly : {},
 					runFlags: m.runFlags && typeof m.runFlags === "object" ? m.runFlags : {},
 					activeHandoff: m.activeHandoff && typeof m.activeHandoff === "object" ? m.activeHandoff : {},
+					closedWindows:
+						m.closedWindows && typeof m.closedWindows === "object" ? m.closedWindows : {},
 				};
 			}
 			const ex = safeJsonRead(excludesFile, null);
@@ -311,8 +315,18 @@ export default {
 					hashes: Array.isArray(ex.hashes) ? ex.hashes.map(String) : [],
 					blocks: Array.isArray(ex.blocks)
 						? ex.blocks
-								.filter((b) => b && Number(b.len) >= 3 && typeof b.hash === "string")
-								.map((b) => ({ len: Math.round(Number(b.len)), hash: String(b.hash) }))
+								.filter(
+									(b) =>
+										b &&
+										Number(b.len) >= 3 &&
+										((Number.isFinite(Number(b.h1)) && Number.isFinite(Number(b.h2))) ||
+											typeof b.hash === "string"),
+								)
+								.map((b) =>
+									Number.isFinite(Number(b.h1)) && Number.isFinite(Number(b.h2))
+										? { len: Math.round(Number(b.len)), h1: Number(b.h1) >>> 0, h2: Number(b.h2) >>> 0 }
+										: { len: Math.round(Number(b.len)), hash: String(b.hash) },
+								)
 								.slice(-500)
 						: [],
 				};
@@ -521,10 +535,18 @@ export default {
 		function resolveBinding(binding) {
 			let b = binding && typeof binding === "object" ? { ...binding } : {};
 			const hasHostBinding = typeof host.getConversationBinding === "function";
-			if ((!b.conversationId || !b.cwd) && hasHostBinding) {
+			if ((!b.conversationId || !b.cwd || !b.sessionFile) && hasHostBinding) {
 				try {
-					const live = host.getConversationBinding(b.conversationId);
-					if (live) b = { ...live, ...b, cwd: b.cwd || live.cwd, conversationId: b.conversationId || live.conversationId };
+					const live = host.getConversationBinding(b.conversationId, b.clientId);
+					if (live) {
+						b = {
+							...live,
+							...b,
+							cwd: b.cwd || live.cwd,
+							conversationId: b.conversationId || live.conversationId,
+							sessionFile: b.sessionFile || live.sessionFile,
+						};
+					}
 				} catch {
 					/* 保持原样 */
 				}
@@ -553,6 +575,7 @@ export default {
 				temporary: snapshot.temporary === true,
 				subagent: snapshot.subagent === true,
 				parentConversationId: snapshot.parentConversationId,
+				sessionFile: snapshot.sessionFile,
 			};
 		}
 
@@ -560,17 +583,27 @@ export default {
 		function getMode(convId) {
 			return C.MODES.includes(modes.modes?.[convId]) ? modes.modes[convId] : "standard";
 		}
+		function maskRank(mode) {
+			return { standard: 0, explore: 1, readonly: 2, off: 3 }[mode] ?? 0;
+		}
+		function stricterMode(a, b) {
+			return maskRank(b) > maskRank(a) ? b : a;
+		}
 		function effectiveMode(convId, binding) {
 			if (binding?.temporary) return "off";
+			// 运行结束后的异步处理沿用该轮实际生效的模式快照（不因清理 runMode 而放宽权限）。
+			if (binding?.modeOverride && C.MODES.includes(binding.modeOverride)) return binding.modeOverride;
+			const base = getMode(convId);
 			const runId = binding?.runId || "";
 			const rm = modes.runModes?.[convId];
 			if (rm && C.MODES.includes(rm.mode)) {
 				// 仅本轮覆盖：pending = 尚未绑定到下一轮；appliedRunId = 已绑定到该轮。
-				if (rm.pending) return rm.mode;
-				if (runId && rm.appliedRunId === runId) return rm.mode;
-				if (rm.appliedRunId && runId && rm.appliedRunId !== runId) return getMode(convId);
+				if (rm.pending || (runId && rm.appliedRunId === runId)) {
+					// 只能收紧不能放宽：对话已关闭时本轮不能被改成标准/只读/探索。
+					return stricterMode(base, rm.mode);
+				}
 			}
-			return getMode(convId);
+			return base;
 		}
 		function isProjectOnly(projectId) {
 			return modes.projectOnly?.[projectId] === true;
@@ -592,6 +625,59 @@ export default {
 		if (typeof host.onConversationChanged === "function") {
 			host.onConversationChanged(() => updateModeBadge());
 		}
+		/** 关闭记忆期间的时间窗（只存会话键与时间戳，不存正文）；历史检索据此过滤关闭期间的消息。 */
+		function normPathKey(p) {
+			return String(p ?? "")
+				.replace(/\\/g, "/")
+				.replace(/\/+$/, "")
+				.toLowerCase();
+		}
+		function closedWindowKey(binding, convId) {
+			return normPathKey(binding?.sessionFile) || convId || "unknown";
+		}
+		function markClosedWindow(convId, open) {
+			if (!convId) return false;
+			const binding = resolveBinding({ conversationId: convId });
+			if (binding?.temporary) return false;
+			const key = closedWindowKey(binding, convId);
+			const list = (modes.closedWindows[key] = modes.closedWindows[key] ?? []);
+			if (open) {
+				if (list.some((w) => !w.to)) return false;
+				list.push({ from: nowMs(), to: 0, conversationId: convId, sessionFile: binding?.sessionFile || undefined });
+				if (list.length > 200) list.splice(0, list.length - 200);
+				return true;
+			}
+			let changed = false;
+			for (const w of list) {
+				if (!w.to) {
+					w.to = nowMs();
+					changed = true;
+				}
+			}
+			return changed;
+		}
+		function isTimeWindowExcluded(hit) {
+			const conv = String(hit?.conversationId ?? "");
+			const ts = Number(hit?.timestamp) || 0;
+			const hitPath = normPathKey(conv);
+			for (const [key, list] of Object.entries(modes.closedWindows ?? {})) {
+				for (const w of list ?? []) {
+					const winPath = normPathKey(w.sessionFile);
+					const match =
+						(!!winPath && winPath === hitPath) ||
+						w.conversationId === conv ||
+						key === conv ||
+						(!!winPath && hitPath.endsWith(winPath));
+					if (!match) continue;
+					const from = Number(w.from) || 0;
+					const to = Number(w.to) || nowMs();
+					if (!ts) return true; // 缺少时间戳时保守排除
+					if (ts >= from && ts <= to) return true;
+				}
+			}
+			return false;
+		}
+
 		function isConversationExcluded(convId) {
 			return !!convId && excludes.conversations.includes(convId);
 		}
@@ -620,15 +706,65 @@ export default {
 		function hashExact(text) {
 			return createHash("sha256").update(String(text ?? "")).digest("hex").slice(0, 32);
 		}
+		// 排除片段匹配：按长度分组的双 32 位滚动哈希（O(文本长度 × 不同长度)），
+		// 不再对每个片段逐字符做 SHA-256；只保存长度与数值哈希，不存可读正文。
+		const ROLL_BASE1 = 0x9e3779b1;
+		const ROLL_BASE2 = 0x85ebca6b;
+		const rollPowCache = new Map();
+		function rollPow(base, exp) {
+			const key = `${base}:${exp}`;
+			let v = rollPowCache.get(key);
+			if (v !== undefined) return v;
+			v = 1 >>> 0;
+			for (let i = 0; i < exp; i += 1) v = Math.imul(v, base) >>> 0;
+			if (rollPowCache.size > 2048) rollPowCache.clear();
+			rollPowCache.set(key, v);
+			return v;
+		}
+		function rollHash(vals, start, len, base) {
+			let h = 0;
+			for (let i = 0; i < len; i += 1) h = (Math.imul(h, base) + vals[start + i] + 1) >>> 0;
+			return h;
+		}
+		function codePoints(text) {
+			return [...String(text ?? "")].map((ch) => ch.codePointAt(0) >>> 0);
+		}
 		function isTextExcluded(text) {
 			const raw = String(text ?? "");
 			if (!raw) return false;
 			if (excludes.hashes.includes(HASH(raw))) return true;
-			for (const b of excludes.blocks ?? []) {
-				const chars = [...raw];
-				if (b.len > chars.length) continue;
-				for (let i = 0; i + b.len <= chars.length; i += 1) {
-					if (hashExact(chars.slice(i, i + b.len).join("")) === b.hash) return true;
+			const blocks = excludes.blocks ?? [];
+			if (!blocks.length) return false;
+			const vals = codePoints(raw);
+			const byLen = new Map();
+			const legacy = [];
+			for (const b of blocks) {
+				if (b.h1 !== undefined && b.h2 !== undefined) {
+					let set = byLen.get(b.len);
+					if (!set) byLen.set(b.len, (set = new Set()));
+					set.add(`${b.h1}:${b.h2}`);
+				} else if (b.hash && b.len >= 3) {
+					legacy.push(b);
+				}
+			}
+			for (const [len, set] of byLen) {
+				if (len > vals.length) continue;
+				const p1 = rollPow(ROLL_BASE1, len - 1);
+				const p2 = rollPow(ROLL_BASE2, len - 1);
+				let h1 = rollHash(vals, 0, len, ROLL_BASE1);
+				let h2 = rollHash(vals, 0, len, ROLL_BASE2);
+				if (set.has(`${h1}:${h2}`)) return true;
+				for (let i = 1; i + len <= vals.length; i += 1) {
+					h1 = (Math.imul((h1 - Math.imul(vals[i - 1] + 1, p1)) >>> 0, ROLL_BASE1) + vals[i + len - 1] + 1) >>> 0;
+					h2 = (Math.imul((h2 - Math.imul(vals[i - 1] + 1, p2)) >>> 0, ROLL_BASE2) + vals[i + len - 1] + 1) >>> 0;
+					if (set.has(`${h1}:${h2}`)) return true;
+				}
+			}
+			// 兼容旧版 SHA 片段（仅历史数据）
+			for (const b of legacy) {
+				if (b.len > vals.length) continue;
+				for (let i = 0; i + b.len <= vals.length; i += 1) {
+					if (hashExact(vals.slice(i, i + b.len).map((c) => String.fromCodePoint(c)).join("")) === b.hash) return true;
 				}
 			}
 			for (const seg of raw.split(/[：:，,。.!！？?；;\n]+/)) {
@@ -655,10 +791,13 @@ export default {
 			if (text) {
 				hashes.push(HASH(text));
 				for (const seg of exclusionSegments(text)) {
-					const chars = [...seg];
-					const hashVal = hashExact(seg);
-					if (!excludes.blocks.some((b) => b.len === chars.length && b.hash === hashVal)) {
-						excludes.blocks.push({ len: chars.length, hash: hashVal });
+					const vals = codePoints(seg);
+					const len = vals.length;
+					if (len < 3) continue;
+					const h1 = rollHash(vals, 0, len, ROLL_BASE1);
+					const h2 = rollHash(vals, 0, len, ROLL_BASE2);
+					if (!excludes.blocks.some((b) => b.len === len && b.h1 === h1 && b.h2 === h2)) {
+						excludes.blocks.push({ len, h1, h2 });
 						changed = true;
 					}
 				}
@@ -741,6 +880,18 @@ export default {
 			const { sourceKind = "agent", binding = null, explicitUser = false, scopeConfirmed = false } = opts;
 			const gate = writeGate(binding, { sourceKind, explicitUser, scopeConfirmed });
 			if (!gate.ok) return gate;
+			// 超长内容明确拒绝，绝不静默截断后声称保存成功。
+			for (const [field, label] of [
+				["content", "正文"],
+				["excerpt", "原话"],
+				["rationale", "依据"],
+				["conditions", "适用条件"],
+				["counterexample", "反例"],
+			]) {
+				if (String(input?.[field] ?? "").length > MAX_FIELD_CHARS) {
+					return { ok: false, text: `拒绝：${label}超过 ${MAX_FIELD_CHARS} 字符上限，未保存（未截断）；请精简内容或把原文放到来源/原话。` };
+				}
+			}
 			const rec = C.normalizeRecord(input, now);
 			if (!rec.content) return { ok: false, text: "拒绝：content 为空" };
 
@@ -753,6 +904,9 @@ export default {
 			const scopeExplicit = input.scopeExplicit === true || opts.scopeExplicit === true || temporal.personalAsked;
 			if (scope === "global" && !scopeExplicit) {
 				scope = "project"; // 没有明确表达跨项目 → 默认当前项目
+			}
+			if (scope === "global" && isProjectOnly(binding.projectId)) {
+				return { ok: false, text: "当前项目已开启仅本项目：禁止保存或提升为个人（跨项目）记忆。" };
 			}
 			if (scope === "global") scopeKey = "global";
 			else {
@@ -927,12 +1081,43 @@ export default {
 			if (patch.confirm === true && !explicitUser) {
 				return { ok: false, text: "拒绝：确认/转正只能由用户明确操作，模型不能自行确认待确认候选。" };
 			}
+			// 非明确授权的模型调用不能修改有效期/复核周期/状态（防止绕过复核让旧记忆重新生效）。
+			if (
+				!explicitUser &&
+				(patch.status !== undefined ||
+					patch.validUntil !== undefined ||
+					patch.deadlineDays !== undefined ||
+					patch.reviewDays !== undefined ||
+					patch.clearReview === true)
+			) {
+				return { ok: false, text: "拒绝：有效期、复核周期与状态只能由用户明确确认或复核更新。" };
+			}
+			for (const [field, label] of [
+				["content", "正文"],
+				["excerpt", "原话"],
+				["rationale", "依据"],
+				["conditions", "适用条件"],
+				["counterexample", "反例"],
+			]) {
+				if (patch[field] !== undefined && String(patch[field] ?? "").length > MAX_FIELD_CHARS) {
+					return { ok: false, text: `拒绝：${label}超过 ${MAX_FIELD_CHARS} 字符上限，未保存（未截断）。` };
+				}
+			}
 			const nextContent =
-				patch.content !== undefined ? String(patch.content).replace(/\s+/g, " ").trim().slice(0, 800) : rec.content;
+				patch.content !== undefined ? String(patch.content).replace(/\s+/g, " ").trim() : rec.content;
 			if (!nextContent) return { ok: false, text: "拒绝：content 为空" };
 			const contentChanged = nextContent !== rec.content;
-			// 模型推断/非明确授权的修改一律只形成独立差异草稿，不覆盖原记录。
-			if (contentChanged && !explicitUser) {
+			const nextConditions = patch.conditions !== undefined ? String(patch.conditions ?? "") : rec.conditions;
+			const nextRationale = patch.rationale !== undefined ? String(patch.rationale ?? "") : rec.rationale;
+			const nextCounter = patch.counterexample !== undefined ? String(patch.counterexample ?? "") : rec.counterexample;
+			const materialChange =
+				contentChanged ||
+				nextConditions !== rec.conditions ||
+				nextRationale !== rec.rationale ||
+				nextCounter !== rec.counterexample ||
+				(patch.type !== undefined && patch.type !== rec.type);
+			// 模型推断/非明确授权的任何内容/条件/依据修改都只形成独立差异草稿，不覆盖原记录。
+			if (materialChange && !explicitUser) {
 				const draft = writeMemory(
 					{
 						...rec,
@@ -941,6 +1126,8 @@ export default {
 						excerpt: patch.excerpt ?? rec.excerpt,
 						conditions: patch.conditions ?? rec.conditions,
 						rationale: patch.rationale ?? rec.rationale,
+						counterexample: patch.counterexample ?? rec.counterexample,
+						type: patch.type ?? rec.type,
 						changeNote: patch.changeNote ?? `模型建议修改 [${rec.id}]`,
 						source: { ...rec.source, kind: "agent" },
 						confirmedBy: "auto",
@@ -975,16 +1162,17 @@ export default {
 				return { ok: false, text: `拒绝：疑似包含凭据（${secret.hit}）` };
 			}
 			const now = nowMs();
+			const wasInactive = C.statusOf(rec, now) !== C.STATUS.active;
 			const before = { ...rec };
 			if (contentChanged || patch.conditions !== undefined || patch.rationale !== undefined) {
 				addVersionSnapshot(rec, patch.changeNote, sourceKind);
 				rec.version = (Number(rec.version) || 1) + 1;
 			}
 			if (patch.content !== undefined) rec.content = nextContent;
-			if (patch.excerpt !== undefined) rec.excerpt = String(patch.excerpt ?? "").slice(0, 2000);
-			if (patch.rationale !== undefined) rec.rationale = String(patch.rationale ?? "").slice(0, 600);
-			if (patch.conditions !== undefined) rec.conditions = String(patch.conditions ?? "").slice(0, 600);
-			if (patch.counterexample !== undefined) rec.counterexample = String(patch.counterexample ?? "").slice(0, 600);
+			if (patch.excerpt !== undefined) rec.excerpt = String(patch.excerpt ?? "");
+			if (patch.rationale !== undefined) rec.rationale = String(patch.rationale ?? "");
+			if (patch.conditions !== undefined) rec.conditions = String(patch.conditions ?? "");
+			if (patch.counterexample !== undefined) rec.counterexample = String(patch.counterexample ?? "");
 			if (patch.changeNote !== undefined) rec.changeNote = String(patch.changeNote ?? "").slice(0, 200);
 			if (patch.topics !== undefined) rec.topics = C.normalizeTopics(patch.topics);
 			if (Array.isArray(patch.tags))
@@ -1000,6 +1188,9 @@ export default {
 			if (patch.deadlineDays !== undefined) rec.validUntil = now + Math.max(1, Number(patch.deadlineDays) || 1) * C.DAY_MS;
 			if (patch.scope && C.SCOPES.includes(patch.scope) && patch.scope !== rec.scope) {
 				if (patch.scope === "global" && !explicitUser) return { ok: false, text: "拒绝：跨项目范围需用户明确指定。" };
+				if (patch.scope === "global" && binding && isProjectOnly(binding.projectId)) {
+					return { ok: false, text: "当前项目已开启仅本项目：禁止提升为个人（跨项目）记忆。" };
+				}
 				rec.scope = patch.scope;
 				if (patch.scope === "global") {
 					rec.scopeKey = "global";
@@ -1013,20 +1204,22 @@ export default {
 				rec.reviewAt = 0;
 				rec.verifiedUnknown = false;
 			}
-			if (contentChanged || patch.conditions !== undefined || patch.rationale !== undefined || patch.confirm) {
-				rec.lastVerifiedAt = now;
-				rec.verifiedUnknown = false;
-				if (rec.status === C.STATUS.needs_review) rec.status = C.STATUS.active;
-				rec.reviewAt = 0;
-				if (patch.confirm) rec.lastReviewedAt = now;
-			}
-			if (rec.quarantined && patch.confirm === true) {
+			// 只有用户明确确认（confirm）或独立复核入口才刷新核实时间/恢复推荐；
+			// 编辑内容、修改适用条件/依据说明都不自动续期（过期记录不会因改说明复活）。
+			if (patch.confirm === true) {
 				rec.quarantined = false;
 				rec.confirmedBy = "user";
 				rec.author = "user";
-				rec.status = C.STATUS.active;
 				rec.lastVerifiedAt = now;
+				rec.lastReviewedAt = now;
+				rec.verifiedUnknown = false;
 				rec.reviewAt = 0;
+				if (rec.status === C.STATUS.needs_review || rec.status === C.STATUS.expired || rec.status === C.STATUS.active) {
+					rec.status = C.STATUS.active;
+				}
+			} else if (wasInactive && rec.status === C.STATUS.active) {
+				// 原本已过期/待复核的记录不能被普通编辑重新变成有效
+				rec.status = C.STATUS.needs_review;
 			}
 			rec.updatedAt = now;
 			rebuild();
@@ -1817,7 +2010,7 @@ export default {
 					return { ok: false, text: "已排除这段：不写入记忆、交接或后续检索" };
 				});
 			}
-			if (analysis.kind === "quoted-example" || analysis.kind === "question") return null;
+			if (["quoted-example", "question", "meta-discussion"].includes(analysis.kind)) return null;
 			const temporal = parseTemporal(task, binding);
 			if (analysis.kind === "correction") {
 				const clause = clauseForCorrection(task);
@@ -1841,11 +2034,27 @@ export default {
 				return { ok: false, text: "没有找到可以更正的唯一记忆，未自动保存（避免把普通指令记成长期记忆）。" };
 			}
 			if (analysis.kind === "disable-intent") {
-				const hits = searchMemories(task, { binding, limit: 3 }).filter((h) => h.relevance >= 0.25);
+				const targetQuery = disableClause(task);
+				const hits = searchMemories(targetQuery, { binding, limit: 5 }).filter(
+					(h) =>
+						h.relevance >= 0.2 ||
+						(targetQuery.length >= 2 && h.rec.content.includes(targetQuery)) ||
+						(targetQuery.length >= 2 && targetQuery.includes(h.rec.content)),
+				);
 				if (hits.length === 1) {
-					return mutate(() => forgetMemory(hits[0].rec.id, INVALIDATE, { binding, sourceKind: "auto", explicitUser: true }));
+					return mutate(() =>
+						forgetMemory(hits[0].rec.id, INVALIDATE, {
+							binding,
+							sourceKind: "auto",
+							explicitUser: true,
+						}),
+					);
 				}
-				return { ok: false, multiple: hits.length > 1, text: "没有唯一匹配的记忆；请在记忆页选择要停用的条目。" };
+				if (hits.length > 1) {
+					const ids = hits.slice(0, 3).map((h) => `[${h.rec.id}] ${h.rec.content.slice(0, 40)}`).join("；");
+					return { ok: false, multiple: true, text: `找到多条可能匹配的记忆，未自动停用：${ids}。请在记忆页选择要停用的条目。` };
+				}
+				return { ok: false, text: "没有找到唯一匹配的记忆，未自动停用（不会另存一条新规则）。" };
 			}
 			if (analysis.kind !== "remember") {
 				// 普通开发指令/探索尝试：不得自动形成长期记忆；任务尝试/例外由 run_end 统一记录。
@@ -1970,8 +2179,10 @@ export default {
 					if (!binding) return "无法确定当前项目/对话身份，已停止保存（不猜前台窗口）。";
 					const runTask = runMeta.get(binding.conversationId)?.task ?? "";
 					let analysis = analyzeUtterance(runTask);
-					if (analysis.kind === "negated-remember") {
-						return "用户要求不要记住这段，已拒绝写入。";
+					if (
+						["negated-remember", "quoted-example", "question", "meta-discussion", "disable-intent"].includes(analysis.kind)
+					) {
+						return "当前消息没有明确的保存授权（否定/引用/讨论/疑问/停用），已拒绝写入。";
 					}
 					const userClause = analysis.kind === "remember" ? rememberClause(runTask) : analysis.kind === "correction" ? clauseForCorrection(runTask) : "";
 					const negWordRe = /不要|别|不再|禁止|勿|无需|不用|never|not\b|don't/i;
@@ -2254,10 +2465,6 @@ export default {
 				subagent: ev?.subagent === true,
 				parentConversationId: ev?.parentConversationId,
 			};
-			const modeAtEvent = ev?.temporary ? "off" : effectiveMode(convId, evBinding);
-			// 仅标准/探索模式记录统计；关闭、临时、只读不写任何使用统计/事件。
-			const statsAllowed =
-				!readonly && !evBinding.temporary && !evBinding.subagent && modeAtEvent !== "off" && modeAtEvent !== "readonly";
 			if (ev?.type === "run_start") {
 				runMeta.set(convId, {
 					runId: ev.runId || "",
@@ -2280,17 +2487,41 @@ export default {
 						persistModes();
 					}
 				}
+				const modeStart = ev?.temporary ? "off" : effectiveMode(convId, { ...evBinding, runId: ev.runId || "" });
+				// 仅本轮关闭：记录关闭期间的时间窗（只存会话键/时间戳），历史检索据此过滤。
+				if (modeStart === "off" && !evBinding.temporary && getMode(convId) !== "off") {
+					if (markClosedWindow(convId, true)) persistModes();
+				}
+				const statsAllowed =
+					!readonly && !evBinding.temporary && !evBinding.subagent && modeStart !== "off" && modeStart !== "readonly";
 				if (statsAllowed) obs.startTurn(convId);
 				return;
 			}
 			if (ev?.type === "tool_start") {
 				runMeta.get(convId)?.tools.add(ev.toolName ?? "");
-				if (statsAllowed) obs.call(ev.toolName, convId);
+				const modeNow = ev?.temporary ? "off" : effectiveMode(convId, evBinding);
+				if (!readonly && !evBinding.temporary && !evBinding.subagent && modeNow !== "off" && modeNow !== "readonly") {
+					obs.call(ev.toolName, convId);
+				}
 				return;
 			}
 			if (ev?.type !== "run_end") return;
 			const meta = runMeta.get(convId);
 			runMeta.delete(convId);
+			const binding = {
+				conversationId: convId,
+				runId: ev.runId || meta?.runId || "",
+				cwd: ev.cwd || meta?.cwd || cwd,
+				projectId: projectKeyOf(ev.cwd || meta?.cwd || cwd),
+				temporary: ev.temporary === true || meta?.temporary === true,
+				subagent: ev.subagent === true || meta?.subagent === true,
+				sessionFile: resolveBinding({ conversationId: convId })?.sessionFile,
+			};
+			// 在任何清理之前锁定本轮实际生效的模式；后续异步收尾沿用该快照。
+			const modeNow = binding.temporary ? "off" : effectiveMode(convId, binding);
+			const bindingWithMode = { ...binding, modeOverride: modeNow };
+			const statsAllowed =
+				!readonly && !binding.temporary && !binding.subagent && modeNow !== "off" && modeNow !== "readonly";
 			const bucket = runs.get(convId);
 			if (statsAllowed) {
 				if (bucket?.returned?.size) {
@@ -2305,41 +2536,44 @@ export default {
 				delete modes.runFlags[ev.runId];
 				persistModes();
 			}
+			// 仅本轮关闭窗口在本轮结束时关闭（对话级关闭保留窗口直到切回其他模式）。
+			let modesChanged = false;
+			if (modeNow === "off" && !binding.temporary && getMode(convId) !== "off") {
+				modesChanged = markClosedWindow(convId, false) || modesChanged;
+			}
 			const rm = modes.runModes?.[convId];
 			if (rm && rm.appliedRunId && rm.appliedRunId === (ev.runId || meta?.runId)) {
 				delete modes.runModes[convId];
-				persistModes();
+				modesChanged = true;
 			}
-			const binding = {
-				conversationId: convId,
-				runId: ev.runId || meta?.runId || "",
-				cwd: ev.cwd || meta?.cwd || cwd,
-				projectId: projectKeyOf(ev.cwd || meta?.cwd || cwd),
-				temporary: ev.temporary === true || meta?.temporary === true,
-				subagent: ev.subagent === true || meta?.subagent === true,
-			};
+			if (modesChanged) persistModes();
 			if (binding.temporary || binding.subagent || !meta?.task) return;
-			const modeNow = effectiveMode(convId, binding);
-			if (modeNow === "off") return;
 			const settings = host.getSettings() ?? {};
 			const wrote = meta.tools?.has("memory_write") || meta.tools?.has("notes_add");
 			const analysis = analyzeUtterance(meta.task);
-			const temporal = parseTemporal(meta.task, binding);
-			const gate = writeGate(binding, { sourceKind: "auto", explicitUser: true, scopeConfirmed: true });
+			const temporal = parseTemporal(meta.task, bindingWithMode);
+			// 这里先判断模式是否允许记录任务进度/执行收尾；自动补记另有 sourceKind=auto 的探索拦截。
+			const gate = writeGate(bindingWithMode, { sourceKind: "user", explicitUser: true, scopeConfirmed: true });
 			if (!gate.ok) {
-				// 只读/关闭模式下即使明确要求记住也先说明限制，不写任何东西。
+				// 只读/关闭模式下即使明确要求记住也先说明限制，不写任何东西（含任务记录）。
 				if (["remember", "correction"].includes(analysis.kind)) {
 					host.notify("warning", `模型没有调用记忆工具，但当前模式不允许写入：${gate.text.slice(0, 120)}`);
 				}
 				return;
 			}
-			const handled = ["negated-remember", "quoted-example", "question", "remember", "correction", "disable-intent"].includes(
-				analysis.kind,
-			);
+			const handled = [
+				"negated-remember",
+				"quoted-example",
+				"question",
+				"meta-discussion",
+				"remember",
+				"correction",
+				"disable-intent",
+			].includes(analysis.kind);
 			if ((temporal.trial || temporal.taskScoped) && !handled) {
 				void mutate(() => {
-					if (temporal.trial) noteTrial(binding, meta.task);
-					if (temporal.taskScoped) noteException(binding, meta.task);
+					if (temporal.trial) noteTrial(bindingWithMode, meta.task);
+					if (temporal.taskScoped) noteException(bindingWithMode, meta.task);
 					return { ok: true, text: "" };
 				});
 			}
@@ -2354,7 +2588,7 @@ export default {
 			}
 			if (settings.autoRemember === false) return;
 			if (!["remember", "correction", "disable-intent"].includes(analysis.kind) || wrote) return;
-			void recoverMissedRemember(meta.task, binding).then((res) => {
+			void recoverMissedRemember(meta.task, bindingWithMode).then((res) => {
 				if (!res || (res.ok && !res.text)) return;
 				if (res.ok) {
 					const text = res.trial
@@ -2414,10 +2648,19 @@ export default {
 		}
 
 		// ---------------------------------------------------------------- HTTP（管理界面）
-		host.route("GET", "/store", (_req, res) => {
+		/** 从插件 HTTP 请求解析客户端标识（每个浏览器标签页独立 clientId）；多客户端下按它解析项目绑定。 */
+		function requestClientId(req) {
+			const headers = req?.headers ?? {};
+			const raw =
+				headers["x-pi-client-id"] ?? headers["X-Pi-Client-Id"] ?? req?.query?.clientId ?? req?.body?.clientId ?? "";
+			return Array.isArray(raw) ? String(raw[0] ?? "").trim() : String(raw ?? "").trim();
+		}
+
+		host.route("GET", "/store", (req, res) => {
 			const now = nowMs();
 			// 项目隔离以宿主当前对话绑定为准（服务端强制执行，不靠界面或查询参数切换项目）。
-			const binding = resolveBinding(null);
+			const cid = requestClientId(req);
+			const binding = resolveBinding(cid ? { clientId: cid } : null);
 			const convId = binding?.conversationId || activeConversationId();
 			const projectId = binding?.projectId ?? projectKey();
 			const isTemporary = binding?.temporary === true || !binding;
@@ -2537,8 +2780,9 @@ export default {
 
 		host.route("GET", "/message", (req, res) => {
 			const id = String(req?.query?.id ?? "");
+			const cid = requestClientId(req);
 			const convId = String(req?.query?.conversationId ?? "") || activeConversationId();
-			const binding = resolveBinding(convId ? { conversationId: convId } : null);
+			const binding = resolveBinding({ ...(convId ? { conversationId: convId } : {}), ...(cid ? { clientId: cid } : {}) });
 			if (binding?.temporary) {
 				res.json({ ok: false, text: "临时对话不读取插件记忆，也不保存。" });
 				return;
@@ -2567,7 +2811,8 @@ export default {
 		});
 
 		host.route("GET", "/provided", (req, res) => {
-			const binding = resolveBinding(null);
+			const cid = requestClientId(req);
+			const binding = resolveBinding(cid ? { clientId: cid } : null);
 			if (!binding || binding.temporary) {
 				res.json({ ok: true, conversationId: "", provided: [] });
 				return;
@@ -2589,8 +2834,11 @@ export default {
 			const body = req.body && typeof req.body === "object" ? req.body : {};
 			const op = String(body.op ?? "");
 			const id = String(body.id ?? "");
-			const activeBinding = resolveBinding(null);
-			const requested = body.conversationId ? resolveBinding({ conversationId: String(body.conversationId) }) : null;
+			const cid = requestClientId(req);
+			const activeBinding = resolveBinding(cid ? { clientId: cid } : null);
+			const requested = body.conversationId
+				? resolveBinding({ conversationId: String(body.conversationId), ...(cid ? { clientId: cid } : {}) })
+				: null;
 			if (body.conversationId && activeBinding && (!requested || requested.projectId !== activeBinding.projectId)) {
 				res.json({ ok: false, text: "拒绝：目标对话属于其他项目或身份不明。" });
 				return;
@@ -2729,14 +2977,21 @@ export default {
 					if (!convId) return { ok: false, text: "缺少会话身份，无法设置模式。" };
 					const mode = C.MODES.includes(body.mode) ? body.mode : "standard";
 					const scope = body.scope === "run" ? "run" : "conversation";
+					const prevConvMode = getMode(convId);
 					if (scope === "run") {
 						const currentRun = runMeta.get(convId)?.runId || "";
 						modes.runModes[convId] = currentRun
 							? { mode, appliedRunId: currentRun, pending: false, at: nowMs() }
 							: { mode, appliedRunId: "", pending: true, at: nowMs() };
+						// 运行中切到仅本轮关闭：立刻开启关闭时间窗，run_end 时关闭。
+						if (mode === "off" && prevConvMode !== "off") {
+							if (currentRun) markClosedWindow(convId, true);
+						}
 					} else {
 						modes.modes[convId] = mode;
 						delete modes.runModes[convId];
+						if (mode === "off" && prevConvMode !== "off") markClosedWindow(convId, true);
+						else if (mode !== "off" && prevConvMode === "off") markClosedWindow(convId, false);
 					}
 					audit({ op: "set-mode", conversationId: convId, mode, scope });
 					updateModeBadge(convId);
@@ -2801,7 +3056,11 @@ export default {
 							skipped += 1;
 							continue;
 						}
-						// 项目隔离：其他项目的记录不得导入当前项目
+						// 项目隔离：其他项目的记录不得导入当前项目；仅本项目下禁止导入/创建个人记忆
+						if (rec.scope === "global" && isProjectOnly(myProject)) {
+							skipped += 1;
+							continue;
+						}
 						if (rec.scope !== "global" && rec.scopeKey && rec.scopeKey !== "unknown" && rec.scopeKey !== myProject) {
 							skipped += 1;
 							continue;
@@ -2998,6 +3257,7 @@ export default {
 						(h) =>
 							!isConversationExcluded(h.conversationId) &&
 							!isMessageExcluded(h.conversationId, h.messageId) &&
+							!isTimeWindowExcluded(h) &&
 							!isTextExcluded(h.excerpt ?? "") &&
 							!isTextExcluded(query),
 					);
@@ -3077,8 +3337,9 @@ export default {
 			bad({ error: `未知 op：${op}`, text: `未知 op：${op}` });
 		});
 
-		host.route("GET", "/export", (_req, res) => {
-			const binding = resolveBinding(null);
+		host.route("GET", "/export", (req, res) => {
+			const cid = requestClientId(req);
+			const binding = resolveBinding(cid ? { clientId: cid } : null);
 			if (!binding || binding.temporary || effectiveMode(binding.conversationId, binding) === "off") {
 				res.status(403).json({ ok: false, error: "身份缺失、临时对话或记忆已关闭，不能导出记忆。" });
 				return;

@@ -1580,8 +1580,8 @@ service.onRunEvent = (ev) => pluginMgr.emitRunEvent(ev);
 service.requestContextCollector = (snapshot) => pluginMgr.collectRequestContext(snapshot);
 pluginMgr.toolBindingProvider = (toolCallId) =>
 	service instanceof AgentService ? service.getToolBindingForPlugins(toolCallId) : null;
-pluginMgr.conversationBindingProvider = (conversationId) =>
-	service instanceof AgentService ? service.getConversationBindingForPlugins(conversationId) : null;
+pluginMgr.conversationBindingProvider = (conversationId, clientId) =>
+	service instanceof AgentService ? service.getConversationBindingForPlugins(conversationId, clientId) : null;
 pluginMgr.messageSearcher = async (query, opts) => {
 	if (!(service instanceof AgentService)) return [];
 	const bind = service.getConversationBindingForPlugins(opts?.requesterConversationId);

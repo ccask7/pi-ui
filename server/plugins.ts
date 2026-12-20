@@ -304,6 +304,8 @@ export interface PluginRequestSnapshot {
 	cwd: string;
 	/** 宿主确定的项目标识（规范化 cwd）。 */
 	projectId: string;
+	/** 当前会话对应的磁盘转录文件（历史检索排除关闭期间消息时用于定位会话）。 */
+	sessionFile?: string;
 	/** 临时对话（仅内存，不落盘）：插件强制关闭。 */
 	temporary?: boolean;
 	/** 子代理/派生运行：默认不给自动上下文，除非父任务明确允许。 */
@@ -384,13 +386,17 @@ export interface PluginHost {
 	/** 当前工具调用绑定的会话/项目/运行上下文（身份缺失回 null，拒绝猜测前台窗口）。 */
 	getToolBinding(toolCallId: string): PluginToolBinding | null;
 	/** 按 conversationId（或宿主当前活动对话）解析绑定的项目/会话信息；未知回 null。 */
-	getConversationBinding(conversationId?: string): {
+	getConversationBinding(
+		conversationId?: string,
+		clientId?: string,
+	): {
 		conversationId: string;
 		cwd: string;
 		projectId: string;
 		workspaceRoots: string[];
 		temporary: boolean;
 		subagent: boolean;
+		sessionFile?: string;
 	} | null;
 	/** 订阅智能体的运行轨迹事件（run_start/message/tool_start/tool_end/run_end…
 	 *  —— 轨迹/时间线类插件用它聚合「任务 → 思考 → 工具 → 文件改动 → 结果」。
@@ -1672,13 +1678,17 @@ export class PluginManager {
 	toolBindingProvider: ((toolCallId: string) => PluginToolBinding | null) | undefined = undefined;
 	/** 由 index.ts 注入：按 conversationId 解析项目/会话绑定（含临时对话标记）。 */
 	conversationBindingProvider:
-		| ((conversationId?: string) => {
+		| ((
+				conversationId?: string,
+				clientId?: string,
+		  ) => {
 				conversationId: string;
 				cwd: string;
 				projectId: string;
 				workspaceRoots: string[];
 				temporary: boolean;
 				subagent: boolean;
+				sessionFile?: string;
 		  } | null)
 		| undefined = undefined;
 	/** 由 index.ts 注入：受限历史消息片段检索（仅当前项目可访问对话）。 */
@@ -3617,9 +3627,9 @@ export class PluginManager {
 					return null;
 				}
 			},
-			getConversationBinding: (conversationId) => {
+			getConversationBinding: (conversationId, clientId) => {
 				try {
-					return self.conversationBindingProvider?.(conversationId) ?? null;
+					return self.conversationBindingProvider?.(conversationId, clientId) ?? null;
 				} catch {
 					return null;
 				}
