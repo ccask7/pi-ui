@@ -342,3 +342,88 @@ describe("C01–C04 一致性与缓存", () => {
 		assert.ok(snapA?.text?.includes("8811"));
 	});
 });
+
+describe("C11–C12 并发隔离与回滚失败保护", () => {
+	it("C11 临时对话先结束不会清空其他对话的统计、Token 与事件", async () => {
+		const p = await open();
+		p.setConv("c2", { cwd: "D:/proj/A", temporary: true });
+		const saved = await p.op({ op: "save", content: "记住：部署端口 8899 前先运行测试", scope: "project" });
+		assert.equal(saved.ok, true);
+		const ridA = p.run("c1", "查部署端口 8899", { runId: "run-a" });
+		const ctx = p.snap("c1", "部署端口 8899 先运行测试", ridA);
+		assert.ok(ctx?.text?.includes("8899"));
+		const bindingA = { conversationId: "c1", runId: ridA, cwd: "D:/proj/A", projectId: "d:/proj/a" };
+		const found = await p.call("memory_search", { query: "部署端口 8899" }, "a-search", bindingA);
+		assert.ok(String(found).includes("8899"));
+		// 临时对话 B 在 A 尚未结束时先开始并结束
+		const ridB = p.run("c2", "临时问题", { runId: "run-b" });
+		p.end("c2", "临时问题", { runId: ridB });
+		p.end("c1", "查部署端口 8899", { runId: ridA });
+		await wait();
+		const events = lines(join(p.dir, "plugins", "memory", "data"));
+		const id = saved.id;
+		assert.ok(events.some((e) => e.ev === "turn" && e.conv === "c1"), "A 的轮次事件应保留");
+		assert.ok(events.some((e) => e.ev === "hint" && e.id === id), "A 的注入事件应保留");
+		assert.ok(events.some((e) => e.ev === "search" && e.id === id), "A 的检索事件应保留");
+		const stats = JSON.parse(readFileSync(join(p.dir, "plugins", "memory", "data", "stats.json"), "utf8")).records;
+		assert.ok(stats?.[id]?.hint >= 1, "A 的注入统计应落盘");
+		assert.ok(stats?.[id]?.search >= 1, "A 的检索统计应落盘");
+		const state = JSON.parse(readFileSync(join(p.dir, "plugins", "memory", "data", "state.json"), "utf8"));
+		assert.ok((state.cost?.injections ?? 0) >= 1, "Token 注入统计应落盘");
+		assert.ok((state.cost?.injectedTokens ?? 0) > 0);
+		assert.ok((state.provided?.c1 ?? []).length >= 1, "提供缓存应持久化");
+	});
+
+	it("C11b 观察器按运行隔离：丢弃 B 仍保留 A 的事件与使用统计", () => {
+		const dir = mkdtempSync(join(tmpdir(), "mem-obs-runs-"));
+		const obs = createObserver({ dataDir: dir, batch: true });
+		obs.startTurn("A", "run-a");
+		obs.hint(["a"], "A", "run-a");
+		obs.use("a", "A", "run-a");
+		obs.startTurn("B", "run-b");
+		obs.hint(["b"], "B", "run-b");
+		obs.discard("run-b");
+		obs.flush("run-a");
+		const events = lines(dir);
+		assert.deepEqual(events.map((e) => `${e.ev}:${e.id ?? e.conv}`), ["turn:A", "hint:a", "use:a"]);
+		assert.equal(obs.statsFor("a")?.hint, 1);
+		assert.equal(obs.statsFor("a")?.used, 1);
+		assert.equal(obs.statsFor("b"), null);
+		assert.equal(obs.writes, 2);
+	});
+
+	it("C12 回滚自身失败时保留事务日志/备份并只读，重启后重试恢复一致", async () => {
+		const p = await open();
+		const base = await p.op({ op: "save", content: "记住：回滚基线记录 1111", scope: "project" });
+		assert.equal(base.ok, true);
+		p.host.__memoryBeforeReplace = ({ key }) => {
+			if (key === "state") throw new Error("simulated replace failure");
+		};
+		p.host.__memoryBeforeRestore = ({ key }) => {
+			if (key === "records") throw new Error("simulated rollback failure");
+		};
+		const failed = await p.op({ op: "save", content: "记住：回滚失败测试记录 2222", scope: "project" });
+		assert.equal(failed.ok, false);
+		assert.match(String(failed.text), /只读保护|回滚失败/);
+		const dataDir = join(p.dir, "plugins", "memory", "data");
+		const txDir = join(dataDir, ".tx");
+		assert.equal(existsSync(join(txDir, "journal.json")), true, "回滚失败必须保留事务日志");
+		assert.ok(readdirSync(txDir).some((n) => n.endsWith(".bak")), "回滚失败必须保留原文件备份");
+		assert.equal(p.store().readonly, true, "回滚失败后立即进入只读保护");
+		const blocked = await p.op({ op: "save", content: "记住：只读保护期间不应写入 3333", scope: "project" });
+		assert.equal(blocked.ok, false);
+		// 清除故障注入后重启：启动恢复应重试回滚并清理事务资料
+		p.host.__memoryBeforeReplace = undefined;
+		p.host.__memoryBeforeRestore = undefined;
+		const p2 = await open(p.dir);
+		assert.equal(p2.store().readonly, false, "恢复成功后退出只读保护");
+		const contents = p2.store().records.map((r) => r.content);
+		assert.ok(contents.some((x) => x.includes("回滚基线记录 1111")));
+		assert.equal(contents.some((x) => x.includes("回滚失败测试记录 2222")), false);
+		assert.equal(contents.some((x) => x.includes("只读保护期间不应写入")), false);
+		assert.equal(existsSync(txDir), false, "恢复成功后才清理事务日志与备份");
+		let preview = null;
+		p2.routes.get("GET /migration/preview")({}, { json: (d) => (preview = d) });
+		assert.equal(preview?.ok, true, "迁移盘点路由应已注册");
+	});
+});

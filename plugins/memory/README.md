@@ -73,16 +73,16 @@ node plugins/memory/eval/run.mjs           # 题库（读 ~/.pi-web 的库）
 - **权限逐项取交集**：标准/探索/只读/关闭按读事实、推荐旧方法、明确追溯、写任务进度、正式保存、自动补记、使用统计分别计算；探索叠加只读既不推荐旧方法也不能写入。运行中收紧立即生效、放宽下一轮生效（`modesOverride` 快照贯穿异步收尾）。
 - **Token 预算**：自动注入每次 ≤550（个人 ≤150、项目含交接 ≤400、总条数 ≤5）；详细检索运行内存累计 ≤2000（首次每次最多 3 个候选、单条 ≤800，只读同样受限，同 toolCallId 重放不重复扣，新请求重新计费，不同运行隔离）；不再累积极易误解的持久化 detailRuns。
 - **历史版本**：`include_history` 明确追溯可检索 `versions[]`（显示“历史版本，不作为现行建议”、当时依据/范围/状态），按当前与当时权限交集过滤；删除/彻底删除/排除来源同步清理。
-- **旧数据迁移**：`lib/migrate.mjs` 只读盘点 + 幂等迁移（policyVersion=2）：旧默认 0 不视作永久，不延长已到期时间，缺少核实时间待复核，缺归属全局/任务记录隔离，已删除保持删除；迁移前备份 `premigrate-v31`；`GET /migration/preview` 或 `POST /op migration-preview` 返回不含正文的盘点/上次迁移计数。
+- **旧数据迁移**：`lib/migrate.mjs` 只读盘点 + 幂等迁移（policyVersion=2）：旧默认 0 不视作永久，不延长已到期时间，缺少核实时间待复核，缺归属全局/任务记录隔离，已删除保持删除；迁移前备份 `premigrate-v31`；插件路由 `GET /migration/preview` 或 `POST /op migration-preview`（外部挂载地址为 `GET /plugins-api/memory/migration/preview` / `POST /plugins-api/memory/op`，需先通过客户端连接激活插件） 返回不含正文的盘点/上次迁移计数。
 - **幂等与失败回滚**：同运行同工具调用/写操作重试最多提交一次；`mutate()` 失败回滚，不留下部分更新；UI 复核/确认带 `expectedVersion`，版本冲突明确提示。
 
 验收回归见 `plugins/memory/test/v31.test.mjs`（B01–B14）。
 
 ## 优化与模块（V3.1 专项）
 
-- 存储：`lib/store.mjs` 多文件事务（临时文件 + 事务日志哈希 + 备份回滚），启动自动恢复未完成事务，恢复失败只读保护；审计成功记录在提交后写入。
-- 运行：`lib/runtime.mjs` 模式权限交集、排除片段匹配、统一运行对象（预算、临时记忆、工具幂等/返回/使用集合、权限快照与决策）；`memory_search` 缓存统一在运行预算内并按权限/模式/数据版本失效。
+- 存储：`lib/store.mjs` 多文件事务（临时文件 + 事务日志哈希 + 备份回滚），启动自动恢复未完成事务；回滚自身失败时保留事务日志/备份并立即只读保护，重启后重试恢复；审计成功记录在提交后写入。
+- 运行：`lib/runtime.mjs` 模式权限交集、排除片段匹配、统一运行对象（预算、临时记忆、工具幂等/返回/使用集合、权限快照与决策）；`memory_search` 缓存统一在运行预算内并按权限/模式/数据版本失效。批量统计缓冲按运行 ID 隔离，单个临时/关闭运行的提交或丢弃不会清空其他对话未落盘的统计与 Token 计数；`/metrics` 合并显示未落盘内存视图。
 - 检索/注入：`lib/retrieval.mjs` 负责检索、历史版本、预算装填、请求前注入与交接摘要；索引复用 `byId`、IDF 预计算、访问过滤前置。
 - HTTP：`lib/http.mjs` 管理界面路由；`lib/observe.mjs` 支持事件/统计批量落盘（默认逐条兼容，插件按运行批量）与零写入丢弃；状态文件仅在运行结束/事务提交时合并写入。
 - `decideMemory` 统一输出 `lifetime`/`excludeOld`/`requiresConfirmation`；重新评估与历史追溯表达优先于普通疑问句。
-- 基准与报告：`npm run bench:memory`（隔离临时目录，0/14/100/1000/5000 条）；`docs/memory-optimization-report.md`、`docs/memory-optimization-baseline.json`、`docs/memory-optimization-after.json`。回归新增 `test/optimization.test.mjs`（C01–C10）。
+- 基准与报告：`npm run bench:memory`（隔离临时目录，0/14/100/1000/5000 条）；`docs/memory-optimization-report.md`、`docs/memory-optimization-baseline.json`、`docs/memory-optimization-after.json`。回归新增 `test/optimization.test.mjs`（C01–C12）。

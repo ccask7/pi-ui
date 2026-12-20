@@ -48,8 +48,19 @@ export function createObserver({
 	let statWrites = 0;
 	const turns = new Map();
 	let dirty = false;
-	const pendingEvents = [];
-	const pendingBumps = [];
+	/** 批量模式按运行键隔离缓冲：一个对话结束/丢弃不会影响其他对话未提交的统计。 */
+	const buffers = new Map();
+	const bufKey = (conv, runId) => String(runId || conv || "global");
+	function bufOf(key) {
+		let b = buffers.get(key);
+		if (!b) buffers.set(key, (b = { events: [], bumps: [] }));
+		return b;
+	}
+	function allPendingBumps() {
+		const out = [];
+		for (const b of buffers.values()) out.push(...b.bumps);
+		return out;
+	}
 	function ensureDir() {
 		try {
 			mkdirSync(eventsDir, { recursive: true });
@@ -139,69 +150,90 @@ export function createObserver({
 	function eventRecord(evt) {
 		return { at: now(), ...evt };
 	}
-	function emitOne(evt) {
+	function emitOne(evt, conv, runId) {
 		if (!batch) return writeEvents([eventRecord(evt)]);
-		pendingEvents.push(eventRecord(evt));
-		if (pendingEvents.length >= 120) flush();
+		const key = bufKey(conv, runId);
+		const b = bufOf(key);
+		b.events.push(eventRecord(evt));
+		if (b.events.length >= 120) flush(key);
 	}
-	function bump(id, field, at) {
+	function bump(id, field, at, conv, runId) {
 		if (!id) return;
 		if (!batch) return bumpNow(id, field, at);
-		pendingBumps.push([id, field, at]);
-		if (pendingBumps.length >= 500) flush();
+		const b = bufOf(bufKey(conv, runId));
+		b.bumps.push([id, field, at]);
+		if (b.bumps.length >= 500) flush(bufKey(conv, runId));
 	}
-	function flush() {
-		if (pendingEvents.length) { writeEvents(pendingEvents.splice(0)); }
-		for (const [id, field, at] of pendingBumps.splice(0)) bumpNow(id, field, at);
+	function flush(runId) {
+		if (!batch) return persistStats();
+		if (runId !== undefined) {
+			const key = String(runId);
+			const b = buffers.get(key);
+			if (!b) return;
+			buffers.delete(key);
+			if (b.events.length) writeEvents(b.events);
+			for (const [id, field, at] of b.bumps) bumpNow(id, field, at);
+			persistStats();
+			return;
+		}
+		const events = [];
+		const bumps = [];
+		for (const b of buffers.values()) {
+			events.push(...b.events);
+			bumps.push(...b.bumps);
+		}
+		buffers.clear();
+		if (events.length) writeEvents(events);
+		for (const [id, field, at] of bumps) bumpNow(id, field, at);
 		persistStats();
 	}
-	function discard() {
-		pendingEvents.length = 0;
-		pendingBumps.length = 0;
+	function discard(runId) {
+		if (runId !== undefined) buffers.delete(String(runId));
+		else buffers.clear();
 	}
 	loadStats();
 	const api = {
-		startTurn(conv) {
+		startTurn(conv, runId) {
 			const key = conv || "global";
 			const turn = (turns.get(key) ?? 0) + 1;
 			turns.set(key, turn);
-			emitOne({ ev: "turn", conv: key, turn });
+			emitOne({ ev: "turn", conv: key, turn }, conv, runId);
 			return turn;
 		},
 		turnOf(conv) {
 			return turns.get(conv || "global") ?? 0;
 		},
-		call(toolName, conv) {
-			emitOne({ ev: "call", n: String(toolName ?? ""), conv: conv || "global", turn: api.turnOf(conv) });
+		call(toolName, conv, runId) {
+			emitOne({ ev: "call", n: String(toolName ?? ""), conv: conv || "global", turn: api.turnOf(conv) }, conv, runId);
 		},
-		search(ids, conv) {
+		search(ids, conv, runId) {
 			const turn = api.turnOf(conv);
 			for (const id of ids ?? []) {
-				emitOne({ ev: "search", id, conv: conv || "global", turn });
-				bump(id, "search", now());
+				emitOne({ ev: "search", id, conv: conv || "global", turn }, conv, runId);
+				bump(id, "search", now(), conv, runId);
 			}
 		},
-		hint(ids, conv) {
+		hint(ids, conv, runId) {
 			const turn = api.turnOf(conv);
 			for (const id of ids ?? []) {
-				emitOne({ ev: "hint", id, conv: conv || "global", turn });
-				bump(id, "hint", now());
+				emitOne({ ev: "hint", id, conv: conv || "global", turn }, conv, runId);
+				bump(id, "hint", now(), conv, runId);
 			}
 		},
-		read(id, conv) {
-			emitOne({ ev: "read", id, conv: conv || "global", turn: api.turnOf(conv) });
-			bump(id, "read", now());
+		read(id, conv, runId) {
+			emitOne({ ev: "read", id, conv: conv || "global", turn: api.turnOf(conv) }, conv, runId);
+			bump(id, "read", now(), conv, runId);
 		},
-		use(id, conv) {
-			emitOne({ ev: "use", id, conv: conv || "global", turn: api.turnOf(conv) });
-			bump(id, "used", now());
+		use(id, conv, runId) {
+			emitOne({ ev: "use", id, conv: conv || "global", turn: api.turnOf(conv) }, conv, runId);
+			bump(id, "used", now(), conv, runId);
 		},
-		ignore(id, conv) {
-			emitOne({ ev: "ignore", id, conv: conv || "global", turn: api.turnOf(conv) });
-			bump(id, "ignored", now());
+		ignore(id, conv, runId) {
+			emitOne({ ev: "ignore", id, conv: conv || "global", turn: api.turnOf(conv) }, conv, runId);
+			bump(id, "ignored", now(), conv, runId);
 		},
-		lint(summary) {
-			emitOne({ ev: "lint", n: String(summary ?? "").slice(0, 120), conv: "global", turn: 0 });
+		lint(summary, runId) {
+			emitOne({ ev: "lint", n: String(summary ?? "").slice(0, 120), conv: "global", turn: 0 }, "global", runId);
 		},
 		emitBatch(events) {
 			const list = (events ?? []).map((e) => (e && typeof e === "object" ? e : { ev: String(e ?? "") }));
@@ -215,7 +247,7 @@ export function createObserver({
 		discard,
 		statsFor(id) {
 			const base = stats[id];
-			const pending = pendingBumps.filter(([bid]) => bid === id);
+			const pending = allPendingBumps().filter(([bid]) => bid === id);
 			if (!base && !pending.length) return null;
 			const row = base ? { ...base } : { hint: 0, search: 0, read: 0, used: 0, ignored: 0, lastHit: null, lastUse: null, lastIgnore: null };
 			for (const [, field, at] of pending) {
@@ -227,13 +259,14 @@ export function createObserver({
 			return row;
 		},
 		allStats() {
-			if (!pendingBumps.length) return stats;
+			const pendingAll = allPendingBumps();
+			if (!pendingAll.length) return stats;
 			const copy = { ...stats };
-			const ids = new Set(pendingBumps.map(([id]) => id));
+			const ids = new Set(pendingAll.map(([id]) => id));
 			for (const id of ids) {
 				const base = copy[id];
 				const row = base ? { ...base } : { hint: 0, search: 0, read: 0, used: 0, ignored: 0, lastHit: null, lastUse: null, lastIgnore: null };
-				for (const [bid, field, at] of pendingBumps) {
+				for (const [bid, field, at] of pendingAll) {
 					if (bid !== id) continue;
 					row[field] = (Number(row[field]) || 0) + 1;
 					if (field === "hint" || field === "search" || field === "read") row.lastHit = at;
@@ -285,12 +318,14 @@ export function createObserver({
 					else if (e.ev === "ignore") ignore += 1;
 				}
 			}
-			for (const e of pendingEvents) {
-				if (e.ev === "turn") turns += 1;
-				else if (e.ev === "call") calls[e.n] = (calls[e.n] ?? 0) + 1;
-				else if (e.ev === "hint") hint += 1;
-				else if (e.ev === "use") use += 1;
-				else if (e.ev === "ignore") ignore += 1;
+			for (const b of buffers.values()) {
+				for (const e of b.events) {
+					if (e.ev === "turn") turns += 1;
+					else if (e.ev === "call") calls[e.n] = (calls[e.n] ?? 0) + 1;
+					else if (e.ev === "hint") hint += 1;
+					else if (e.ev === "use") use += 1;
+					else if (e.ev === "ignore") ignore += 1;
+				}
 			}
 			const memoryCalls = Object.entries(calls)
 				.filter(([n]) => n.startsWith("memory_"))

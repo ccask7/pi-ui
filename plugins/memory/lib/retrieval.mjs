@@ -110,7 +110,7 @@ export function createRetrieval(ctx) {
 		});
 		const allowed = hits.filter((h) => filter(h.rec));
 		const statsAllowed = !getReadonly() && !binding?.temporary && perm.stats && perm.read;
-		if (statsAllowed) getObs().search(allowed.map((h) => h.rec.id), binding?.conversationId);
+		if (statsAllowed) getObs().search(allowed.map((h) => h.rec.id), binding?.conversationId, binding?.runId);
 		return allowed;
 	}
 	function searchHistoryVersions(query, opts = {}, binding, limit = 3) {
@@ -441,8 +441,8 @@ export function createRetrieval(ctx) {
 			cost.injections = (Number(cost.injections) || 0) + 1;
 			cost.injectedTokens = (Number(cost.injectedTokens) || 0) + tokens;
 			cost.autoModelCalls = 0;
-			markStateDirty();
-			getObs().hint(ids, binding.conversationId);
+			markStateDirty(binding.runId || binding.conversationId || "global");
+			getObs().hint(ids, binding.conversationId, binding.runId);
 		}
 		return { text, ids, historyCount: 0, meta: { mode, tokens } };
 	}

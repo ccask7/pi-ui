@@ -84,11 +84,29 @@ export default {
 		let readonly = false;
 		let txAudit = null;
 		let stateDirty = false;
-		function markStateDirty() {
+		const dirtyStateScopes = new Set();
+		function markStateDirty(scope = "global") {
+			dirtyStateScopes.add(String(scope || "global"));
 			stateDirty = true;
 		}
-		function flushState() {
-			if (!stateDirty || readonly) return;
+		function discardState(scope) {
+			dirtyStateScopes.delete(String(scope || "global"));
+			if (!dirtyStateScopes.size) stateDirty = false;
+		}
+		let protectionNotified = false;
+		function enterReadonlyProtection(err) {
+			readonly = true;
+			host.log("error", `记忆库回滚失败，已进入只读保护：${err instanceof Error ? err.message : String(err)}`);
+			if (!protectionNotified) {
+				protectionNotified = true;
+				host.notify("warning", "记忆库回滚失败，已进入只读保护；事务恢复资料已保留，重启后将重试恢复。");
+			}
+		}
+		function flushState(scope = "global") {
+			if (readonly) return;
+			if (scope !== null && !dirtyStateScopes.has(String(scope || "global"))) return;
+			if (scope !== null) dirtyStateScopes.delete(String(scope || "global"));
+			if (!stateDirty) return;
 			persistState();
 		}
 		function ensureDirs() {
@@ -129,6 +147,7 @@ export default {
 				files: dataFiles,
 				log: (lvl, msg) => host.log(lvl, msg),
 				beforeReplace: (info) => host.__memoryBeforeReplace?.(info),
+				beforeRestore: (info) => host.__memoryBeforeRestore?.(info),
 				serializeValue: serializeData,
 			});
 			store.recover();
@@ -426,6 +445,7 @@ export default {
 				}
 				writeJsonAtomic(stateFile, state);
 				stateDirty = false;
+				dirtyStateScopes.clear();
 				return true;
 			} catch {
 				return false;
@@ -473,7 +493,9 @@ export default {
 						} catch (err) {
 							restore(base);
 							flushAudit(txAudit, prev, true);
-							return { ok: false, text: `保存失败：${err instanceof Error ? err.message : String(err)}` };
+							const recovery = err?.recoveryRequired === true || store.protectedMode === true;
+							if (recovery) enterReadonlyProtection(err);
+							return { ok: false, text: `保存失败：${err instanceof Error ? err.message : String(err)}${recovery ? "（已进入只读保护）" : ""}` };
 						}
 					}
 					function failure(err, base, prev) {
@@ -1883,7 +1905,7 @@ export default {
 					const binding = resolveToolBinding(_id, bindingArg);
 					if (binding && !binding.temporary && !readonly) {
 						const perm = permissionsFor(binding.conversationId, binding);
-						if (perm.stats && perm.read) obs.call("memory_search", binding.conversationId);
+						if (perm.stats && perm.read) obs.call("memory_search", binding.conversationId, binding.runId);
 					}
 					const runTask = binding ? runTaskText(binding.conversationId) : "";
 					const wantHistory = params.include_history === true || params.include_invalidated === true;
@@ -1934,7 +1956,7 @@ export default {
 					const binding = resolveToolBinding(toolCallId, bindingArg);
 					if (binding && !binding.temporary && !readonly) {
 						const perm = permissionsFor(binding.conversationId, binding);
-						if (perm.stats && perm.read) obs.call("memory_write", binding.conversationId);
+						if (perm.stats && perm.read) obs.call("memory_write", binding.conversationId, binding.runId);
 					}
 					if (!binding) return "无法确定当前项目/对话身份，已停止保存（不猜前台窗口）。";
 					const runTask = runTaskText(binding.conversationId);
@@ -2040,7 +2062,7 @@ export default {
 					const binding = resolveToolBinding(toolCallId, bindingArg);
 					if (binding && !binding.temporary && !readonly) {
 						const perm = permissionsFor(binding.conversationId, binding);
-						if (perm.stats && perm.read) obs.call("memory_update", binding.conversationId);
+						if (perm.stats && perm.read) obs.call("memory_update", binding.conversationId, binding.runId);
 					}
 					const runTask = binding ? runTaskText(binding.conversationId) : "";
 					const dm = decideMemory(runTask);
@@ -2103,7 +2125,7 @@ export default {
 					const binding = resolveToolBinding(toolCallId, bindingArg);
 					if (binding && !binding.temporary && !readonly) {
 						const perm = permissionsFor(binding.conversationId, binding);
-						if (perm.stats && perm.read) obs.call("memory_forget", binding.conversationId);
+						if (perm.stats && perm.read) obs.call("memory_forget", binding.conversationId, binding.runId);
 					}
 					const gate = writeGate(binding, { sourceKind: "agent", explicitUser: true, scopeConfirmed: true });
 					if (!gate.ok) return gate.text;
@@ -2300,13 +2322,15 @@ export default {
 				if (!startPerm.read && !evBinding.temporary && getMode(convId) !== "off") { if (markClosedWindow(convId, true, Number(ev.taskAt) || undefined)) persistModes(); }
 				const statsAllowed =
 					!readonly && !evBinding.temporary && !evBinding.subagent && startPerm.stats && startPerm.read;
-				if (statsAllowed) obs.startTurn(convId);
+				if (statsAllowed) obs.startTurn(convId, ev.runId);
 				return;
 			}
 			if (ev?.type === "tool_start") {
 				runtimes.get(convId)?.tools.add(ev.toolName ?? "");
 				const perm = permissionsFor(convId, evBinding);
-				if (!readonly && !evBinding.temporary && !evBinding.subagent && perm.stats && perm.read) { obs.call(ev.toolName, convId); }
+				if (!readonly && !evBinding.temporary && !evBinding.subagent && perm.stats && perm.read) {
+					obs.call(ev.toolName, convId, ev.runId || runtimes.get(convId)?.runId || "");
+				}
 				return;
 			}
 			if (ev?.type !== "run_end") return;
@@ -2329,17 +2353,18 @@ export default {
 			const statsAllowed =
 				!readonly && !binding.temporary && !binding.subagent && endPerm.stats && endPerm.read;
 			const bucket = meta ? { returned: meta.returnedIds, hit: meta.usedIds } : null;
+			const activeRunId = ev.runId || meta?.runId || "";
+			const obsRun = activeRunId || convId;
 			if (statsAllowed) {
 				if (bucket?.returned?.size) {
-					for (const id of bucket.returned) { if (!bucket.hit.has(id)) obs.ignore(id, convId); }
+					for (const id of bucket.returned) { if (!bucket.hit.has(id)) obs.ignore(id, convId, obsRun); }
 				}
-				obs.flush();
-				flushState();
+				obs.flush(obsRun);
+				flushState(obsRun);
 			} else {
-				obs.discard();
-				stateDirty = false;
+				obs.discard(obsRun);
+				discardState(obsRun);
 			}
-			const activeRunId = ev.runId || meta?.runId || "";
 			if (activeRunId) meta?.flags?.delete(activeRunId);
 			let modesChanged = false;
 			if (!endPerm.read && !binding.temporary && getMode(convId) !== "off") { modesChanged = markClosedWindow(convId, false) || modesChanged; }
@@ -2431,7 +2456,7 @@ export default {
 					const keys = boundKeys(rec);
 					if (keys.some((k) => text.includes(k))) {
 						bucket.hit.add(id);
-						obs.use(id, req?.conversationId);
+						obs.use(id, convId, runtimes.get(convId)?.runId || "");
 					}
 				}
 			}

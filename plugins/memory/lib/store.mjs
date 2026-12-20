@@ -46,11 +46,21 @@ function safeRm(p) {
 	} catch {
 	}
 }
-export function createStore({ dir, files, log = () => {}, beforeReplace = () => {}, serializeValue = null } = {}) {
+export function createStore({ dir, files, log = () => {}, beforeReplace = () => {}, beforeRestore = () => {}, serializeValue = null } = {}) {
 	const txDir = join(dir, TX_DIR);
 	const ser = (key, value) => (serializeValue ? serializeValue(key, value) : serialize(kinds[key], value));
 	const journalPath = join(txDir, JOURNAL);
 	let committedFiles = 0;
+	let protectedMode = false;
+	const recoveryError = (msg, cause) => {
+		const err = new Error(msg);
+		err.recoveryRequired = true;
+		if (cause) err.cause = cause;
+		return err;
+	};
+	const assertWritable = () => {
+		if (protectedMode) throw recoveryError("记忆存储处于只读保护状态，等待事务恢复");
+	};
 	function cleanupTemps() {
 		for (const p of Object.values(files)) {
 			for (const suffix of [".tmp", ".restore.tmp"]) safeRm(`${p}${suffix}`);
@@ -60,20 +70,52 @@ export function createStore({ dir, files, log = () => {}, beforeReplace = () => 
 		safeRm(txDir);
 		cleanupTemps();
 	}
+	function restoreEntry(f, hook) {
+		if (hook) beforeRestore({ key: f.key, file: f.file });
+		if (f.existed) {
+			const backup = join(txDir, String(f.backup ?? ""));
+			const raw = readText(backup);
+			if (raw === null) throw new Error(`事务备份缺失：${f.backup}`);
+			const tmp = `${f.file}.restore.tmp`;
+			writeFileSync(tmp, raw, "utf8");
+			renameSync(tmp, f.file);
+			if (readText(f.file) !== raw) throw new Error(`恢复校验失败：${f.key}`);
+		} else {
+			if (existsSync(f.file)) rmSync(f.file, { recursive: true, force: true });
+			if (existsSync(f.file)) throw new Error(`恢复清理失败：${f.key}`);
+		}
+	}
+	function rollbackPlan(plan, useHook = true) {
+		let ok = true;
+		for (const f of plan) {
+			try {
+				restoreEntry(f, useHook);
+			} catch (err) {
+				ok = false;
+				log("error", `事务回滚文件 ${f?.key ?? "?"} 失败：${err instanceof Error ? err.message : String(err)}`);
+			}
+		}
+		return ok;
+	}
 	function recover() {
 		if (!dir) return { recovered: false, rolledBack: false };
 		if (!existsSync(journalPath)) {
 			if (existsSync(txDir)) cleanupTx();
 			else cleanupTemps();
+			protectedMode = false;
 			return { recovered: false, rolledBack: false };
 		}
 		let j;
 		try {
 			j = JSON.parse(readFileSync(journalPath, "utf8"));
 		} catch (err) {
-			throw new Error(`事务日志损坏，无法恢复：${err instanceof Error ? err.message : String(err)}`);
+			protectedMode = true;
+			throw recoveryError(`事务日志损坏，无法恢复：${err instanceof Error ? err.message : String(err)}`, err);
 		}
-		if (!j || j.version !== 1 || !Array.isArray(j.files)) { throw new Error("事务日志格式无效，无法恢复"); }
+		if (!j || j.version !== 1 || !Array.isArray(j.files)) {
+			protectedMode = true;
+			throw recoveryError("事务日志格式无效，无法恢复");
+		}
 		const allCommitted = j.files.every((f) => {
 			if (!f || typeof f.file !== "string") return false;
 			const text = readText(f.file);
@@ -81,32 +123,26 @@ export function createStore({ dir, files, log = () => {}, beforeReplace = () => 
 		});
 		let rolledBack = false;
 		if (!allCommitted) {
-			for (const f of j.files) {
-				if (!f || typeof f.file !== "string") throw new Error("事务文件记录无效");
-				if (f.existed) {
-					const backup = join(txDir, String(f.backup ?? ""));
-					const raw = readText(backup);
-					if (raw === null) throw new Error(`事务备份缺失：${f.backup}`);
-					const tmp = `${f.file}.restore.tmp`;
-					writeFileSync(tmp, raw, "utf8");
-					renameSync(tmp, f.file);
-				} else {
-					safeRm(f.file);
-				}
+			if (!rollbackPlan(j.files, false)) {
+				protectedMode = true;
+				throw recoveryError("未完成事务回滚失败，已进入只读保护并保留恢复资料");
 			}
 			rolledBack = true;
 		}
 		cleanupTx();
+		protectedMode = false;
 		if (rolledBack) log("warn", "检测到未完成的记忆写入事务，已按备份恢复");
 		return { recovered: true, rolledBack };
 	}
 	function writeAtomic(file, content) {
+		assertWritable();
 		const tmp = `${file}.tmp`;
 		writeFileSync(tmp, content, "utf8");
 		renameSync(tmp, file);
 		committedFiles += 1;
 	}
 	function commit(changed) {
+		assertWritable();
 		const entries = [];
 		for (const [key, value] of changed) {
 			const file = files[key];
@@ -115,11 +151,11 @@ export function createStore({ dir, files, log = () => {}, beforeReplace = () => 
 			entries.push({ key, file, content, hash: sha(content) });
 		}
 		if (!entries.length) return { committed: 0 };
+		let plan;
 		try {
 			mkdirSync(txDir, { recursive: true });
-			const plan = [];
-			for (let i = 0; i < entries.length; i += 1) {
-				const e = entries[i];
+			plan = [];
+			for (const e of entries) {
 				const existed = existsSync(e.file);
 				let backup = null;
 				if (existed) {
@@ -130,38 +166,29 @@ export function createStore({ dir, files, log = () => {}, beforeReplace = () => 
 				plan.push({ key: e.key, file: e.file, hash: e.hash, existed, backup });
 			}
 			writeFileSync(journalPath, JSON.stringify({ version: 1, at: Date.now(), files: plan }), "utf8");
-			const replaced = [];
-			try {
-				for (let i = 0; i < entries.length; i += 1) {
-					beforeReplace({ key: entries[i].key, file: entries[i].file, index: i });
-					renameSync(`${entries[i].file}.tmp`, entries[i].file);
-					committedFiles += 1;
-					replaced.push(plan[i]);
-				}
-			} catch (err) {
-				for (const p of plan) {
-					const backup = p.existed && p.backup ? join(txDir, p.backup) : null;
-					try {
-						if (p.existed && backup && existsSync(backup)) {
-							const raw = readFileSync(backup, "utf8");
-							writeAtomic(p.file, raw);
-						} else if (!p.existed) {
-							safeRm(p.file);
-						}
-					} catch {
-					}
-				}
+		} catch (err) {
+			cleanupTx();
+			throw err;
+		}
+		const replaced = [];
+		try {
+			for (let i = 0; i < entries.length; i += 1) {
+				beforeReplace({ key: entries[i].key, file: entries[i].file, index: i });
+				renameSync(`${entries[i].file}.tmp`, entries[i].file);
+				committedFiles += 1;
+				replaced.push(plan[i]);
+			}
+		} catch (err) {
+			if (rollbackPlan(plan, true)) {
 				cleanupTx();
 				throw err;
 			}
-			safeRm(txDir);
-			cleanupTemps();
-			return { committed: entries.length, replaced: replaced.length };
-		} catch (err) {
-			safeRm(txDir);
-			cleanupTemps();
-			throw err;
+			protectedMode = true;
+			throw recoveryError(`写入失败且回滚失败，已进入只读保护并保留事务恢复资料：${err instanceof Error ? err.message : String(err)}`, err);
 		}
+		cleanupTx();
+		protectedMode = false;
+		return { committed: entries.length, replaced: replaced.length };
 	}
 	return {
 		recover,
@@ -171,6 +198,9 @@ export function createStore({ dir, files, log = () => {}, beforeReplace = () => 
 		cleanupTx,
 		get committedFiles() {
 			return committedFiles;
+		},
+		get protectedMode() {
+			return protectedMode;
 		},
 	};
 }
