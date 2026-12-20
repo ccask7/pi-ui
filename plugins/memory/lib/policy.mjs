@@ -165,8 +165,11 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 			denyGlobal: temporal.denyGlobal,
 			nature,
 			validity,
+			lifetime: validity,
 			confirmation,
+			requiresConfirmation: temporal.tentative || temporal.temporary,
 			disposition,
+			excludeOld: analysis.kind === "reevaluate",
 			roundOnly: temporal.roundOnly,
 			taskScoped: temporal.taskScoped,
 			validUntil: temporal.validUntil,
@@ -190,6 +193,17 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 			/(例如|比如|假如|如果|假设|举例|打个比方)[^。！？\n]{0,40}(记住|记一下|记着|以后都)/.test(raw) ||
 			/["'“「『][^"'”」』]{0,60}(记住|记一下|记着|以后都|不要再|别再)[^"'”」』]{0,60}["'“」』]/.test(raw);
 		if (quotedExample) return { kind: "quoted-example" };
+		// 历史追溯与重新评估优先于普通疑问句，避免「当时为什么选择…」「有更好的方法吗」被误判为普通提问
+		if (/(当时为什么|当时怎么|上次为什么|之前为什么|原来的理由|原先的理由|为什么采用|为什么选|历史版本|旧版本|回顾.*理由)/.test(raw)) {
+			return { kind: "trace-intent" };
+		}
+		if (
+			/(重新选型|重新选方案|重新评估|重新考虑|重新设计|重新想|重新选|不考虑之前|抛开之前|不要参考之前|不参考之前|更好的方法|有没有更好|有什么更好|其他实现方式|别的实现方式|换个方案|换一种方案|换种做法|其他方案)/.test(
+				raw,
+			)
+		) {
+			return { kind: "reevaluate" };
+		}
 		const askVerb = /(看看|查看|检查|列出|显示|告诉|查询|搜索|确认|统计)/.test(raw);
 		const memoryWord = /(记住|记忆|记下|记了|记着)/.test(raw);
 		const metaDiscussion =
@@ -237,10 +251,6 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 				raw,
 			);
 		if (correction) return { kind: "correction" };
-		if (/(当时为什么|当时怎么|上次为什么|之前为什么|原来的理由|原先的理由|为什么采用|为什么选|历史版本|旧版本|回顾.*理由)/.test(raw)) {
-			return { kind: "trace-intent" };
-		}
-
 		// 4) 明确保存请求：句首纯记忆请求，或明确否定规则（以后不要/别再…）
 		const explicitRequest = /^(请|麻烦|帮我|请你|帮忙|麻烦你)?\s*(记住|记一下|记着|记下来|记录一下|记一条)/.test(raw);
 		const negRule = /(以后不要|以后别|再也别|不要再|别再)/.test(raw);
@@ -249,9 +259,6 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 		if (negRule && !devInstruction && /(自动提交|提交代码|默认|以后|禁止)/.test(raw)) {
 			// 例如「以后不要自动提交代码」：没有「记住」字样但表达了长期约束
 			return { kind: "remember" };
-		}
-		if (/(不考虑之前|抛开之前|不要参考之前|重新设计|重新想|重新评估|更好的方法|有什么更好)/.test(raw)) {
-			return { kind: "reevaluate" };
 		}
 		return { kind: "none" };
 	}

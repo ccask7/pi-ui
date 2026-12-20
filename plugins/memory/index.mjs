@@ -655,7 +655,7 @@ export default {
 			}
 			if (!b.projectId) b.projectId = projectKeyOf(b.cwd);
 			if (!b.conversationId) b.conversationId = activeConversationId() || "unknown";
-			const run = runMeta.get(b.conversationId);
+			const run = runtimes.get(b.conversationId);
 			if (!b.runId && run?.runId) b.runId = run.runId;
 			if (b.temporary === undefined) b.temporary = run?.temporary === true || false;
 			return b;
@@ -729,7 +729,7 @@ export default {
 			const runId = binding?.runId || "";
 			const rm = modes.runModes?.[convId || binding?.conversationId || ""];
 			if (rm && C.MODES.includes(rm.mode) && (rm.pending || (runId && rm.appliedRunId === runId))) out.add(rm.mode);
-			const meta = runMeta.get(convId || binding?.conversationId || "");
+			const meta = runtimes.get(convId || binding?.conversationId || "");
 			if (meta?.modes) for (const m of meta.modes) if (C.MODES.includes(m)) out.add(m);
 			return [...out];
 		}
@@ -981,14 +981,14 @@ export default {
 			return C.redact(text);
 		}
 		function runTaskText(convId) {
-			const meta = runMeta.get(convId);
+			const meta = convId ? runtimes.get(convId) : null;
 			return String(meta?.taskFull || meta?.task || "");
 		}
 		function taskIsTruncated(text) {
 			return /\[truncated\]/.test(String(text ?? ""));
 		}
 		function markRunCommitted(binding, toolName) {
-			const meta = binding?.conversationId ? runMeta.get(binding.conversationId) : null;
+			const meta = binding?.conversationId ? runtimes.get(binding.conversationId) : null;
 			if (meta?.tools) meta.tools.add(toolName);
 		}
 		function operationClause(text) {
@@ -1992,7 +1992,11 @@ export default {
 			if (!perm.read) return [];
 			const history = opts.includeHistory === true || opts.includeInvalidated === true;
 			if (history && !perm.trace) return [];
-			const reevalFlag = !!(binding?.runId && runFlags.get(binding.runId)?.excludeOld === true);
+			const reevalFlag = !!(
+				binding?.runId &&
+				binding?.conversationId &&
+				runtimes.get(binding.conversationId)?.flags.get(binding.runId)?.excludeOld === true
+			);
 			const noOld = !perm.recommendHistory || reevalFlag || opts.excludeOld === true;
 			const types = opts.types ?? (noOld && !history ? allowedTypesForMode("explore", query) : undefined);
 			const scopeKeys = opts.scopeKeys ?? defaultScopeKeys(binding);
@@ -2073,7 +2077,7 @@ export default {
 		function searchCacheSignature(binding, perm) {
 			const convId = binding?.conversationId || "";
 			const runId = binding?.runId || "";
-			const flag = runId ? runFlags.get(runId) : null;
+			const flag = runId && binding?.conversationId ? runtimes.get(binding.conversationId)?.flags.get(runId) : null;
 			return HASH(
 				JSON.stringify({
 					perm,
@@ -2217,7 +2221,8 @@ export default {
 			const query = String(snapshot.query ?? "").trim();
 			if (!query) return null;
 			const canRecord = !readonly && !binding.temporary && perm.stats && perm.read;
-			const analysis = analyzeUtterance(query);
+			const decision = decideMemory(query);
+			const analysis = { kind: decision.intent };
 			if (analysis.kind === "negated-remember") {
 				if (canRecord && addExclusion({ conversationId: binding.conversationId, text: query })) {
 					persistExcludes();
@@ -2225,11 +2230,12 @@ export default {
 				return null;
 			}
 			if (isConversationExcluded(binding.conversationId)) return null;
-			const reEval = analysis.kind === "reevaluate";
-			if (reEval && binding.runId) {
-				runFlags.set(binding.runId, { excludeOld: true, at: nowMs() });
-			}
-			const excludeOld = reEval || (!!binding.runId && runFlags.get(binding.runId)?.excludeOld === true);
+			const reEval = decision.excludeOld;
+			const rt = runtimeFor(binding.conversationId);
+			if (reEval && binding.runId) rt.flags.set(binding.runId, { excludeOld: true, at: nowMs() });
+			rt.decision = decision;
+			rt.permissions = perm;
+			const excludeOld = reEval || (!!binding.runId && rt.flags.get(binding.runId)?.excludeOld === true);
 			const noOld = !perm.recommendHistory || excludeOld;
 			const allowPersonal = !isProjectOnly(binding.projectId);
 			let candidates = searchMemories(query, {
@@ -2297,7 +2303,7 @@ export default {
 				return true;
 			};
 			// 仅本轮内存记录（同一轮后续请求有效，下一轮自动失效）
-			const runBucket = runLocal.get(binding.conversationId);
+			const runBucket = rt.temporaryMemories;
 			if (runBucket && (!binding.runId || !runBucket.runId || runBucket.runId === binding.runId)) {
 				for (const item of runBucket.items.slice(-3)) {
 					if (isTextExcluded(item.content)) continue;
@@ -2542,71 +2548,97 @@ export default {
 		}
 
 		// ---------------------------------------------------------------- 运行事件/反馈
-		const runMeta = new Map();
-		const runFlags = new Map();
-		const runs = new Map();
-		/** 仅本轮的内存记录：不进 JSONL/交接/历史版本，run_end 即清空。 */
-		const runLocal = new Map();
-		function ensureRunLocal(binding) {
-			const key = binding?.conversationId || "global";
-			let bucket = runLocal.get(key);
-			if (!bucket || (binding?.runId && bucket.runId && bucket.runId !== binding.runId)) {
-				bucket = { runId: binding?.runId || "", items: [], exceptions: [] };
-				runLocal.set(key, bucket);
-			}
-			return bucket;
+		/** 统一运行对象：同一会话/session 的任务、权限快照、预算、临时记录、工具结果与标志。 */
+		const runtimes = new Map();
+		function createRuntime(convId) {
+			return {
+				runId: "",
+				conversationId: convId || "global",
+				projectId: "",
+				decision: null,
+				permissions: null,
+				budgets: new Map(),
+				temporaryMemories: { runId: "", items: [], exceptions: [] },
+				returnedIds: new Set(),
+				usedIds: new Set(),
+				flags: new Map(),
+				task: "",
+				taskFull: "",
+				tools: new Set(),
+				startedAt: 0,
+				temporary: false,
+				subagent: false,
+				cwd: "",
+				modes: [],
+				idem: new Map(),
+			};
 		}
-		/** Token 预算计数放运行内存（不落盘；只读模式同样受限；不同运行互不占用）。 */
-		const runBudgets = new Map();
+		function runtimeFor(convId) {
+			const key = convId || "global";
+			let rt = runtimes.get(key);
+			if (!rt) {
+				rt = createRuntime(key);
+				runtimes.set(key, rt);
+			}
+			return rt;
+		}
+		function ensureRunLocal(binding) {
+			const rt = runtimeFor(binding?.conversationId);
+			const bucket = rt.temporaryMemories;
+			if (binding?.runId && bucket.runId && bucket.runId !== binding.runId) {
+				rt.temporaryMemories = { runId: binding.runId, items: [], exceptions: [] };
+			} else if (!bucket.runId && binding?.runId) {
+				bucket.runId = binding.runId;
+			}
+			return rt.temporaryMemories;
+		}
 		function budgetKeyOf(binding) {
 			return binding?.runId ? `run:${binding.runId}` : `conv:${binding?.conversationId || "global"}`;
 		}
 		function budgetOf(binding) {
+			const rt = runtimeFor(binding?.conversationId);
 			const key = budgetKeyOf(binding);
-			let b = runBudgets.get(key);
+			let b = rt.budgets.get(key);
 			if (!b) {
-				b = { detailTokens: 0, exhausted: false, notified: false, tailSent: false, calls: new Map(), seen: new Set() };
-				runBudgets.set(key, b);
+				b = { detailTokens: 0, exhausted: false, notified: false, tailSent: false, calls: new Map(), seen: new Set(), noNewNotified: false };
+				rt.budgets.set(key, b);
+				rt.budget = b;
 			}
 			return b;
 		}
 		/** 本轮权限快照：收紧立即生效、放宽从下一轮开始；多项限制层取并集再按权限表取交集。 */
 		function noteRunModes(convId, modes) {
-			const meta = runMeta.get(convId);
-			if (!meta || !Array.isArray(modes)) return;
-			const set = new Set(Array.isArray(meta.modes) ? meta.modes : []);
+			const rt = runtimes.get(convId);
+			if (!rt || !Array.isArray(modes)) return;
+			const set = new Set(Array.isArray(rt.modes) ? rt.modes : []);
 			for (const m of modes) if (C.MODES.includes(m)) set.add(m);
-			meta.modes = [...set];
+			rt.modes = [...set];
 		}
 		function runBucket(convId) {
-			const key = convId || "global";
-			let bucket = runs.get(key);
-			if (!bucket) runs.set(key, (bucket = { returned: new Set(), hit: new Set() }));
-			return bucket;
-		}
-		function noteReturned(ids, convId) {
-			const bucket = runBucket(convId);
-			for (const id of ids) bucket.returned.add(id);
+			const rt = runtimeFor(convId);
+			return { returned: rt.returnedIds, hit: rt.usedIds };
 		}
 		function recordRunBinding(binding) {
 			if (!binding?.conversationId) return;
-			const cur = runMeta.get(binding.conversationId);
-			if (!cur || (binding.runId && cur.runId !== binding.runId)) {
-				runMeta.set(binding.conversationId, {
-					runId: binding.runId || cur?.runId || "",
-					task: cur?.task ?? "",
-					tools: cur?.tools ?? new Set(),
-					startedAt: cur?.startedAt ?? nowMs(),
-					modes: cur?.modes ?? [],
-					idem: cur?.idem ?? new Map(),
-				});
+			const rt = runtimeFor(binding.conversationId);
+			if (!rt.runId || (binding.runId && rt.runId !== binding.runId)) {
+				const prevRun = rt.runId;
+				rt.runId = binding.runId || rt.runId || "";
+				rt.projectId = binding.projectId || rt.projectId || "";
+				if (prevRun && binding.runId && prevRun !== binding.runId) {
+					rt.flags.clear();
+				}
 			}
+			if (!rt.startedAt) rt.startedAt = nowMs();
+			if (!rt.cwd) rt.cwd = binding.cwd || "";
+			if (binding.projectId) rt.projectId = binding.projectId;
 		}
 
 		// 自动补记兜底：只在用户明确表达「记住/更正/停用」且模型没写时；
 		// 所有写入都经过统一权限/模式/脱敏/排除检查，并且只在 mutate() 内落盘。
 		async function recoverMissedRemember(task, binding) {
-			const analysis = analyzeUtterance(task);
+			const decision = decideMemory(task);
+			const analysis = { kind: decision.intent };
 			const gate = writeGate(binding, { sourceKind: "auto", explicitUser: true, scopeConfirmed: true });
 			if (!gate.ok) return { ok: false, text: gate.text };
 			if (analysis.kind === "negated-remember") {
@@ -2616,7 +2648,7 @@ export default {
 				});
 			}
 			if (["quoted-example", "question", "meta-discussion"].includes(analysis.kind)) return null;
-			const temporal = parseTemporal(task, binding);
+			const temporal = decision.temporal;
 			if (analysis.kind === "correction") {
 				const clause = clauseForCorrection(task);
 				if (!clause) return null;
@@ -2706,9 +2738,11 @@ export default {
 				async execute(toolCallId, params = {}, signal, onUpdate, bindingArg) {
 					const binding = resolveToolBinding(toolCallId, bindingArg);
 					const convId = binding?.conversationId;
-					const meta = convId ? runMeta.get(convId) : null;
+					const meta = convId ? runtimes.get(convId) : null;
 					const runId = binding?.runId || meta?.runId || "";
-					if (!meta || !runId) return exec(toolCallId, params, signal, onUpdate, bindingArg);
+					if (!meta || !runId || (meta.runId && meta.runId !== runId)) {
+						return exec(toolCallId, params, signal, onUpdate, bindingArg);
+					}
 					if (!meta.idem) meta.idem = new Map();
 					const paramHash = HASH(JSON.stringify(params ?? {}));
 					const keyCall = `${runId}:${tool.name}:${toolCallId}:${paramHash}`;
@@ -2759,8 +2793,11 @@ export default {
 					}
 					const runTask = binding ? runTaskText(binding.conversationId) : "";
 					const wantHistory = params.include_history === true || params.include_invalidated === true;
-					if (params.include_history === true && runTask && !taskIsTruncated(runTask)) {
-						const dm = decideMemory(runTask);
+					const dm = runTask && !taskIsTruncated(runTask) ? decideMemory(runTask) : null;
+					if (dm?.excludeOld && binding?.runId) {
+						runtimeFor(binding.conversationId).flags.set(binding.runId, { excludeOld: true, at: nowMs() });
+					}
+					if (params.include_history === true && dm) {
 						if (!["trace", "reevaluate"].includes(dm.operation) && dm.intent !== "trace-intent") {
 							return "未明确要求追溯历史版本：仅返回现行有效记忆。";
 						}
@@ -2815,7 +2852,8 @@ export default {
 					if (taskIsTruncated(runTask)) {
 						return "拒绝：本轮任务文本被截断，无法确认完整语义与限制条件，未自动形成正式记忆。";
 					}
-					let analysis = analyzeUtterance(runTask);
+					const entryDecision = decideMemory(runTask);
+					let analysis = { kind: entryDecision.intent };
 					if (
 						[
 							"negated-remember",
@@ -2853,7 +2891,7 @@ export default {
 						// 模型写入了与用户原话无关的内容 → 不当作明确授权，降级为待确认候选
 						analysis = { kind: "none" };
 					}
-					const temporal = parseTemporal(runTask, binding);
+					const temporal = entryDecision.temporal;
 					const input = {
 						type: params.type,
 						content: params.content,
@@ -2927,7 +2965,6 @@ export default {
 						if (perm.stats && perm.read) obs.call("memory_update", binding.conversationId);
 					}
 					const runTask = binding ? runTaskText(binding.conversationId) : "";
-					const analysis = analyzeUtterance(runTask);
 					const dm = decideMemory(runTask);
 					const truncated = taskIsTruncated(runTask);
 					const target = records.find((r) => r.id === String(params.id ?? ""));
@@ -3001,7 +3038,6 @@ export default {
 					if (!gate.ok) return gate.text;
 					const id = String(params.id ?? "");
 					const forgetTask = binding ? runTaskText(binding.conversationId) : "";
-					const forgetAnalysis = analyzeUtterance(forgetTask);
 					const forgetDm = decideMemory(forgetTask);
 					const forgetTarget = records.find((r) => r.id === id);
 					if (forgetTask) {
@@ -3170,19 +3206,23 @@ export default {
 				parentConversationId: ev?.parentConversationId,
 			};
 			if (ev?.type === "run_start") {
-				runLocal.delete(convId);
-				runMeta.set(convId, {
-					runId: ev.runId || "",
-					task: ev.task ?? "",
-					taskFull: ev.taskFull ?? "",
-					tools: new Set(),
-					startedAt: nowMs(),
-					temporary: ev.temporary === true,
-					subagent: ev.subagent === true,
-					cwd: ev.cwd || cwd,
-					modes: [],
-					idem: new Map(),
-				});
+				const prev = runtimes.get(convId);
+				if (prev) {
+					prev.budgets.clear();
+					prev.flags.clear();
+					prev.temporaryMemories = { runId: "", items: [], exceptions: [] };
+				}
+				const rt = createRuntime(convId);
+				rt.runId = ev.runId || "";
+				rt.projectId = projectKeyOf(ev?.cwd || cwd);
+				rt.task = ev.task ?? "";
+				rt.taskFull = ev.taskFull ?? "";
+				rt.startedAt = nowMs();
+				rt.temporary = ev.temporary === true;
+				rt.subagent = ev.subagent === true;
+				rt.cwd = ev.cwd || cwd;
+				rt.permissions = permissionsFor(convId, { ...evBinding });
+				runtimes.set(convId, rt);
 				// 仅本轮覆盖：把 pending 绑定到本次 run；旧 run 绑定清掉。
 				const rm = modes.runModes?.[convId];
 				if (rm) {
@@ -3197,7 +3237,7 @@ export default {
 				}
 				const startBinding = { ...evBinding, runId: ev.runId || "" };
 				const startModes = activeModesFor(convId, startBinding);
-				const runEntry = runMeta.get(convId);
+				const runEntry = runtimes.get(convId);
 				if (runEntry) runEntry.modes = [...startModes];
 				noteRunModes(convId, startModes);
 				const startPerm = permissionsFor(convId, { ...startBinding, modesOverride: startModes });
@@ -3210,7 +3250,7 @@ export default {
 				return;
 			}
 			if (ev?.type === "tool_start") {
-				runMeta.get(convId)?.tools.add(ev.toolName ?? "");
+				runtimes.get(convId)?.tools.add(ev.toolName ?? "");
 				const perm = permissionsFor(convId, evBinding);
 				if (!readonly && !evBinding.temporary && !evBinding.subagent && perm.stats && perm.read) {
 					obs.call(ev.toolName, convId);
@@ -3218,8 +3258,8 @@ export default {
 				return;
 			}
 			if (ev?.type !== "run_end") return;
-			const meta = runMeta.get(convId);
-			runMeta.delete(convId);
+			const meta = runtimes.get(convId);
+			runtimes.delete(convId);
 			const binding = {
 				conversationId: convId,
 				runId: ev.runId || meta?.runId || "",
@@ -3236,7 +3276,7 @@ export default {
 			const endPerm = permissionsFor(convId, bindingWithModes);
 			const statsAllowed =
 				!readonly && !binding.temporary && !binding.subagent && endPerm.stats && endPerm.read;
-			const bucket = runs.get(convId);
+			const bucket = meta ? { returned: meta.returnedIds, hit: meta.usedIds } : null;
 			if (statsAllowed) {
 				if (bucket?.returned?.size) {
 					for (const id of bucket.returned) {
@@ -3249,9 +3289,8 @@ export default {
 				obs.discard();
 				stateDirty = false;
 			}
-			runs.delete(convId);
 			const activeRunId = ev.runId || meta?.runId || "";
-			if (activeRunId) runFlags.delete(activeRunId);
+			if (activeRunId) meta?.flags?.delete(activeRunId);
 			let modesChanged = false;
 			if (!endPerm.read && !binding.temporary && getMode(convId) !== "off") {
 				modesChanged = markClosedWindow(convId, false) || modesChanged;
@@ -3262,8 +3301,7 @@ export default {
 				modesChanged = true;
 			}
 			if (modesChanged) persistModes();
-			if (binding.runId) runBudgets.delete(`run:${binding.runId}`);
-			runLocal.delete(convId);
+			if (binding.runId) meta?.budgets?.delete(`run:${binding.runId}`);
 			if (binding.temporary || binding.subagent || !meta?.task) return;
 			const taskText = String(meta.taskFull || meta.task || "");
 			if (taskIsTruncated(taskText)) return;
@@ -3273,9 +3311,9 @@ export default {
 				meta.tools?.has("memory_update") ||
 				meta.tools?.has("memory_forget") ||
 				meta.tools?.has("notes_add");
-			const analysis = analyzeUtterance(taskText);
-			const temporal = parseTemporal(taskText, bindingWithModes);
 			const decision = decideMemory(taskText);
+			const analysis = { kind: decision.intent };
+			const temporal = decision.temporal;
 			const gate = writeGate(bindingWithModes, { sourceKind: "user", explicitUser: true, scopeConfirmed: true });
 			if (!gate.ok) {
 				if (["remember", "correction"].includes(analysis.kind)) {
@@ -3728,7 +3766,7 @@ export default {
 					const scope = body.scope === "run" ? "run" : "conversation";
 					const prevConvMode = getMode(convId);
 					if (scope === "run") {
-						const currentRun = runMeta.get(convId)?.runId || "";
+						const currentRun = runtimes.get(convId)?.runId || "";
 						modes.runModes[convId] = currentRun
 							? { mode, appliedRunId: currentRun, pending: false, at: nowMs() }
 							: { mode, appliedRunId: "", pending: true, at: nowMs() };
@@ -3742,8 +3780,8 @@ export default {
 						if (mode === "off" && prevConvMode !== "off") markClosedWindow(convId, true);
 						else if (mode !== "off" && prevConvMode === "off") markClosedWindow(convId, false);
 					}
-					if (runMeta.has(convId)) {
-						const runId = runMeta.get(convId)?.runId || "";
+					if (runtimes.has(convId)) {
+						const runId = runtimes.get(convId)?.runId || "";
 						noteRunModes(convId, activeModesFor(convId, { conversationId: convId, runId }));
 					}
 					audit({ op: "set-mode", conversationId: convId, mode, scope });
