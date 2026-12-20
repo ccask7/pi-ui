@@ -58,7 +58,7 @@
 		"test": "vitest run",
 		"test:unit": "vitest run",
 		"test:smoke": "node tests/run-smoke.mjs",
-		"test:plugins": "node --test plugins/memory/test/core.test.mjs plugins/memory/test/plugin.test.mjs plugins/memory/test/v3.test.mjs plugins/memory/test/eval.test.mjs plugins/memory/test/client-static.test.mjs plugins/memory/test/observe.test.mjs",
+		"test:plugins": "node --test plugins/memory/test/core.test.mjs plugins/memory/test/plugin.test.mjs plugins/memory/test/v3.test.mjs plugins/memory/test/v3-fixes.test.mjs plugins/memory/test/eval.test.mjs plugins/memory/test/client-static.test.mjs plugins/memory/test/observe.test.mjs",
 		"check:protocol": "node scripts/check-protocol-sync.mjs",
 		"i18n:diff": "node scripts/i18n-diff.mjs",
 		"test:freeze": "node tests/freeze-test.mjs",

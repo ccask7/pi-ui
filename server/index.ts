@@ -1185,8 +1185,7 @@ export interface EngineService {
 	onRunEvent?: ((ev: PluginRunEvent) => void) | undefined;
 	/** 请求前插件低信任上下文（pi 引擎；dsh 引擎暂无时插件返回空）。 */
 	requestContextCollector?:
-		| ((snapshot: PluginRequestSnapshot) => { text: string; pluginIds?: string[]; ids?: string[] } | null)
-		| undefined;
+		((snapshot: PluginRequestSnapshot) => { text: string; pluginIds?: string[]; ids?: string[] } | null) | undefined;
 	/** 对话切换通知（切历史会话/切 running 对话/新对话/切项目，pi 引擎）。 */
 	onConversationChanged?: (() => void) | undefined;
 	/** 当前打开对话的快照（pi 引擎；dsh 引擎无此方法，插件回退空态）。 */
@@ -1583,8 +1582,12 @@ pluginMgr.toolBindingProvider = (toolCallId) =>
 	service instanceof AgentService ? service.getToolBindingForPlugins(toolCallId) : null;
 pluginMgr.conversationBindingProvider = (conversationId) =>
 	service instanceof AgentService ? service.getConversationBindingForPlugins(conversationId) : null;
-pluginMgr.messageSearcher = async (query, opts) =>
-	service instanceof AgentService ? service.searchMessagesForPlugins(query, opts) : [];
+pluginMgr.messageSearcher = async (query, opts) => {
+	if (!(service instanceof AgentService)) return [];
+	const bind = service.getConversationBindingForPlugins(opts?.requesterConversationId);
+	if (!bind || bind.temporary || bind.subagent) return [];
+	return service.searchMessagesForPlugins(query, { ...opts, cwd: bind.cwd });
+};
 // 插件扩展点：对话切换通知（轨迹视图切会话后即重拉；dsh 引擎暂无）。
 service.onConversationChanged = () => pluginMgr.emitConversationChanged();
 // 插件扩展点：当前打开对话的快照（轨迹视图直接显示打开对话的时间线；

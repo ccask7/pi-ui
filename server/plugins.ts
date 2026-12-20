@@ -449,7 +449,14 @@ export interface PluginHost {
 		 *  未接入/无权限回 []，绝不抛错。 */
 		searchMessages?(
 			query: string,
-			opts?: { limit?: number; conversationId?: string; fromMs?: number; toMs?: number },
+			opts?: {
+				limit?: number;
+				conversationId?: string;
+				fromMs?: number;
+				toMs?: number;
+				requesterConversationId?: string;
+				cwd?: string;
+			},
 		): Promise<PluginMessageHit[]>;
 	};
 	/** 向指定对话发一条用户消息（经 conversationWriter 注入点；无注入回
@@ -1678,7 +1685,14 @@ export class PluginManager {
 	messageSearcher:
 		| ((
 				query: string,
-				opts?: { limit?: number; conversationId?: string; fromMs?: number; toMs?: number },
+				opts?: {
+					limit?: number;
+					conversationId?: string;
+					fromMs?: number;
+					toMs?: number;
+					requesterConversationId?: string;
+					cwd?: string;
+				},
 		  ) => Promise<PluginMessageHit[]>)
 		| undefined = undefined;
 	/** 插件斜杠命令注册表：pluginId → (name → 定义)。宿主经 listCommands() 读取。 */
@@ -2433,8 +2447,7 @@ export class PluginManager {
 				try {
 					const raw = h(snapshot);
 					if (raw && typeof (raw as Promise<unknown>).then === "function") continue; // 只收同步结果，避免阻塞请求
-					const res =
-						typeof raw === "string" ? { text: raw } : (raw as PluginRequestContextResult | null | undefined);
+					const res = typeof raw === "string" ? { text: raw } : (raw as PluginRequestContextResult | null | undefined);
 					if (!res || typeof res.text !== "string" || !res.text.trim()) continue;
 					texts.push(res.text.trim());
 					pluginIds.push(pluginId);

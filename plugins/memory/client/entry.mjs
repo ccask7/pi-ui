@@ -734,7 +734,7 @@ const view = {
 				<div class="mem-card">
 					<h4>成本统计</h4>
 					<div class="mem-kv">
-						<b>请求前注入</b><span>${Number(cost.injections) || 0} 次 · 累计 ${Number(cost.injectedTokens) || 0} tokens（单次上限 550）</span>
+						<b>请求前注入</b><span>${Number(cost.injections) || 0} 次请求 · 累计 ${Number(cost.injectedTokens) || 0} tokens（按每次请求累计，重复携带计入；单次上限 550）</span>
 						<b>历史读取</b><span>${Number(cost.historyReads) || 0} 次（用户追溯，单列）</span>
 						<b>后台模型调用</b><span>${Number(cost.autoModelCalls) || 0} 次（首版默认 0）</span>
 						<b>未命中</b><span>0 模型调用、0 自动片段</span>

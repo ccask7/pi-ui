@@ -62,12 +62,21 @@ async function open(settings) {
 	const cleanup = await plugin.activate(h.host);
 	h.handlers.cwd.forEach((fn) => fn("D:/proj/A"));
 	const call = async (name, params) => h.tools.get(name).execute("call-1", params);
+	const remember = (task = "记住，这些是长期有效的内容") => {
+		h.handlers.runEvent[0]({
+			type: "run_start",
+			conversationId: "conv-1",
+			runId: `r-${Math.random().toString(36).slice(2, 8)}`,
+			task,
+			cwd: "D:/proj/A",
+		});
+	};
 	const store = () => {
 		let payload = null;
 		h.routes.get("GET /store")({}, { json: (d) => (payload = d) });
 		return payload;
 	};
-	return { ...h, dir, call, store, cleanup };
+	return { ...h, dir, call, remember, store, cleanup };
 }
 
 describe("memory 插件", () => {
@@ -80,6 +89,7 @@ describe("memory 插件", () => {
 
 	it("写 → 搜 → 落盘", async () => {
 		const p = await open();
+		p.remember("记住，这个仓库的后端端口是 8765，别用 8080 起服务");
 		const w = await p.call("memory_write", {
 			type: "pitfall",
 			content: "这个仓库的后端端口是 8765，别用 8080 起服务",
@@ -130,6 +140,7 @@ describe("memory 插件", () => {
 	it("重复写不产生第二条", async () => {
 		const p = await open();
 		const input = { type: "pitfall", content: "这个仓库的后端端口是 8765，别用 8080 起服务" };
+		p.remember("记住，这个仓库的后端端口是 8765，别用 8080 起服务");
 		await p.call("memory_write", input);
 		const again = await p.call("memory_write", input);
 		assert.match(again, /已存在相同记忆|已合并/);
@@ -155,6 +166,7 @@ describe("memory 插件", () => {
 
 	it("作废是软删，可恢复，默认不被搜到", async () => {
 		const p = await open();
+		p.remember("记住，提交前先跑 pnpm test");
 		const w = await p.call("memory_write", { type: "convention", content: "提交前先跑 pnpm test" });
 		const id = /\[(m[^\]]+)\]/.exec(w)[1];
 		await p.call("memory_forget", { id });
@@ -166,6 +178,7 @@ describe("memory 插件", () => {
 
 	it("请求前按需提供相关记忆（低信任、预算内；无关问题零注入）", async () => {
 		const p = await open();
+		p.remember("记住，src/app.ts 路由改动前先跑类型检查");
 		await p.call("memory_write", {
 			type: "pitfall",
 			content: "src/app.ts 里改路由前先跑一遍类型检查，否则运行期才炸",
@@ -193,6 +206,7 @@ describe("memory 插件", () => {
 
 	it("被用到只记统计，不改核实时间（不能延后复核日期）", async () => {
 		const p = await open();
+		p.remember("记住，src/app.ts 路由改动前先跑类型检查");
 		await p.call("memory_write", {
 			type: "pitfall",
 			content: "src/app.ts 里改路由前先跑一遍类型检查",
@@ -385,6 +399,7 @@ describe("数据搬家：旧位置 <dataDir>/memory → <dataDir>/plugins/memory
 		writeFileSync(dataDirOf(dir, "memories.jsonl"), line("new1", "新数据"));
 		const h = makeHost(dir);
 		await plugin.activate(h.host);
+		h.handlers.cwd.forEach((fn) => fn("D:/proj/A"));
 		let payload = null;
 		h.routes.get("GET /store")({}, { json: (d) => (payload = d) });
 		assert.deepEqual(
@@ -407,6 +422,7 @@ describe("数据搬家：旧位置 <dataDir>/memory → <dataDir>/plugins/memory
 
 		const h = makeHost(dir);
 		await plugin.activate(h.host);
+		h.handlers.cwd.forEach((fn) => fn("D:/proj/A"));
 		let payload = null;
 		h.routes.get("GET /store")({}, { json: (d) => (payload = d) });
 		assert.deepEqual(
@@ -485,8 +501,8 @@ describe("回收站（删除可恢复）", () => {
 	it("超过 30 天的回收站条目在启动时自动清掉", async () => {
 		const dir = mkdtempSync(join(tmpdir(), "ccui-memory-trash-"));
 		mkdirSync(dataDirOf(dir), { recursive: true });
-		const old = { id: "gone", type: "fact", content: "很久以前删的", deletedAt: Date.now() - 31 * 24 * 3600 * 1000 };
-		const fresh = { id: "keep", type: "fact", content: "刚删的", deletedAt: Date.now() - 3600 * 1000 };
+		const old = { id: "gone", type: "fact", scope: "global", content: "很久以前删的", deletedAt: Date.now() - 31 * 24 * 3600 * 1000 };
+		const fresh = { id: "keep", type: "fact", scope: "global", content: "刚删的", deletedAt: Date.now() - 3600 * 1000 };
 		writeFileSync(
 			dataDirOf(dir, "trash.jsonl"),
 			`${JSON.stringify(old)}
@@ -495,6 +511,7 @@ ${JSON.stringify(fresh)}
 		);
 		const h = makeHost(dir);
 		await plugin.activate(h.host);
+		h.handlers.cwd.forEach((fn) => fn("D:/proj/A"));
 		let payload = null;
 		h.routes.get("GET /store")({}, { json: (d) => (payload = d) });
 		assert.deepEqual(
@@ -521,6 +538,7 @@ describe("整理（去重合并 + 复核）", () => {
 
 	it("复核：指向的文件不存在 → 自动作废（变灰、可恢复）", async () => {
 		const p = await open();
+		p.remember("记住，这个文件里的写法容易漏改");
 		const w = await p.call("memory_write", {
 			type: "pitfall",
 			content: "这个文件里的写法容易漏改",
@@ -545,6 +563,7 @@ describe("整理（去重合并 + 复核）", () => {
 
 	it("激活时超过 24h 会自动跑一次整理", async () => {
 		const p = await open();
+		p.remember("记住，指向不存在文件");
 		await p.call("memory_write", { type: "pitfall", content: "指向不存在文件", file: "nope.ts" });
 		// 第一次激活写过 state.json（上次整理=现在）→ 抹掉时间戳，模拟"隔了一天再启动"
 		writeFileSync(dataDirOf(p.dir, "state.json"), JSON.stringify({ lastHousekeep: 0 }));

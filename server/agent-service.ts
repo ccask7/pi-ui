@@ -2132,8 +2132,8 @@ export class ClientSession {
 	onRunEvent: ((ev: PluginRunEvent) => void) | undefined = undefined;
 	/** index.ts 注入：模型请求前收集插件低信任上下文（本地筛选；身份缺失返回空）。 */
 	requestContextCollector:
-		| ((snapshot: PluginRequestSnapshot) => { text: string; pluginIds?: string[]; ids?: string[] } | null)
-		| undefined = undefined;
+		((snapshot: PluginRequestSnapshot) => { text: string; pluginIds?: string[]; ids?: string[] } | null) | undefined =
+		undefined;
 	/** 当前工具调用的会话/项目/运行绑定（toolCallId → binding），由 tool_execution_start 写入。 */
 	private toolBindings = new Map<string, PluginToolBinding>();
 	/** 每个对话当前 run 的稳定 id（agent_start 生成，run_end 清除）。 */
@@ -3633,13 +3633,6 @@ export class ClientSession {
 										const swapped = tplPrompt + event.systemPrompt.slice(boundary);
 										return swapped === event.systemPrompt ? undefined : { systemPrompt: swapped };
 									}
-									// 请求前插件上下文（低信任历史数据片段，只在本次请求临时附上）。
-									// 身份缺失/临时对话由插件侧保守跳过；子代理不自动注入。
-									const pluginCtx = this.collectPluginRequestContext(
-										ownerId ? this.convs.get(ownerId) : undefined,
-										typeof event.prompt === "string" ? event.prompt : "",
-									);
-									const withPluginCtx = (text: string): string => (pluginCtx ? `${text}\n\n${pluginCtx}` : text);
 									// 主会话：组合模板渲染（模板为空且无覆盖时返回 undefined = 用 SDK 默认）。
 									const opts = event.systemPromptOptions as
 										| {
@@ -3663,9 +3656,41 @@ export class ClientSession {
 											filePath: s.filePath ?? "",
 										})),
 									});
-									if (rendered) return { systemPrompt: withPluginCtx(rendered) };
-									if (pluginCtx) return { systemPrompt: withPluginCtx(event.systemPrompt) };
-									return undefined;
+									return rendered ? { systemPrompt: rendered } : undefined;
+								});
+								// 每次真实模型请求前复检并注入临时记忆片段（SDK context 钩子，不持久化）。
+								// 插件只拿到最少查询信息；关闭/只读/临时/权限变化在每次请求时重新判断。
+								pi.on("context", (event) => {
+									if (apply) return undefined;
+									const conv = ownerId ? this.convs.get(ownerId) : undefined;
+									if (!conv || conv.isSubagent || conv.parentId) return undefined;
+									let query = "";
+									const msgs = Array.isArray(event.messages) ? event.messages : [];
+									for (let i = msgs.length - 1; i >= 0; i -= 1) {
+										const m = msgs[i] as { role?: unknown; content?: unknown };
+										if (!m || m.role !== "user") continue;
+										if (typeof m.content === "string") query = m.content;
+										else if (Array.isArray(m.content)) {
+											const parts: string[] = [];
+											for (const b of m.content) {
+												const blk = b as { type?: unknown; text?: unknown };
+												if (blk?.type === "text" && typeof blk.text === "string") parts.push(blk.text);
+											}
+											query = parts.join("\n");
+										}
+										if (query.trim()) break;
+									}
+									if (!query.trim()) return undefined;
+									const ctxText = this.collectPluginRequestContext(conv, query);
+									if (!ctxText) return undefined;
+									const custom = {
+										role: "custom",
+										customType: "memory-context",
+										content: ctxText,
+										display: false,
+										timestamp: Date.now(),
+									};
+									return { messages: [...msgs, custom] } as never;
 								});
 							},
 						},
@@ -4393,14 +4418,24 @@ export class ClientSession {
 	 *  临时对话不返回；只给片段不给整段对话）。 */
 	async searchMessagesForPlugins(
 		query: string,
-		opts?: { limit?: number; conversationId?: string; fromMs?: number; toMs?: number },
+		opts?: {
+			limit?: number;
+			conversationId?: string;
+			fromMs?: number;
+			toMs?: number;
+			requesterConversationId?: string;
+			cwd?: string;
+		},
 	): Promise<PluginMessageHit[]> {
-		const q = String(query ?? "").trim().toLowerCase();
+		const q = String(query ?? "")
+			.trim()
+			.toLowerCase();
 		if (!q) return [];
 		const limit = Math.max(1, Math.min(Number(opts?.limit ?? 10) || 10, 30));
 		const fromMs = Number(opts?.fromMs ?? 0) || 0;
 		const toMs = Number(opts?.toMs ?? 0) || 0;
 		const onlyConv = String(opts?.conversationId ?? "").trim();
+		const projectCwd = String(opts?.cwd ?? "").trim() || this.cwd;
 		const hits: PluginMessageHit[] = [];
 		const clip = (text: string): string => {
 			const idx = text.toLowerCase().indexOf(q);
@@ -4409,10 +4444,12 @@ export class ClientSession {
 			return `${start > 0 ? "…" : ""}${text.slice(start, end).replace(/\s+/g, " ").trim()}${end < text.length ? "…" : ""}`;
 		};
 		try {
-			const infos = await this.loadSessionInfos(this.cwd);
+			// 只用请求方会话所属项目的转录目录，避免串用其他活动客户端/项目的历史。
+			const infos = await this.loadSessionInfos(projectCwd);
 			for (const s of infos) {
 				if (hits.length >= limit) break;
 				if (onlyConv && s.path !== onlyConv) continue;
+				if (String(s.path).includes("subagent-sessions")) continue;
 				let lines: string[] = [];
 				try {
 					lines = readFileSync(s.path, "utf8").split(/\r?\n/);
@@ -11280,8 +11317,8 @@ export class AgentService {
 	onRunEvent: ((ev: PluginRunEvent) => void) | undefined = undefined;
 	/** index.ts 注入：模型请求前收集插件低信任上下文（attach 时拷贝到每个新会话）。 */
 	requestContextCollector:
-		| ((snapshot: PluginRequestSnapshot) => { text: string; pluginIds?: string[]; ids?: string[] } | null)
-		| undefined = undefined;
+		((snapshot: PluginRequestSnapshot) => { text: string; pluginIds?: string[]; ids?: string[] } | null) | undefined =
+		undefined;
 	/** index.ts 注入：对话切换通知钩子，attach 时拷贝到每个新会话。 */
 	onConversationChanged: (() => void) | undefined = undefined;
 	/** index.ts 注入：读取插件当前注册的 AI 工具（attach 时拷贝到每个新会话）。 */
@@ -12305,12 +12342,34 @@ export class AgentService {
 	/** 插件扩展点（host.conversations.searchMessages）：受限历史消息片段检索。 */
 	async searchMessagesForPlugins(
 		query: string,
-		opts?: { limit?: number; conversationId?: string; fromMs?: number; toMs?: number },
+		opts?: {
+			limit?: number;
+			conversationId?: string;
+			fromMs?: number;
+			toMs?: number;
+			requesterConversationId?: string;
+			cwd?: string;
+		},
 	): Promise<PluginMessageHit[]> {
-		const cs = this.pluginClient();
-		if (!cs) return [];
+		const requester = String(opts?.requesterConversationId ?? "").trim();
+		const bind = this.getConversationBindingForPlugins(requester || undefined);
+		if (!bind || bind.temporary || bind.subagent) return [];
+		// 必须使用持有该对话的客户端会话（项目/身份由请求方绑定决定），不跨客户端猜。
+		let owner: ClientSession | undefined;
+		for (const cs of this.clients.values()) {
+			try {
+				const cb = cs.getConversationBindingForPlugins(requester || undefined);
+				if (cb && cb.projectId === bind.projectId) {
+					owner = cs;
+					break;
+				}
+			} catch {
+				/* 单客户端异常不影响其余 */
+			}
+		}
+		if (!owner) return [];
 		try {
-			return await cs.searchMessagesForPlugins(query, opts);
+			return await owner.searchMessagesForPlugins(query, { ...opts, cwd: bind.cwd });
 		} catch {
 			return [];
 		}

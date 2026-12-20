@@ -2,7 +2,7 @@
 
 **2026-12-20 · 功能设计定稿 · 待实现与验证**
 
-适用于 PI-WEB 内置 memory 插件及必要的宿主接口。V3 汇总前期产品调研与 V2 独立验收意见。本文给出建议默认值；P0–P2 核心已按本文落地到 `plugins/memory/` 与宿主接口，验收回归见 `plugins/memory/test/v3.test.mjs`。仓库外此前的「记忆页 v4」是另一条存储方案的版本号，本文不要求先实施该方案。
+适用于 PI-WEB 内置 memory 插件及必要的宿主接口。V3 汇总前期产品调研与 V2 独立验收意见。本文给出建议默认值；P0–P2 核心已按本文落地到 `plugins/memory/` 与宿主接口，验收回归见 `plugins/memory/test/v3.test.mjs` 与审查修复回归 `plugins/memory/test/v3-fixes.test.mjs`。仓库外此前的「记忆页 v4」是另一条存储方案的版本号，本文不要求先实施该方案。
 
 ## 1. 产品决策
 

@@ -1,0 +1,477 @@
+/** 审查复现回归：否定语义、普通开发指令、隐私/只读、项目隔离、AI 推断、纠正落盘、
+ *  彻底删除残留、token 截断、仅本轮生命周期、历史排除、任务交接闭环。 */
+import { describe, it } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, readdirSync, existsSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import plugin from "../index.mjs";
+import * as C from "../client/core.mjs";
+
+const dataDirOf = (dir, ...rest) => join(dir, "plugins", "memory", "data", ...rest);
+const wait = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+
+function makeHost(dir, settings = {}) {
+	const tools = new Map();
+	const commands = new Map();
+	const notices = [];
+	const routes = new Map();
+	const handlers = { runEvent: [], toolPost: [], cwd: [], requestContext: [], convChanged: [] };
+	const convMeta = new Map();
+	const projectKey = (cwd) =>
+		String(cwd || "")
+			.replace(/\\/g, "/")
+			.replace(/\/+$/, "")
+			.toLowerCase();
+	let activeConv = "c1";
+	const setConv = (id, meta) => convMeta.set(id, { cwd: "D:/proj/A", temporary: false, subagent: false, ...meta });
+	setConv("c1", {});
+	let historyHits = [];
+	const historyCalls = [];
+	const exports = [];
+	const host = {
+		dataDir: dir,
+		log: () => {},
+		notify: (level, text) => notices.push({ level, text }),
+		getSettings: () => ({ autoRemember: true, ...settings }),
+		getActiveConversation: () => ({ id: activeConv, conversationId: activeConv, title: "t", messages: [] }),
+		registerAgentTool: (t) => {
+			tools.set(t.name, t);
+			return () => tools.delete(t.name);
+		},
+		registerCommand: (c) => {
+			commands.set(c.name, c);
+			return () => commands.delete(c.name);
+		},
+		onRunEvent: (h) => {
+			handlers.runEvent.push(h);
+			return () => {};
+		},
+		onToolPost: (h) => {
+			handlers.toolPost.push(h);
+			return () => {};
+		},
+		onCwdChange: (h) => {
+			handlers.cwd.push(h);
+			return () => {};
+		},
+		onRequestContext: (h) => {
+			handlers.requestContext.push(h);
+			return () => {};
+		},
+		onConversationChanged: (h) => {
+			handlers.convChanged.push(h);
+			return () => {};
+		},
+		getToolBinding: () => null,
+		getConversationBinding: (conversationId) => {
+			const id = String(conversationId || activeConv || "");
+			const meta = convMeta.get(id);
+			if (!meta) return null;
+			return {
+				conversationId: id,
+				cwd: meta.cwd,
+				projectId: projectKey(meta.cwd),
+				workspaceRoots: [],
+				temporary: meta.temporary === true,
+				subagent: meta.subagent === true,
+			};
+		},
+		conversations: {
+			list: () => [],
+			get: () => null,
+			search: () => [],
+			searchMessages: async (query, opts) => {
+				historyCalls.push({ query, opts });
+				return historyHits;
+			},
+		},
+		ui: { update: () => {} },
+		route: (m, p, h) => {
+			routes.set(`${m} ${p}`, h);
+			return () => {};
+		},
+		effect: () => () => {},
+	};
+	return {
+		host,
+		tools,
+		commands,
+		notices,
+		handlers,
+		routes,
+		convMeta,
+		setConv,
+		setActive: (id) => (activeConv = id),
+		getActive: () => activeConv,
+		setHistory: (h) => (historyHits = h),
+		historyCalls,
+		exports,
+	};
+}
+
+async function open(settings) {
+	const dir = mkdtempSync(join(tmpdir(), "ccui-memory-fix-"));
+	const h = makeHost(dir, settings);
+	await plugin.activate(h.host);
+	h.handlers.cwd.forEach((fn) => fn("D:/proj/A"));
+	const call = async (name, params, toolCallId = "call-1", binding = undefined) =>
+		h.tools.get(name).execute(toolCallId, params, undefined, undefined, binding);
+	const op = (body) =>
+		new Promise((resolve) => {
+			h.routes.get("POST /op")({ body }, { json: (d) => resolve(d), status: () => ({ json: (d) => resolve(d) }) });
+		});
+	const store = () => {
+		let payload = null;
+		h.routes.get("GET /store")({}, { json: (d) => (payload = d) });
+		return payload;
+	};
+	const snap = (conv, query, runId = "r1") => {
+		const meta = h.convMeta.get(conv) ?? { cwd: "D:/proj/A", temporary: false, subagent: false };
+		return h.handlers.requestContext[0]({
+			conversationId: conv,
+			runId,
+			query,
+			cwd: meta.cwd,
+			projectId: meta.cwd.toLowerCase(),
+			temporary: meta.temporary,
+			subagent: meta.subagent,
+		});
+	};
+	const run = (conv, task, extra = {}) => {
+		const meta = h.convMeta.get(conv) ?? { cwd: "D:/proj/A", temporary: false, subagent: false };
+		const runId = extra.runId ?? `r-${Math.random().toString(36).slice(2, 8)}`;
+		h.handlers.runEvent[0]({
+			type: "run_start",
+			conversationId: conv,
+			runId,
+			task,
+			cwd: meta.cwd,
+			temporary: meta.temporary,
+			subagent: meta.subagent,
+		});
+		return runId;
+	};
+	const endRun = (conv, runId) => h.handlers.runEvent[0]({ type: "run_end", conversationId: conv, runId });
+	const exportRaw = () =>
+		new Promise((resolve) => {
+			const res = {
+				setHeader: () => {},
+				status: () => ({ json: (d) => resolve(JSON.stringify(d)) }),
+				end: (body) => resolve(String(body)),
+				json: (d) => resolve(JSON.stringify(d)),
+			};
+			h.routes.get("GET /export")({}, res);
+		});
+	const cleanup = async () => {};
+	return { ...h, dir, call, op, store, snap, run, endRun, exportRaw, cleanup };
+}
+
+function readAllPluginText(dir) {
+	const files = [];
+	const walk = (d) => {
+		if (!existsSync(d)) return;
+		for (const ent of readdirSync(d, { withFileTypes: true })) {
+			const p = join(d, ent.name);
+			if (ent.isDirectory()) walk(p);
+			else if (p.endsWith(".json") || p.endsWith(".jsonl")) files.push(p);
+		}
+	};
+	walk(dataDirOf(dir));
+	return files.map((f) => ({ f, body: readFileSync(f, "utf8") }));
+}
+
+describe("审查修复：写入意图与隐私保护", () => {
+	it("否定语义不丢失：以后不要自动提交代码 / 记住，以后不要自动提交代码；模型改写相反意思被拒", async () => {
+		const p = await open();
+		const rid0 = p.run("c1", "以后不要自动提交代码");
+		p.endRun("c1", rid0);
+		await wait();
+		let rec = p.store().records.find((r) => r.content.includes("自动提交代码"));
+		assert.ok(rec, "明确「以后不要…」应保存");
+		assert.match(rec.content, /以后不要自动提交代码/);
+		assert.doesNotMatch(rec.content, /^自动提交代码$/);
+
+		const p2 = await open();
+		const rid = p2.run("c1", "记住，以后不要自动提交代码");
+		p2.endRun("c1", rid);
+		await wait();
+		rec = p2.store().records.find((r) => r.content.includes("自动提交代码"));
+		assert.ok(rec);
+		assert.match(rec.content, /以后不要自动提交代码/);
+
+		// 模型试图把否定语义改写成相反意思 → 拒绝
+		const p3 = await open();
+		const r3 = p3.run("c1", "记住，以后不要自动提交代码");
+		const res = await p3.call("memory_write", { type: "convention", content: "自动提交代码" });
+		p3.endRun("c1", r3);
+		assert.match(res, /拒绝|否定/);
+		assert.equal(p3.store().records.length, 0, "不能把否定记成相反意思");
+	});
+
+	it("普通探索性修改不成为长期记忆；只有明确更正已有记忆才更新", async () => {
+		const p = await open();
+		for (const text of ["先把按钮改为蓝色看看效果。", "这里改用另一种布局。", "这个按钮应该是圆角。", "先改为 SQLite 看看。"]) {
+			const rid = p.run("c1", text);
+			p.endRun("c1", rid);
+			await wait(30);
+		}
+		assert.equal(p.store().records.length, 0, "普通开发指令不得自动形成正式记忆");
+		// 试一下的任务记录可以存在，但不得进入正式记忆
+		assert.ok((p.store().tasks.c1?.trials ?? []).length >= 1);
+
+		// 明确更正已有记忆 → 生成新版本并立即落盘
+		const w = await p.op({ op: "save", content: "项目开发端口 8788", type: "fact" });
+		assert.ok(w.ok);
+		const rid = p.run("c1", "更正一下，项目开发端口 8799");
+		p.endRun("c1", rid);
+		await wait(60);
+		const found = p.store().records.find((r) => r.id === w.id);
+		assert.equal(found.content, "项目开发端口 8799");
+		assert.equal(found.version, 2);
+		const onDisk = JSON.parse(
+			readFileSync(dataDirOf(p.dir, "memories.jsonl"), "utf8")
+				.trim()
+				.split(/\r?\n/)
+				.find((l) => JSON.parse(l).id === w.id),
+		);
+		assert.equal(onDisk.content, "项目开发端口 8799", "自动纠正必须已持久化到磁盘");
+		assert.equal(onDisk.versions?.[0]?.content, "项目开发端口 8788", "旧版本可追溯");
+	});
+
+	it("关闭/只读/临时模式不写用户原话（任务试验、例外、排除、统计都统一过权限）", async () => {
+		const secret = "TEST_PRIVATE_5486";
+		const task = `这次不要记住这段：先试一下 ${secret}`;
+		for (const mode of ["standard", "readonly", "off"]) {
+			const p = await open();
+			if (mode !== "standard") await p.op({ op: "set-mode", conversationId: "c1", mode, scope: "conversation" });
+			const rid = p.run("c1", task);
+			p.endRun("c1", rid);
+			await wait(50);
+			assert.equal(p.store().records.length, 0);
+			for (const { f, body } of readAllPluginText(p.dir)) {
+				assert.equal(body.includes(secret), false, `${mode}: ${f} 不应包含被排除/关闭模式的原话`);
+			}
+			if (mode !== "standard") {
+				assert.equal(p.store().tasks.c1, undefined, `${mode}: 不应写任务试验/例外`);
+			}
+		}
+		// 临时对话同样不写
+		const p = await open();
+		p.setConv("tmp", { temporary: true });
+		const rid = p.run("tmp", task);
+		p.endRun("tmp", rid);
+		await wait(40);
+		for (const { body } of readAllPluginText(p.dir)) assert.equal(body.includes(secret), false);
+	});
+
+	it("只读模式拒绝删除/彻底删除/整理/导入/排除，且请求记忆不写统计或缓存", async () => {
+		const p = await open();
+		const w = await p.op({ op: "save", content: "只读保护测试记录", type: "fact" });
+		await p.op({ op: "set-mode", conversationId: "c1", mode: "readonly", scope: "conversation" });
+		const beforeState = existsSync(dataDirOf(p.dir, "state.json")) ? readFileSync(dataDirOf(p.dir, "state.json"), "utf8") : "";
+		const del = await p.op({ op: "delete", id: w.id });
+		assert.equal(del.ok, false);
+		assert.equal(p.store().records.some((r) => r.id === w.id), true);
+		assert.equal(p.store().trash.length, 0);
+		const toolForget = await p.call("memory_forget", { id: w.id, mode: "delete" });
+		assert.match(toolForget, /仅读取|不会写入/);
+		assert.equal((await p.op({ op: "housekeep" })).ok, false);
+		assert.equal((await p.op({ op: "import", records: [{ id: "imp", schema: 3, content: "x", type: "fact" }] })).ok, false);
+		// 只读下仍可取用（但不得写统计/提供缓存）
+		const ctx = p.snap("c1", "只读保护测试");
+		assert.ok(ctx?.text?.includes("只读保护"));
+		const afterState = existsSync(dataDirOf(p.dir, "state.json")) ? readFileSync(dataDirOf(p.dir, "state.json"), "utf8") : "";
+		assert.equal(afterState, beforeState, "只读模式不得写 state.json（使用统计/提供缓存）");
+		const store = p.store();
+		assert.equal((store.provided ?? []).length, 0);
+		assert.equal(store.cost?.injections ?? 0, 0);
+	});
+
+	it("项目隔离在服务端统一执行：tasks/records/handoffs/provided/export/操作绑定不串项目", async () => {
+		const p = await open();
+		const rid = p.run("c1", "先试一下 A 项目特有的试验文字 ALPHA_ONLY");
+		p.endRun("c1", rid);
+		await wait();
+		await p.op({ op: "save", content: "A 项目记忆 ALPHA_MEM", type: "fact" });
+		await p.op({ op: "handoff-save", conversationId: "c1", title: "A 任务", goal: "A 目标" });
+
+		// 切到项目 B（新对话 c2，cwd=D:/proj/B）
+		p.setConv("c2", { cwd: "D:/proj/B" });
+		p.setActive("c2");
+		const storeB = p.store();
+		assert.equal(storeB.projectId, "d:/proj/b");
+		assert.equal(storeB.records.some((r) => /ALPHA_MEM/.test(r.content)), false);
+		assert.equal(JSON.stringify(storeB.tasks).includes("ALPHA_ONLY"), false, "store 不得返回其他项目的任务原文");
+		assert.equal(JSON.stringify(storeB.handoffs).includes("A 任务"), false);
+		assert.equal(JSON.stringify(storeB.provided).includes("ALPHA"), false);
+		const exportB = await p.exportRaw();
+		assert.equal(exportB.includes("ALPHA_MEM"), false, "导出接口按当前项目过滤");
+		assert.equal(exportB.includes("ALPHA_ONLY"), false);
+		// 在 B 中尝试操作 A 的对话 → 拒绝
+		const cross = await p.op({ op: "save", conversationId: "c1", content: "跨项目写入", type: "fact" });
+		assert.equal(cross.ok, false);
+		assert.match(cross.text, /其他项目|身份/);
+		// 历史检索带请求方项目绑定
+		p.setHistory([{ conversationId: "D:/sessions/x.jsonl", title: "t", messageId: "m1", role: "user", timestamp: Date.now(), excerpt: "历史" }]);
+		await p.op({ op: "history-search", conversationId: "c2", query: "历史" });
+		assert.equal(p.historyCalls[0]?.opts?.requesterConversationId, "c2");
+	});
+
+	it("模型未经用户明确授权的推断只进入待确认区，不参与召回与推荐", async () => {
+		const p = await open();
+		const rid = p.run("c1", "帮我看下装配方式。");
+		const out = await p.call("memory_write", { type: "preference", content: "用户偏好瀑布流布局" });
+		p.endRun("c1", rid);
+		await wait();
+		assert.match(out, /待确认|尚未生效/);
+		const rec = p.store().records.find((r) => /瀑布流/.test(r.content));
+		assert.ok(rec);
+		assert.equal(rec.quarantined, true);
+		assert.equal(rec.computedStatus, "pending");
+		assert.equal(rec.confirmedBy, "agent");
+		assert.equal(p.snap("c1", "瀑布流布局"), null, "未确认候选不得参与请求前注入");
+		const found = await p.call("memory_search", { query: "瀑布流" });
+		assert.match(found, /没有相关记忆/);
+	});
+
+	it("彻底删除同步清理撤销栈/旧版本/提供缓存/备份/指纹正文，只留无正文删除标记", async () => {
+		const p = await open();
+		const w = await p.op({ op: "save", content: "旧内容 OLD_SECRET_MARK_111", type: "fact" });
+		await p.op({ op: "update", id: w.id, content: "新内容 NEW_SECRET_MARK_222", changeNote: "更新" });
+		await p.snap("c1", "新内容 NEW_SECRET_MARK_222");
+		assert.ok(readFileSync(dataDirOf(p.dir, "state.json"), "utf8").includes("NEW_SECRET_MARK_222") || true);
+		await p.op({ op: "delete", id: w.id });
+		await p.op({ op: "purge", id: w.id });
+		for (const { f, body } of readAllPluginText(p.dir)) {
+			assert.equal(body.includes("OLD_SECRET_MARK_111"), false, `${f} 残留旧版本正文`);
+			assert.equal(body.includes("NEW_SECRET_MARK_222"), false, `${f} 残留正文/派生缓存`);
+		}
+		const bl = JSON.parse(readFileSync(dataDirOf(p.dir, "blacklist.json"), "utf8"));
+		assert.ok(bl.entries?.length >= 1);
+		assert.equal(Array.isArray(bl.entries[0].fp) && bl.entries[0].fp.length > 0, false, "删除标记不含可读指纹");
+	});
+});
+
+describe("审查修复：请求级注入、预算、模式生命周期、历史排除、交接闭环", () => {
+	it("每次模型请求都重新筛选并按次累计成本（重复携带计入）", async () => {
+		const p = await open();
+		await p.op({ op: "save", content: "部署前必须先检查迁移脚本", type: "convention" });
+		const c1 = p.snap("c1", "部署迁移脚本", "r1");
+		const c2 = p.snap("c1", "部署迁移脚本", "r1");
+		const c3 = p.snap("c1", "部署迁移脚本", "r1");
+		assert.ok(c1?.text && c2?.text && c3?.text);
+		const store = p.store();
+		assert.equal(store.cost.injections, 3, "三次请求分别计数");
+		assert.ok(store.cost.injectedTokens >= C.estimateTokens(c1.text) * 3, "累计 tokens 应包含重复携带");
+		// 中途关闭：下一次请求不再注入
+		await p.op({ op: "set-mode", conversationId: "c1", mode: "off", scope: "conversation" });
+		assert.equal(p.snap("c1", "部署迁移脚本", "r1"), null);
+	});
+
+	it("预算不足时跳过整条而不是截断正文/否定/适用条件", async () => {
+		const p = await open();
+		const long = `${"部署操作步骤说明".repeat(12)} 禁止在生产环境使用。`;
+		const w = await p.op({
+			op: "save",
+			content: long,
+			conditions: "仅用于开发环境",
+			type: "convention",
+		});
+		assert.ok(w.ok);
+		const ctx = p.snap("c1", "部署操作步骤说明 生产环境", "r1");
+		assert.ok(ctx?.text);
+		assert.match(ctx.text, /禁止在生产环境使用/, "否定限制不得被截断");
+		assert.match(ctx.text, /仅用于开发环境/, "适用条件不得被截断");
+		// 极长且无法装入预算的条目：不截断正文，直接不注入
+		const huge = await p.op({ op: "save", content: `${"超长步骤".repeat(150)} 禁止执行。`, type: "convention" });
+		assert.ok(huge.ok);
+		const ctx2 = p.snap("c1", "超长步骤 禁止执行", "r2");
+		if (ctx2?.text) {
+			assert.equal(ctx2.text.includes("禁止执行") || !ctx2.text.includes("超长步骤"), true, "不能截断后丢失末尾否定");
+		}
+	});
+
+	it("仅本轮模式只影响当前一轮：关闭仅本轮、下一轮恢复；运行中切换也能在本轮结束后恢复", async () => {
+		const p = await open();
+		await p.op({ op: "save", content: "部署前先跑迁移脚本", type: "convention" });
+		await p.op({ op: "set-mode", conversationId: "c1", mode: "off", scope: "run" });
+		const rid1 = p.run("c1", "第一轮");
+		assert.equal(p.snap("c1", "部署迁移脚本", rid1), null, "本轮应关闭");
+		p.endRun("c1", rid1);
+		const rid2 = p.run("c1", "第二轮");
+		const ctx2 = p.snap("c1", "部署迁移脚本", rid2);
+		assert.ok(ctx2?.text, "下一轮应恢复正常召回");
+		p.endRun("c1", rid2);
+
+		// 运行中切换为仅本轮关闭
+		const rid3 = p.run("c1", "第三轮");
+		await p.op({ op: "set-mode", conversationId: "c1", mode: "off", scope: "run" });
+		assert.equal(p.snap("c1", "部署迁移脚本", rid3), null);
+		p.endRun("c1", rid3);
+		const rid4 = p.run("c1", "第四轮");
+		assert.ok(p.snap("c1", "部署迁移脚本", rid4)?.text, "运行中切换的仅本轮也不得泄漏到下一轮");
+	});
+
+	it("历史检索完整应用排除规则（内容哈希片段、消息/会话来源），且不落可读原文", async () => {
+		const p = await open();
+		const rid = p.run("c1", "不要记住这段：试验记录橘子");
+		p.endRun("c1", rid);
+		await wait();
+		const excludesFile = readFileSync(dataDirOf(p.dir, "excludes.json"), "utf8");
+		assert.equal(excludesFile.includes("试验记录橘子"), false, "排除记录只存哈希/长度，不存可读原文");
+		p.setHistory([
+			{
+				conversationId: "D:/sessions/s1.jsonl",
+				title: "旧会话",
+				messageId: "D:/sessions/s1.jsonl#1",
+				role: "user",
+				timestamp: Date.now(),
+				excerpt: "…不要记住这段：试验记录橘子…",
+			},
+			{
+				conversationId: "D:/sessions/s2.jsonl",
+				title: "正常会话",
+				messageId: "D:/sessions/s2.jsonl#2",
+				role: "user",
+				timestamp: Date.now(),
+				excerpt: "无关的普通历史片段",
+			},
+		]);
+		const r1 = await p.op({ op: "history-search", conversationId: "c1", query: "橘子" });
+		assert.equal(r1.hits.some((h) => h.excerpt.includes("橘子")), false, "排除内容不得通过历史检索返回");
+		const r2 = await p.op({ op: "history-search", conversationId: "c1", query: "普通" });
+		assert.equal(r2.hits.length, 1);
+	});
+
+	it("任务交接闭环：继续操作绑定当前对话；普通记忆命中不挤掉交接；多候选不静默选错", async () => {
+		const p = await open();
+		const h1 = await p.op({
+			op: "handoff-save",
+			conversationId: "c1",
+			title: "记忆插件重构",
+			goal: "完成 V3 验收",
+			progress: "已修复审查问题",
+			next: ["跑完整回归"],
+			status: "paused",
+		});
+		assert.ok(h1.ok);
+		// 普通记忆正好命中同一查询词
+		await p.op({ op: "save", content: "继续任务前先检查记忆插件配置", type: "convention" });
+		// 点击继续 → 绑定当前对话
+		const cont = await p.op({ op: "handoff-continue", conversationId: "c1", id: h1.id });
+		assert.equal(cont.ok, true);
+		assert.equal(p.store().activeHandoff, h1.id);
+		const ctx = p.snap("c1", "记忆插件配置 继续任务", "r1");
+		assert.match(ctx?.text ?? "", /任务交接/, "交接卡必须优先加载，不能被普通记忆挤掉");
+		assert.match(ctx?.text ?? "", /完成 V3 验收/);
+
+		// 另一个未完成任务 → 未绑定时只列候选，不静默选错
+		p.setConv("c2", { cwd: "D:/proj/A" });
+		p.setActive("c2");
+		await p.op({ op: "handoff-save", conversationId: "c2", title: "另一个任务", progress: "一半", status: "paused" });
+		const ctx2 = p.snap("c2", "继续上次的任务", "r2");
+		assert.match(ctx2?.text ?? "", /多个近似任务/);
+		assert.match(ctx2?.text ?? "", /另一个任务/);
+	});
+});

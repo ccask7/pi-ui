@@ -480,7 +480,7 @@ export function normalizeRecord(raw, nowMs = Date.now()) {
 	const content = String(r.content ?? "")
 		.replace(/\s+/g, " ")
 		.trim()
-		.slice(0, 400);
+		.slice(0, 800);
 	const excerpt = String(r.excerpt ?? "")
 		.replace(/\s+/g, " ")
 		.trim()
@@ -500,10 +500,10 @@ export function normalizeRecord(raw, nowMs = Date.now()) {
 		.slice(-20)
 		.map((v) => ({
 			version: Math.max(1, Math.round(Number(v.version) || 1)),
-			content: String(v.content ?? "").slice(0, 400),
+			content: String(v.content ?? "").slice(0, 800),
 			excerpt: String(v.excerpt ?? "").slice(0, 2000),
-			conditions: String(v.conditions ?? "").slice(0, 400),
-			rationale: String(v.rationale ?? "").slice(0, 400),
+			conditions: String(v.conditions ?? "").slice(0, 600),
+			rationale: String(v.rationale ?? "").slice(0, 600),
 			counterexample: String(v.counterexample ?? "").slice(0, 400),
 			changeNote: String(v.changeNote ?? "").slice(0, 200),
 			at: Number(v.at) || created,
@@ -519,9 +519,9 @@ export function normalizeRecord(raw, nowMs = Date.now()) {
 		taskId: r.taskId ? String(r.taskId).slice(0, 80) : undefined,
 		content,
 		excerpt,
-		rationale: String(r.rationale ?? "").slice(0, 400),
-		conditions: String(r.conditions ?? "").slice(0, 400),
-		counterexample: String(r.counterexample ?? "").slice(0, 400),
+		rationale: String(r.rationale ?? "").slice(0, 600),
+		conditions: String(r.conditions ?? "").slice(0, 600),
+		counterexample: String(r.counterexample ?? "").slice(0, 600),
 		changeNote: String(r.changeNote ?? "").slice(0, 200),
 		tags,
 		topics,

@@ -49,12 +49,30 @@ describe("memory 插件真机激活", () => {
 				temporary: false,
 				subagent: false,
 			};
-			(mgr as unknown as { conversationBindingProvider: () => typeof binding }).conversationBindingProvider = () => binding;
+			(mgr as unknown as { conversationBindingProvider: () => typeof binding }).conversationBindingProvider = () =>
+				binding;
 			(mgr as unknown as { toolBindingProvider: () => typeof binding }).toolBindingProvider = () => binding;
 			// 工具能真跑（写一条 → 查得到）
 			const write = mgr.getAgentTools().find((t) => t.name === "memory_write");
 			const search = mgr.getAgentTools().find((t) => t.name === "memory_search");
-			const text = await write?.execute("c1", { type: "fact", content: "这个仓库用 pnpm 而不是 npm" }, undefined, undefined, binding);
+			// 用户明确要求记住 → 正式写入；没有明确授权的模型推断只会成为待确认候选。
+			mgr.emitRunEvent({
+				type: "run_start",
+				conversationId: "c1",
+				runId: "r1",
+				task: "记住，这个仓库用 pnpm 而不是 npm",
+				cwd: dir,
+				temporary: false,
+				subagent: false,
+				at: Date.now(),
+			});
+			const text = await write?.execute(
+				"c1",
+				{ type: "fact", content: "这个仓库用 pnpm 而不是 npm" },
+				undefined,
+				undefined,
+				binding,
+			);
 			expect(String(text)).toContain("已记住");
 			const found = await search?.execute("c2", { query: "pnpm" }, undefined, undefined, binding);
 			expect(String(found)).toContain("pnpm");
@@ -68,7 +86,7 @@ describe("memory 插件真机激活", () => {
 				{ json: (v: unknown) => (body = v) } as never,
 			);
 			expect(body?.ok).toBe(true);
-			expect(body?.events?.turns).toBe(0);
+			expect(body?.events?.turns).toBe(1);
 			expect(Object.values(body?.perRecord ?? {}).some((r: any) => (r?.search ?? 0) >= 1)).toBe(true);
 		} finally {
 			mgr.dispose();

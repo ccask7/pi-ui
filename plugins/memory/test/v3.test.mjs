@@ -395,11 +395,13 @@ describe("V3 请求前注入、模式与预算", () => {
 		await p.op({ op: "save", content: "A 项目端口 8799", type: "fact" });
 		p.setConv("tmp", { temporary: true });
 		assert.equal(p.snap("tmp", "r1", "A 项目端口 8799"), null);
+		p.setActive("tmp");
 		const storeTmp = (() => {
 			let out = null;
-			p.routes.get("GET /store")({ query: { conversationId: "tmp" } }, { json: (d) => (out = d) });
+			p.routes.get("GET /store")({}, { json: (d) => (out = d) });
 			return out;
 		})();
+		p.setActive("c1");
 		assert.equal(storeTmp.records.length, 0);
 		assert.equal(storeTmp.temporary, true);
 		const tmpWrite = await p.call("memory_write", { type: "fact", content: "临时对话写入" }, "t1", { conversationId: "tmp", cwd: "D:/proj/A", projectId: "d:/proj/a", temporary: true });
@@ -473,6 +475,7 @@ describe("V3 请求前注入、模式与预算", () => {
 		const op2 = (body) => new Promise((r) => p2.routes.get("POST /op")({ body }, { json: r }));
 		const restored = await op2({ op: "restore", id: w.id });
 		assert.equal(restored.ok, true);
+		assert.equal((await op2({ op: "delete", id: w.id })).ok, true);
 		assert.equal((await op2({ op: "purge", id: w.id })).ok, true);
 	});
 });

@@ -300,7 +300,13 @@ export interface PluginHost {
 		): Array<{ id: string; title: string }> | Promise<Array<{ id: string; title: string }>>;
 		searchMessages?(
 			query: string,
-			opts?: { limit?: number; conversationId?: string; fromMs?: number; toMs?: number },
+			opts?: {
+				limit?: number;
+				conversationId?: string;
+				fromMs?: number;
+				toMs?: number;
+				requesterConversationId?: string;
+			},
 		): Promise<PluginMessageHit[]>;
 	};
 	/** 向指定对话发一条用户消息（无注入回 {ok:false}，绝不抛错）。 */
