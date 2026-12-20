@@ -343,7 +343,18 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 	//（顺序即丢弃顺序，这是设计上刻意的单一口径）。理由：纯外链、零上下文价值。
 
 	// ---- 底栏（基本都是「展示型」条目 kind="badge"；只有工作目录可点） ----
-	{ id: "host:conn", slot: "bottombar", labelKey: "connected", icon: "dot", kind: "badge", order: 5, group: "status" },
+	// 连接正常时前端不画（异常才提示）；默认隐藏可让底栏空闲时整条收起。
+	{
+		id: "host:conn",
+		slot: "bottombar",
+		labelKey: "connected",
+		icon: "dot",
+		kind: "badge",
+		order: 5,
+		group: "status",
+		hidden: true,
+	},
+	// 用量统计默认收进输入框的用量环详情面板；布局页仍可勾回传统底栏显示。
 	{
 		id: "host:cache",
 		slot: "bottombar",
@@ -352,6 +363,7 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 		kind: "badge",
 		order: 10,
 		group: "usage",
+		hidden: true,
 	},
 	{
 		id: "host:cost",
@@ -361,8 +373,18 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 		kind: "badge",
 		order: 11,
 		group: "usage",
+		hidden: true,
 	},
-	{ id: "host:ctx", slot: "bottombar", labelKey: "context", icon: "gauge", kind: "badge", order: 12, group: "usage" },
+	{
+		id: "host:ctx",
+		slot: "bottombar",
+		labelKey: "context",
+		icon: "gauge",
+		kind: "badge",
+		order: 12,
+		group: "usage",
+		hidden: true,
+	},
 	{
 		id: "host:msg-count",
 		slot: "bottombar",
@@ -382,6 +404,7 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 		order: 14,
 		group: "status",
 	},
+	// 生成速度已移到输入框用量环左侧；"工作中"与发送键的停止态重复 → 默认隐藏。
 	{
 		id: "host:working",
 		slot: "bottombar",
@@ -390,7 +413,9 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 		kind: "badge",
 		order: 15,
 		group: "status",
+		hidden: true,
 	},
+	// 工作目录：顶栏/左侧已有项目管理入口，默认不常驻底栏。
 	{
 		id: "host:cwd",
 		slot: "bottombar",
@@ -400,6 +425,7 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 		order: 20,
 		group: "context",
 		align: "end",
+		hidden: true,
 	},
 
 	// ---- 消息 hover 工具条（Message.tsx 的 .msg-actions / 卡片复制按钮） ----
@@ -452,6 +478,17 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 	// 权重给插件默认位（100）让路：无 order 的插件动作按 100 落在上传(10)之后、
 	// 模板(110)之前 —— 与旧硬编码顺序（上传 → 插件start → 模板 → 模型 → 思考）一致，
 	// 老插件按钮位置不动。发送簇 align=end 落右侧，权重 200 保证它在插件 end 动作之后。
+	// 极简输入框：附件 / 提示词模板 / 插件工具收进左侧「＋」菜单；老条目保留
+	// （默认隐藏，用户在「界面布局」里勾回即恢复为独立按钮）。
+	{
+		id: "host:composer-plus",
+		slot: "composer.actions",
+		labelKey: "composerMore",
+		icon: "plus",
+		kind: "action",
+		order: 1,
+		align: "start",
+	},
 	{
 		id: "host:composer-upload",
 		slot: "composer.actions",
@@ -460,6 +497,7 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 		kind: "action",
 		order: 10,
 		align: "start",
+		hidden: true,
 	},
 	{
 		id: "host:composer-templates",
@@ -469,6 +507,7 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 		kind: "action",
 		order: 110,
 		align: "start",
+		hidden: true,
 	},
 	{
 		id: "host:composer-model",
@@ -479,6 +518,7 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 		order: 120,
 		align: "start",
 	},
+	// 思考强度默认合并进模型菜单；勾回后恢复独立按钮。
 	{
 		id: "host:composer-thinking",
 		slot: "composer.actions",
@@ -487,6 +527,7 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 		kind: "action",
 		order: 130,
 		align: "start",
+		hidden: true,
 	},
 	{
 		id: "host:composer-perm",
@@ -497,6 +538,7 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 		order: 140,
 		align: "start",
 	},
+	// 智能体模式默认合并进权限盾牌菜单；勾回后恢复独立按钮。
 	{
 		id: "host:composer-preset",
 		slot: "composer.actions",
@@ -505,6 +547,7 @@ export const BUILTIN_UI_ITEMS: BuiltinUiItem[] = [
 		kind: "action",
 		order: 150,
 		align: "start",
+		hidden: true,
 	},
 	{
 		id: "host:composer-send",

@@ -1918,6 +1918,8 @@ export interface ProviderKeyInfo {
  *  (issue #140: the chat you are looking at must not be missing from the list;
  *  a blank new chat stays out). cwd lets the client group by project. */
 export interface ConversationSummary {
+	/** 当前运行时的结束状态，不传失败原文。打开对话即清除未读标记。 */
+	sessionActivity?: "unread" | "failed";
 	id: string;
 	/** Display title: first user prompt (truncated) or the default. */
 	title: string;

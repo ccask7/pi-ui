@@ -3,8 +3,11 @@ import { FiFolder } from "react-icons/fi";
 import type { ChatState } from "../use-chat";
 import { useT } from "../i18n";
 import { appSend, useAppField } from "../app-globals";
-import { cacheMetrics, estimateStreamTokens, streamRate, trimRateSamples, type RateSample } from "../cache-stats";
+import { cacheMetrics } from "../cache-stats";
+import { useStreamRate } from "../stream-rate";
+import { formatCost, formatTokens } from "../usage-format";
 import type { UiSlotEntry } from "../ui-slots";
+import { TaskUsageDetails } from "./TaskUsageDetails";
 
 interface FooterBarProps {
 	/** 底栏条目（bottombar 槽位：内置 + 插件的最终结果，宿主已排好序）。 */
@@ -18,15 +21,17 @@ interface FooterBarProps {
 const MACHINE_ROOT = "@root";
 
 /** 未接线时的回退顺序（= BUILTIN_UI_ITEMS 里 bottombar 槽位的默认次序）。
- *  降级路径没有 slot 数据，分区只能按这张静态表（正常链路一律走 entry.align）。 */
-const FALLBACK_BOTTOMBAR: { id: string; align: "start" | "end" }[] = [
-	{ id: "host:conn", align: "start" },
-	{ id: "host:cache", align: "start" },
-	{ id: "host:cost", align: "start" },
-	{ id: "host:ctx", align: "start" },
+ *  降级路径没有 slot 数据，分区只能按这张静态表（正常链路一律走 entry.align）。
+ *  host:cache / host:cost / host:ctx 默认隐藏：这些统计已移入输入框的用量面板，
+ *  仍可在「界面布局」里勾回传统底栏显示。 */
+const FALLBACK_BOTTOMBAR: { id: string; align: "start" | "end"; hidden?: boolean }[] = [
+	{ id: "host:conn", align: "start", hidden: true },
+	{ id: "host:cache", align: "start", hidden: true },
+	{ id: "host:cost", align: "start", hidden: true },
+	{ id: "host:ctx", align: "start", hidden: true },
 	{ id: "host:plugin-status", align: "start" },
-	{ id: "host:working", align: "start" },
-	{ id: "host:cwd", align: "end" },
+	{ id: "host:working", align: "start", hidden: true },
+	{ id: "host:cwd", align: "end", hidden: true },
 ];
 
 /**
@@ -95,26 +100,8 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 		return () => clearTimeout(t);
 	}, [draft, browsePath, editing]);
 
-	// Live generation-speed samples (tokens/sec). Kept in a ref so pushing a
-	// sample never triggers a re-render. The SDK only commits a turn's usage
-	// counters at message_end, so `stats.tokens.output` is FLAT while streaming —
-	// instead we estimate tokens from the in-flight message content (text +
-	// thinking), which grows every token. Sample at most every 250ms; baseline
-	// resets the moment streaming stops.
-	const samplesRef = useRef<RateSample[]>([]);
-	const streamingNow = state?.isStreaming ?? false;
-	const streamEst = state?.streamingMessage ? estimateStreamTokens(state.streamingMessage.content) : 0;
-	useEffect(() => {
-		if (!streamingNow) {
-			samplesRef.current = [];
-			return;
-		}
-		const now = Date.now();
-		const prev = samplesRef.current;
-		const last = prev[prev.length - 1];
-		if (last && now - last.t < 250) return; // throttle
-		samplesRef.current = trimRateSamples([...prev, { t: now, out: streamEst }], now);
-	}, [streamingNow, streamEst]);
+	// 生成速度样本由 App 喂进 stream-rate store，这里只订阅（流式增量不再驱动整块底栏）。
+	const rate = useStreamRate();
 
 	if (!state) return null;
 	const s = state.stats;
@@ -124,7 +111,6 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 	const hitPct = cache.hitRate * 100;
 	const hitClass = cache.totalInput === 0 ? "" : cache.hitRate >= 0.7 ? "ok" : cache.hitRate >= 0.4 ? "mid" : "warn";
 	const hitText = cache.totalInput > 0 ? `${hitPct.toFixed(1)}%` : "—";
-	const rate = streamingNow ? streamRate(samplesRef.current) : 0;
 
 	const connClass = chat.ready ? "ok" : chat.status === "closed" ? "error" : "busy";
 
@@ -196,11 +182,16 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 	 * 条件不满足 → 返回 null → 那一条**连同分隔符**一起不画（不留孤零零的 `·`）。
 	 */
 	const hostNodes: Record<string, ReactNode> = {
-		"host:conn": (
-			<span className={`status-item status-conn ${connClass}`}>
-				<span className={`status-dot ${connClass}`} />
-			</span>
-		),
+		// 连接正常时默认不显示（无需持续关注）；异常（连接中/已断开）才在底栏提示。
+		"host:conn":
+			connClass === "ok" ? null : (
+				<span
+					className={`status-item status-conn ${connClass}`}
+					title={chat.status === "closed" ? t("netDisconnected") : t("connecting")}
+				>
+					<span className={`status-dot ${connClass}`} />
+				</span>
+			),
 		"host:ctx": <span className={`status-item status-ctx ${ctxClass}`}>{ctxText}</span>,
 		"host:cost": <span className="status-item">${formatCost(s.cost)}</span>,
 		"host:cache": (() => {
@@ -431,17 +422,38 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 	 * `bottombarItems` 没给（未接线 / 单测）时**回退到内置默认顺序**：没拿到 slot 数据就把整个
 	 * 底栏清空是最糟的降级（与 TopBar 的 hostOn 同口径）。
 	 */
-	const entries: { id: string; entry: UiSlotEntry | null; fallbackAlign: "start" | "end" }[] = bottombarItems
-		? bottombarItems.map((e) => ({ id: e.id, entry: e, fallbackAlign: "start" as const }))
-		: FALLBACK_BOTTOMBAR.map(({ id, align }) => ({ id, entry: null, fallbackAlign: align }));
+	const entries: {
+		id: string;
+		entry: UiSlotEntry | null;
+		fallbackAlign: "start" | "end";
+		fallbackHidden: boolean;
+	}[] = bottombarItems
+		? bottombarItems.map((e) => ({ id: e.id, entry: e, fallbackAlign: "start" as const, fallbackHidden: false }))
+		: FALLBACK_BOTTOMBAR.map(({ id, align, hidden }) => ({
+				id,
+				entry: null,
+				fallbackAlign: align,
+				fallbackHidden: !!hidden,
+			}));
 	const leftItems: { key: string; node: ReactNode }[] = [];
 	const centerItems: { key: string; node: ReactNode }[] = [];
 	const rightItems: { key: string; node: ReactNode }[] = [];
-	for (const { id, entry, fallbackAlign } of entries) {
-		if (entry?.hidden) continue;
+	for (const { id, entry, fallbackAlign, fallbackHidden } of entries) {
+		// host:conn 的默认隐藏只针对「正常连接」：异常时照常提示；用户明确勾回时正常也显示。
+		const connAbnormal = id === "host:conn" && connClass !== "ok";
+		const connUserShown = id === "host:conn" && !!entry?.userOverrides.includes("hidden");
+		if ((entry?.hidden || fallbackHidden) && !connAbnormal && !connUserShown) continue;
 		let node: ReactNode = null;
 		if (id.startsWith("host:")) {
 			node = hostNodes[id];
+			// 连接正常时默认隐藏；用户在布局设置里明确勾回则照常显示绿点。
+			if (!node && id === "host:conn" && connUserShown) {
+				node = (
+					<span className="status-item status-conn ok">
+						<span className="status-dot ok" />
+					</span>
+				);
+			}
 		} else if (entry) {
 			// kind="select"：底栏空间小，只画下拉本身（title=hint||label）。
 			if (entry.kind === "select" && entry.options?.length) {
@@ -499,70 +511,14 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 			</Fragment>
 		));
 
+	// 底栏没有任何可展示的条目时整条隐藏，把空间让给消息区。
+	if (leftItems.length === 0 && centerItems.length === 0 && rightItems.length === 0) return null;
+
 	return (
 		<footer className="statusbar">
 			{usage && usage.calls > 0 && (
 				<section key={state.conversationId} popover="auto" id="task-usage" aria-label={t("tokenTask")}>
-					<strong>
-						{t("tokenTask")} · ${formatCost(usage.cost)}
-					</strong>
-					{usage.paused && <p>{t("tokenPaused")}</p>}
-					<dl>
-						<dt>{t("tokenCalls")}</dt>
-						<dd>
-							{usage.calls} / {usage.retries}
-						</dd>
-						<dt>{t("tokenFlow")}</dt>
-						<dd>
-							{[usage.input, usage.output, usage.cacheRead, usage.cacheWrite]
-								.map((n) => n.toLocaleString())
-								.join(" / ")}
-						</dd>
-						{usage.reasoning ? (
-							<>
-								<dt>{t("thinking")}</dt>
-								<dd>{usage.reasoning.toLocaleString()}</dd>
-							</>
-						) : null}
-						{(
-							[
-								["review", "settingsReview"],
-								["compaction", "role.compaction"],
-								["subagent", "subagentBadge"],
-							] as const
-						).map(([kind, label]) => {
-							const extra = usage.extra?.[kind];
-							return extra ? (
-								<Fragment key={kind}>
-									<dt>+ {t(label)}</dt>
-									<dd>
-										{extra.tokens.toLocaleString()} tokens · ${formatCost(extra.cost)}
-									</dd>
-								</Fragment>
-							) : null;
-						})}
-						<dt>{t("tokenPrefix")}</dt>
-						<dd>
-							{usage.promptChars.toLocaleString()} / {usage.schemaChars.toLocaleString()}
-						</dd>
-						<dt>{t("tokenSaved")}</dt>
-						<dd>{usage.savedChars.toLocaleString()}</dd>
-					</dl>
-					{Object.keys(usage.toolChars).length > 0 && (
-						<>
-							<strong>{t("tokenOutputs")}</strong>
-							<dl>
-								{Object.entries(usage.toolChars)
-									.sort((a, b) => b[1] - a[1])
-									.map(([name, size]) => (
-										<Fragment key={name}>
-											<dt>{name}</dt>
-											<dd>{size.toLocaleString()}</dd>
-										</Fragment>
-									))}
-							</dl>
-						</>
-					)}
+					<TaskUsageDetails usage={usage} />
 				</section>
 			)}
 			<div className="statusbar-left">{renderGroup(leftItems)}</div>
@@ -570,18 +526,4 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 			<div className="statusbar-right">{renderGroup(rightItems)}</div>
 		</footer>
 	);
-}
-
-function formatTokens(n: number): string {
-	if (n < 1000) return String(n);
-	if (n < 10000) return `${(n / 1000).toFixed(1)}k`;
-	if (n < 1000000) return `${Math.round(n / 1000)}k`;
-	if (n < 10000000) return `${(n / 1000000).toFixed(1)}M`;
-	return `${Math.round(n / 1000000)}M`;
-}
-
-function formatCost(cost: number): string {
-	if (cost <= 0) return "0";
-	if (cost < 0.0001) return "<0.0001";
-	return cost.toFixed(4).replace(/\.?0+$/, "");
 }

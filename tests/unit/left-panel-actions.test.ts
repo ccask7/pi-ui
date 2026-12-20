@@ -73,17 +73,19 @@ function mountLeftPanel(overrides: Record<string, unknown> = {}) {
 		],
 		...overrides,
 	};
-	act(() => {
-		root!.render(
-			createElement(
-				LanguageProvider,
-				null,
-				// eslint-disable-next-line @typescript-eslint/no-explicit-any
-				createElement(LeftPanel as any, props),
-			),
-		);
-	});
-	return { container, sent };
+	const render = (patch: Record<string, unknown> = {}) =>
+		act(() => {
+			root!.render(
+				createElement(
+					LanguageProvider,
+					null,
+					// eslint-disable-next-line @typescript-eslint/no-explicit-any
+					createElement(LeftPanel as any, { ...props, ...patch }),
+				),
+			);
+		});
+	render();
+	return { container, sent, render };
 }
 
 afterEach(() => {
@@ -107,10 +109,21 @@ describe("LeftPanel 标题栏操作与项目管理", () => {
 				messageCount: 1,
 			},
 		];
-		const { container } = mountLeftPanel({ sessions, projectSessions: { "/test": sessions } });
+		const slots = buildUiSlots([], { locale: "zh", t: (key) => key });
+		const { container } = mountLeftPanel({
+			sessions,
+			projectSessions: { "/test": sessions },
+			uiContextSession: slots["contextmenu.session"],
+		});
 		expect(container.querySelector(".session-title")?.textContent).toBe("分支会话(分支)");
 		expect(container.querySelector(".session-fork-badge")).toBeNull();
-		act(() => container.querySelector<HTMLButtonElement>(".lp-tree-session-row .lp-rename")!.click());
+		// 行内不再常驻重命名按钮：改走右键菜单的「重命名」
+		expect(container.querySelector(".lp-tree-session-row .lp-rename")).toBeNull();
+		const row = container.querySelector<HTMLElement>(".lp-tree-session-row")!;
+		act(() => row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 20, clientY: 30 })));
+		const menu = getContextMenu()!;
+		const rename = menu.entries.find((item) => item.id === "host:conv-rename")!;
+		act(() => menu.onHostAction?.(rename, menu.target));
 		expect(container.querySelector<HTMLInputElement>(".session-rename-input")?.value).toBe("分支会话(分支)");
 	});
 
@@ -131,25 +144,40 @@ describe("LeftPanel 标题栏操作与项目管理", () => {
 		expect(container.querySelector(".lp-sash")).toBeNull();
 	});
 
-	it("项目上方提供品牌、搜索、新建任务与插件入口，项目标题不显示数量", () => {
+	it("顶部提供品牌、搜索和新建任务，底部提供设置、插件和归档，项目标题不显示数量", () => {
 		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
 		const onOpenPlugins = vi.fn();
 		const onNewTask = vi.fn();
 		const onOpenGlobalSearch = vi.fn();
-		const { container, sent } = mountLeftPanel({ onOpenPlugins, onNewTask, onOpenGlobalSearch });
-		const actions = container.querySelectorAll<HTMLButtonElement>(".lp-primary-action");
-		expect(actions).toHaveLength(2);
-		expect(actions[0].textContent).toContain("新建任务");
+		const onOpenHistory = vi.fn(),
+			onOpenSettings = vi.fn();
+		const { container, sent } = mountLeftPanel({
+			onOpenPlugins,
+			onNewTask,
+			onOpenGlobalSearch,
+			onOpenHistory,
+			onOpenSettings,
+		});
+		const footer = container.querySelectorAll<HTMLButtonElement>(".lp-footer button");
+		expect(footer).toHaveLength(3);
+		act(() => {
+			container.querySelector<HTMLButtonElement>('.lp-footer [aria-label="已归档会话"]')!.click();
+			container.querySelector<HTMLButtonElement>('.lp-footer [aria-label="设置"]')!.click();
+		});
+		expect(onOpenHistory).toHaveBeenCalledOnce();
+		expect(onOpenSettings).toHaveBeenCalledOnce();
+		const newTask = container.querySelector<HTMLButtonElement>(".lp-primary-nav > button")!;
+		expect(newTask.textContent).toContain("新建任务");
 		expect(container.querySelector(".lp-tree-heading")?.textContent).toBe("项目");
 		expect(container.querySelector(".lp-brand-name")?.textContent).toBe("Cc");
 		act(() => container.querySelector<HTMLButtonElement>(".lp-brand-search")!.click());
 		expect(onOpenGlobalSearch).toHaveBeenCalledOnce();
 
 		sent.length = 0;
-		act(() => actions[0].click());
+		act(() => newTask.click());
 		expect(onNewTask).toHaveBeenCalledOnce();
 		expect(sent).toEqual([]);
-		act(() => actions[1].click());
+		act(() => container.querySelector<HTMLButtonElement>('.lp-footer [aria-label="插件"]')!.click());
 		expect(onOpenPlugins).toHaveBeenCalledOnce();
 	});
 
@@ -165,7 +193,7 @@ describe("LeftPanel 标题栏操作与项目管理", () => {
 		expect(onToggleCollapse).toHaveBeenCalledOnce();
 	});
 
-	it("会话归档和删除在右键菜单中通过弹窗确认", () => {
+	it("会话删除在右键菜单中通过弹窗确认，归档立即生效并可撤销", () => {
 		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
 		const slots = buildUiSlots([], { locale: "zh", t: (key) => key });
 		const { container, sent } = mountLeftPanel({ uiContextSession: slots["contextmenu.session"] });
@@ -182,13 +210,17 @@ describe("LeftPanel 标题栏操作与项目管理", () => {
 		act(() => document.querySelector<HTMLButtonElement>(".confirm-dialog .btn.danger")!.click());
 		expect(sent).toContainEqual({ type: "delete_session", path: "session-1.jsonl" });
 
+		// 归档不再弹确认：立即发送 archive_session 并出现 5 秒撤销提示
 		act(() => row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 20, clientY: 30 })));
 		const archiveMenu = getContextMenu()!;
 		const archive = archiveMenu.entries.find((item) => item.id === "host:conv-archive")!;
 		act(() => archiveMenu.onHostAction?.(archive, archiveMenu.target));
-		expect(sent.some((msg: any) => msg.type === "archive_session")).toBe(false);
-		act(() => document.querySelector<HTMLButtonElement>(".confirm-dialog .btn.primary")!.click());
 		expect(sent).toContainEqual({ type: "archive_session", path: "session-1.jsonl", archived: true });
+		expect(document.querySelector(".confirm-dialog")).toBeNull();
+		expect(document.querySelector(".lp-undo-toast")?.textContent).toContain("已归档「Test Session」");
+		act(() => document.querySelector<HTMLButtonElement>(".lp-undo-toast-btn")!.click());
+		expect(sent).toContainEqual({ type: "archive_session", path: "session-1.jsonl", archived: false });
+		expect(document.querySelector(".lp-undo-toast")).toBeNull();
 	});
 
 	it("目录默认显示最近 5 个会话，点击查看更多后显示全部", () => {
@@ -218,6 +250,90 @@ describe("LeftPanel 标题栏操作与项目管理", () => {
 		expect(container.querySelector(".lp-tree-more")?.textContent).toContain("查看更多(2)");
 	});
 
+	it.each([false, true])("切换查看更多和收起时保留第七条当前会话（置顶 %s）", (pinned) => {
+		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
+		const rows = Array.from({ length: 7 }, (_, i) => ({
+			path: String(i),
+			name: "测试" + i,
+			modified: 100 - i,
+			firstMessage: "",
+			messageCount: 1,
+			pinned,
+		}));
+		const { container } = mountLeftPanel({
+			sessionFile: "6",
+			sessions: rows,
+			projectSessions: { "/test": rows },
+			pinnedSessions: pinned ? rows : [],
+		});
+		const list = container.querySelector(pinned ? ".pinned-sessions-list" : ".project-tree-scroll")!;
+		const active = () => list.querySelector("[aria-current=page] .session-title")?.textContent;
+		expect(active()).toBe("测试6");
+		expect(list.querySelectorAll(".session-item")).toHaveLength(5);
+		act(() => list.querySelector<HTMLButtonElement>(".lp-tree-more")!.click());
+		expect(list.querySelectorAll(".session-item")).toHaveLength(7);
+		act(() => list.querySelector<HTMLButtonElement>(".lp-tree-less")!.click());
+		expect(active()).toBe("测试6");
+		expect(list.querySelectorAll(".session-item")).toHaveLength(5);
+	});
+	it("问卷和审批优先于运行状态，错误和后台完成各有标记", () => {
+		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
+		const rows = Array.from({ length: 5 }, (_, i) => ({
+			path: String(i),
+			name: "测试" + i,
+			modified: 100 - i,
+			firstMessage: "",
+			messageCount: 1,
+		}));
+		const conversations = rows.map(({ path }, i) => ({
+			id: path,
+			sessionFile: path,
+			isStreaming: i < 3,
+			hasQuestion: i === 0,
+			sessionActivity: i === 3 ? "failed" : i === 4 ? "unread" : undefined,
+		}));
+		const { container } = mountLeftPanel({
+			conversations,
+			approvalId: "1",
+			sessions: rows,
+			projectSessions: { "/test": rows },
+		});
+		expect([...container.querySelectorAll(".lp-status")].map((el) => el.classList.item(1))).toEqual([
+			"waiting",
+			"waiting",
+			"running",
+			"failed",
+			"unread",
+		]);
+	});
+	it("同项目切换至未列出的会话只补查一次，已有会话不用补查", () => {
+		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
+		const { sent, render } = mountLeftPanel();
+		sent.length = 0;
+		render({ sessionFile: "session-1.jsonl" });
+		expect(sent).toEqual([]);
+		render({ sessionFile: "old.jsonl" });
+		render({ sessionFile: "old.jsonl", projectSessions: { "/test": [] } });
+		expect(sent).toEqual([{ type: "list_project_sessions", path: "/test" }]);
+	});
+	it("同一标签刷新后恢复滚动位置，后台更新不把已读位置拉回当前会话", () => {
+		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
+		const store = new Map<string, string>();
+		vi.stubGlobal("sessionStorage", {
+			getItem: (k: string) => store.get(k),
+			setItem: (k: string, v: string) => store.set(k, v),
+		});
+		const props = { sessionFile: "session-1.jsonl" };
+		const first = mountLeftPanel(props).container.querySelector(".project-tree-scroll")!;
+		first.scrollTop = 125;
+		window.dispatchEvent(new Event("pagehide"));
+		act(() => root!.unmount());
+		const second = mountLeftPanel(props).container.querySelector(".project-tree-scroll")!;
+		expect(second.scrollTop).toBe(125);
+		second.scrollTop = 42;
+		act(() => setAppGlobals({ workspaceRoots: ["/other"] }));
+		expect(second.scrollTop).toBe(42);
+	});
 	it("当前项目默认展开；展开其他项目时按需请求该项目历史，不切换 cwd", () => {
 		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
 		const { container, sent } = mountLeftPanel({
@@ -466,5 +582,97 @@ describe("LeftPanel 会话行内嵌区", () => {
 		expect(container.querySelector(".pinned-sessions-section")?.textContent).not.toContain("(1)");
 		expect(container.querySelectorAll(".lp-tree-session-row")).toHaveLength(1);
 		expect(container.querySelector(".pinned-sessions-list .lp-tree-session-row")).not.toBeNull();
+	});
+});
+
+describe("LeftPanel 会话行快捷操作", () => {
+	it("会话行提供置顶与归档按钮，点击不触发会话切换", () => {
+		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
+		const { container, sent } = mountLeftPanel();
+		const pin = container.querySelector<HTMLButtonElement>(".lp-tree-session-row .lp-pin")!;
+		const archive = container.querySelector<HTMLButtonElement>(".lp-tree-session-row .lp-archive")!;
+		expect(pin.getAttribute("aria-label")).toBe("置顶会话");
+		expect(archive.getAttribute("aria-label")).toBe("归档");
+		// 归档按钮在置顶按钮右侧
+		expect(pin.compareDocumentPosition(archive) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+
+		sent.length = 0;
+		act(() => pin.click());
+		expect(sent).toEqual([{ type: "pin_session", path: "session-1.jsonl", pinned: true }]);
+
+		sent.length = 0;
+		act(() => archive.click());
+		expect(sent).toEqual([{ type: "archive_session", path: "session-1.jsonl", archived: true }]);
+		expect(sent.some((msg: any) => msg.type === "switch_session")).toBe(false);
+		expect(document.querySelector(".confirm-dialog")).toBeNull();
+		expect(document.querySelector(".lp-undo-toast")?.textContent).toContain("已归档「Test Session」");
+	});
+
+	it("置顶会话悬停时显示取消置顶；归档后撤销恢复原会话与置顶状态", () => {
+		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
+		const pinned = {
+			path: "/sessions/pinned.jsonl",
+			name: "置顶会话",
+			firstMessage: "",
+			messageCount: 1,
+			modified: 1,
+			pinned: true,
+		};
+		const { container, sent } = mountLeftPanel({
+			pinnedSessions: [pinned],
+			sessions: [],
+			projectSessions: { "/test": [] },
+		});
+		const row = container.querySelector<HTMLElement>(".pinned-sessions-list .lp-tree-session-row")!;
+		const pin = row.querySelector<HTMLButtonElement>(".lp-pin")!;
+		expect(pin.getAttribute("aria-label")).toBe("取消置顶");
+		sent.length = 0;
+		act(() => pin.click());
+		expect(sent).toEqual([{ type: "pin_session", path: "/sessions/pinned.jsonl", pinned: false }]);
+
+		sent.length = 0;
+		act(() => row.querySelector<HTMLButtonElement>(".lp-archive")!.click());
+		expect(sent).toEqual([{ type: "archive_session", path: "/sessions/pinned.jsonl", archived: true }]);
+		expect(document.querySelector(".lp-undo-toast")?.textContent).toContain("已归档「置顶会话」");
+
+		sent.length = 0;
+		act(() => document.querySelector<HTMLButtonElement>(".lp-undo-toast-btn")!.click());
+		expect(sent).toEqual([
+			{ type: "archive_session", path: "/sessions/pinned.jsonl", archived: false },
+			{ type: "pin_session", path: "/sessions/pinned.jsonl", pinned: true },
+		]);
+		expect(document.querySelector(".lp-undo-toast")).toBeNull();
+	});
+
+	it("自动标题按本地规则清洗，手动命名保持不变", () => {
+		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
+		const raw = "请帮我检查一下这个项目的代码是否存在内存泄漏问题，顺便看看性能";
+		const sessions = [
+			{ path: "auto.jsonl", name: "", firstMessage: raw, modified: 2, messageCount: 1 },
+			{ path: "manual.jsonl", name: "我的自定义标题", firstMessage: "请帮我优化代码", modified: 1, messageCount: 1 },
+		];
+		const { container } = mountLeftPanel({ sessions, projectSessions: { "/test": sessions } });
+		const titles = Array.from(container.querySelectorAll(".session-title")).map((el) => el.textContent);
+		expect(titles).toEqual(["检查项目代码", "我的自定义标题"]);
+	});
+
+	it("撤销提示 5 秒后自动消失", () => {
+		vi.useFakeTimers();
+		try {
+			setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
+			const { container } = mountLeftPanel();
+			act(() => container.querySelector<HTMLButtonElement>(".lp-tree-session-row .lp-archive")!.click());
+			expect(document.querySelector(".lp-undo-toast")).not.toBeNull();
+			act(() => {
+				vi.advanceTimersByTime(4999);
+			});
+			expect(document.querySelector(".lp-undo-toast")).not.toBeNull();
+			act(() => {
+				vi.advanceTimersByTime(1);
+			});
+			expect(document.querySelector(".lp-undo-toast")).toBeNull();
+		} finally {
+			vi.useRealTimers();
+		}
 	});
 });

@@ -1,16 +1,16 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-	FiList,
-	FiSquare,
-	FiPaperclip,
-	FiArrowUp,
-	FiGrid,
-	FiMic,
-	FiCamera,
-	FiFolder,
-	FiChevronDown,
-	FiCheck,
-} from "react-icons/fi";
+	LuArrowUp,
+	LuCheck,
+	LuChevronDown,
+	LuFolder,
+	LuLayoutTemplate,
+	LuList,
+	LuMic,
+	LuCamera,
+	LuPaperclip,
+	LuSquare,
+} from "react-icons/lu";
 import type {
 	FileSearchResult,
 	ModelInfo,
@@ -40,8 +40,10 @@ import { getPluginComposerProvider, listPluginComposerProviders } from "../plugi
 import { groupByAlign } from "../ui-slots";
 
 import { ModelThinking } from "./ModelThinking";
+import { ComposerMode } from "./ComposerMode";
+import { ComposerPlusMenu } from "./ComposerPlusMenu";
+import { UsageIndicator } from "./UsageIndicator";
 import { PresetBar, type AgentPresetInfo } from "./PresetBar";
-import { PermissionBar } from "./PermissionBar";
 import type { PermissionOption, UiAgentPreset } from "../types";
 import { useTemplates } from "./PromptTemplates";
 
@@ -910,6 +912,22 @@ export const ChatInput = memo(function ChatInput({
 	// box), so lines 2+ computed delta 0. The passive effect runs after the
 	// flex layout settles — the measured delta is real each line.
 	const composerRef = useRef<HTMLDivElement>(null);
+	const inputboxRef = useRef<HTMLDivElement>(null);
+	// 输入框实际宽度分档（自适应布局：兼容左右侧栏拖动）。
+	const [widthTier, setWidthTier] = useState<"lg" | "md" | "sm" | "xs">("lg");
+	useEffect(() => {
+		if (typeof ResizeObserver === "undefined") return;
+		const box = inputboxRef.current;
+		if (!box) return;
+		const ro = new ResizeObserver((entries) => {
+			for (const entry of entries) {
+				const w = entry.contentRect.width;
+				setWidthTier(w >= 560 ? "lg" : w >= 420 ? "md" : w >= 320 ? "sm" : "xs");
+			}
+		});
+		ro.observe(box);
+		return () => ro.disconnect();
+	}, []);
 	useEffect(() => {
 		const ta = taRef.current;
 		const box = composerRef.current;
@@ -1303,9 +1321,9 @@ export const ChatInput = memo(function ChatInput({
 				</select>
 			);
 		}
-		// 插件 icon 是宿主图标词表名时映射到 feather 线条图标（与文件上传 FiPaperclip 同风格），
+		// 插件 icon 是宿主图标词表名时映射到 feather 线条图标（与文件上传 LuPaperclip 同风格），
 		// emoji/文字则原样当文本画。
-		const icon = it.icon === "mic" ? <FiMic /> : it.icon === "camera" ? <FiCamera /> : it.icon || it.label;
+		const icon = it.icon === "mic" ? <LuMic /> : it.icon === "camera" ? <LuCamera /> : it.icon || it.label;
 		return (
 			<button
 				key={it.id}
@@ -1329,6 +1347,8 @@ export const ChatInput = memo(function ChatInput({
 	// steering（prompt 一律 followUp），所以那里只留下左半（.single 收成 38px）。
 	const renderActions = () => (
 		<div className="inputbox-actions">
+			{/* 用量环：自订阅 usage-stats / stream-rate store，不影响本组件的 memo */}
+			<UsageIndicator />
 			{streaming ? (
 				canSubmit ? (
 					<div className="split-send">
@@ -1339,7 +1359,7 @@ export const ChatInput = memo(function ChatInput({
 							aria-label={t("queueFollowTag")}
 							onClick={() => submit(true)}
 						>
-							<FiList />
+							<LuList />
 						</button>
 						{/* 插队：streaming 时立刻发一条 steering 消息 */}
 						<button
@@ -1349,24 +1369,78 @@ export const ChatInput = memo(function ChatInput({
 							aria-label={t("queueSteerTag")}
 							onClick={() => submit()}
 						>
-							<FiArrowUp />
+							<LuArrowUp />
 						</button>
 					</div>
 				) : (
 					<button type="button" className="btn stop" title={t("stopAgent")} onClick={() => appSend({ type: "abort" })}>
-						<FiSquare />
+						<LuSquare />
 					</button>
 				)
 			) : (
 				<button type="button" className="btn send" title={t("sendTip")} disabled={!canSubmit} onClick={() => submit()}>
-					<FiArrowUp />
+					<LuArrowUp />
 				</button>
 			)}
 		</div>
 	);
 	/** 宿主内置输入框节点（key = composer.actions 条目 id；显隐与顺序由 composerGroups 决定）。
 	 *  DSH 两项自带运行时条件（非 DSH / 未就绪时画 null，不占位）；发送簇含发送/排队/停止三种形态。 */
+	// 极简输入框：附件/模板/插件工具默认收进「＋」菜单；老条目被用户勾回时仍独立显示。
+	const separateUpload = composerGroups.start.some((it) => it.id === "host:composer-upload");
+	const separateTemplates = composerGroups.start.some((it) => it.id === "host:composer-templates");
+	const separateThinking = composerGroups.start.some((it) => it.id === "host:composer-thinking");
+	const separatePreset = composerGroups.start.some((it) => it.id === "host:composer-preset");
+	const plusPluginEntries = composerGroups.start.filter((it) => it.source !== "host" && it.kind === "action");
+	const plusVisible = composerGroups.start.some((it) => it.id === "host:composer-plus");
+	const inlineStartEntries = composerGroups.start.filter(
+		(it) => it.source === "host" || it.kind !== "action" || !plusVisible,
+	);
+	const fallbackPlusPlugins = pluginActions.start.filter((it) => it.kind === "action");
+	const permAvailable = !!permOptions && permOptions.length > 0 && permDefault !== undefined;
+	const presetAvailable = !!agentPresets && agentPresets.length > 0 && presetDefault !== undefined;
+	const plusMenu = (plugins: import("../ui-slots").UiSlotEntry[]) => (
+		<ComposerPlusMenu
+			showFile={!separateUpload}
+			showTemplates={!separateTemplates}
+			onPickFile={() => fileInputRef.current?.click()}
+			onPickTemplates={openPicker}
+			plugins={plugins}
+			onPluginAction={(entry) => onUiAction?.(entry)}
+			disabled={!connected}
+		/>
+	);
+	/** 权限 + 智能体模式合并入口：默认只显示一个盾牌（不支持时自动隐藏）。 */
+	const composerModeNode =
+		permAvailable || presetAvailable ? (
+			<ComposerMode
+				current={permCurrent ?? null}
+				options={permOptions ?? []}
+				defaultPreset={permDefault ?? ""}
+				conversationId={conversationId ?? ""}
+				includePresets={!separatePreset}
+				preset={currentPreset ?? null}
+				presets={agentPresets ?? []}
+				presetDefault={presetDefault ?? ""}
+				blank={presetBlank ?? false}
+			/>
+		) : null;
+	const modelThinkingNode = (mergeThinking: boolean) => (
+		<ModelThinking
+			mergeThinking={mergeThinking}
+			state={modelState}
+			models={models}
+			modelsLoading={modelsLoading}
+			onManageModels={onManageModels}
+			providerKeys={providerKeys}
+			defaultModel={defaultModel}
+			compact
+		/>
+	);
+	/** 宿主内置输入框节点（key = composer.actions 条目 id；显隐与顺序由 composerGroups 决定）。
+	 *  极简默认：＋ 菜单 / 合并的模型+思考 / 合并的权限盾牌 / 发送簇（用量环在发送簇内）。 */
 	const composerHostNodes: Record<string, ReactNode> = {
+		"host:composer-plus": plusMenu(plusPluginEntries),
 		"host:composer-upload": (
 			<button
 				type="button"
@@ -1375,26 +1449,15 @@ export const ChatInput = memo(function ChatInput({
 				disabled={!connected}
 				onClick={() => fileInputRef.current?.click()}
 			>
-				<FiPaperclip />
+				<LuPaperclip />
 			</button>
 		),
 		"host:composer-templates": (
 			<button type="button" className="btn tpl-open" title={t("tpl.openPicker")} onClick={openPicker}>
-				<FiGrid />
+				<LuLayoutTemplate />
 			</button>
 		),
-		"host:composer-model": (
-			<ModelThinking
-				only="model"
-				state={modelState}
-				models={models}
-				modelsLoading={modelsLoading}
-				onManageModels={onManageModels}
-				providerKeys={providerKeys}
-				defaultModel={defaultModel}
-				compact
-			/>
-		),
+		"host:composer-model": modelThinkingNode(!separateThinking),
 		"host:composer-thinking": (
 			<ModelThinking
 				only="thinking"
@@ -1406,27 +1469,17 @@ export const ChatInput = memo(function ChatInput({
 				compact
 			/>
 		),
-		"host:composer-perm":
-			permOptions && permOptions.length > 0 && permDefault !== undefined ? (
-				<PermissionBar
-					compact
-					current={permCurrent ?? null}
-					options={permOptions}
-					defaultPreset={permDefault}
-					conversationId={conversationId ?? ""}
-				/>
-			) : null,
-		"host:composer-preset":
-			agentPresets && agentPresets.length > 0 && presetDefault !== undefined ? (
-				<PresetBar
-					compact
-					preset={currentPreset ?? null}
-					presets={agentPresets}
-					defaultPreset={presetDefault}
-					blank={presetBlank ?? false}
-					conversationId={conversationId ?? ""}
-				/>
-			) : null,
+		"host:composer-perm": composerModeNode,
+		"host:composer-preset": presetAvailable ? (
+			<PresetBar
+				compact
+				preset={currentPreset ?? null}
+				presets={agentPresets!}
+				defaultPreset={presetDefault!}
+				blank={presetBlank ?? false}
+				conversationId={conversationId ?? ""}
+			/>
+		) : null,
 		"host:composer-send": renderActions(),
 	};
 	/** 单条目渲染：宿主走工厂（未知 id 画 null，不白屏），插件走 renderPluginAction。 */
@@ -1601,9 +1654,9 @@ export const ChatInput = memo(function ChatInput({
 						aria-expanded={projectMenuOpen}
 						onClick={() => setProjectMenuOpen((open) => !open)}
 					>
-						<FiFolder />
+						<LuFolder />
 						<span>{projectCwd ? projectLabel(projectCwd) : t("taskProjectRequired")}</span>
-						<FiChevronDown />
+						<LuChevronDown />
 					</button>
 					{projectMenuOpen && (
 						<>
@@ -1622,7 +1675,7 @@ export const ChatInput = memo(function ChatInput({
 									>
 										<span className="task-project-option-name">{projectLabel(project.path)}</span>
 										<span className="task-project-option-path">{project.path}</span>
-										{project.path === projectCwd && <FiCheck />}
+										{project.path === projectCwd && <LuCheck />}
 									</button>
 								))}
 							</div>
@@ -1630,7 +1683,7 @@ export const ChatInput = memo(function ChatInput({
 					)}
 				</div>
 			)}
-			<div className="inputbox" data-pi-anchor="composer">
+			<div className="inputbox" data-pi-anchor="composer" ref={inputboxRef} data-tier={widthTier}>
 				{/* 顶部拖拽条：上下拖动定保底高度（40–720px，localStorage 持久化；
 				 * 内容少时撑到这个高度，内容多时继续往上长），双击恢复默认。 */}
 				<div
@@ -1698,6 +1751,7 @@ export const ChatInput = memo(function ChatInput({
 				/>
 				<textarea
 					ref={taRef}
+					title={t("composerShortcutHint")}
 					value={text}
 					rows={1}
 					placeholder={
@@ -1721,7 +1775,7 @@ export const ChatInput = memo(function ChatInput({
 						<>
 							<div className="composer-tools-left">
 								{leadingActions.map(renderPluginAction)}
-								{composerGroups.start.map(renderComposerEntry)}
+								{inlineStartEntries.map(renderComposerEntry)}
 							</div>
 							{composerGroups.center.length > 0 && (
 								<div className="composer-tools-center">{composerGroups.center.map(renderComposerEntry)}</div>
@@ -1732,51 +1786,9 @@ export const ChatInput = memo(function ChatInput({
 						<>
 							<div className="composer-tools-left">
 								{leadingActions.map(renderPluginAction)}
-								<button
-									type="button"
-									className="btn attach-img"
-									title={t("uploadFile")}
-									disabled={!connected}
-									onClick={() => fileInputRef.current?.click()}
-								>
-									<FiPaperclip />
-								</button>
-								{/* 插件输入框动作（start 组）：紧跟文件上传右侧，与上传同一组线条图标风格。 */}
-								{pluginActions.start.map(renderPluginAction)}
-								<button type="button" className="btn tpl-open" title={t("tpl.openPicker")} onClick={openPicker}>
-									<FiGrid />
-								</button>
-								<ModelThinking
-									state={modelState}
-									models={models}
-									modelsLoading={modelsLoading}
-									onManageModels={onManageModels}
-									providerKeys={providerKeys}
-									defaultModel={defaultModel}
-									compact
-								/>
-								{/* DSH 引擎：权限 + 模式下拉（思考强度右侧，只留按钮）。 */}
-								{permOptions && permOptions.length > 0 && permDefault !== undefined && (
-									<PermissionBar
-										compact
-										current={permCurrent ?? null}
-										options={permOptions}
-										defaultPreset={permDefault}
-										conversationId={conversationId ?? ""}
-									/>
-								)}
-								{agentPresets && agentPresets.length > 0 && presetDefault !== undefined && (
-									<PresetBar
-										compact
-										preset={currentPreset ?? null}
-										presets={agentPresets}
-										defaultPreset={presetDefault}
-										blank={presetBlank ?? false}
-										conversationId={conversationId ?? ""}
-									/>
-								)}
-								{/* 插件贡献的输入框动作（issue #146）：align 分三组：start 已在文件上传右侧渲染，center 居中，end 紧贴发送键；
- 只画图标（label 进 title/aria），无图标的才回落显示文字。 */}
+								{plusMenu(fallbackPlusPlugins)}
+								{modelThinkingNode(true)}
+								{composerModeNode}
 							</div>
 							{pluginActions.center.length > 0 && (
 								<div className="composer-tools-center">{pluginActions.center.map(renderPluginAction)}</div>

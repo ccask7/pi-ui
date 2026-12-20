@@ -20,6 +20,9 @@ import { ChatInput } from "./components/ChatInput";
 import { GoalBar } from "./components/GoalBar";
 
 import { FooterBar } from "./components/FooterBar";
+import { setUsageStats } from "./usage-stats";
+import { updateStreamRate } from "./stream-rate";
+import { estimateStreamTokens } from "./cache-stats";
 import { Dialog } from "./components/Dialog";
 import { QuestionDialog } from "./components/QuestionDialog";
 // 终端视图懒加载：xterm.js 体积大且只在切到终端时才需要，拆出主包
@@ -156,12 +159,12 @@ const EMPTY_MESSAGES: UiMessage[] = [];
 // ---- 可拖拽面板宽度（桌面端；≤768px 抽屉模式固定宽度不受影响）----
 const PANEL_MIN = 180;
 const PANEL_MAX = 520;
-const PANEL_DEFAULT = 240;
+const PANEL_DEFAULT = { left: 252, right: 240 };
 type PanelSide = "left" | "right";
 const panelWidthKey = (side: PanelSide) => `ccui:${side}-panel-width`;
 function readPanelWidth(side: PanelSide): number {
 	const v = Number(localStorage.getItem(panelWidthKey(side)));
-	return Number.isFinite(v) && v >= PANEL_MIN && v <= PANEL_MAX ? v : PANEL_DEFAULT;
+	return Number.isFinite(v) && v >= PANEL_MIN && v <= PANEL_MAX ? v : PANEL_DEFAULT[side];
 }
 const panelCollapsedKey = (side: PanelSide) => `ccui:${side}-panel-collapsed`;
 /** 折叠状态：没存过时右栏（文件列表）缺省收起 —— 多数时候用不到，先给对话区让位；
@@ -204,7 +207,7 @@ function ResizeHandle({ side, width, onResize }: { side: PanelSide; width: numbe
 			className={`resize-handle resize-${side}`}
 			title={t("dragToResize")}
 			onPointerDown={onPointerDown}
-			onDoubleClick={() => onResize(PANEL_DEFAULT)}
+			onDoubleClick={() => onResize(PANEL_DEFAULT[side])}
 		/>
 	);
 }
@@ -278,6 +281,17 @@ export function App() {
 	}, [chat.ready, chat.settings, send, locale]);
 	// 浏览器标题：开关开启时显示当前项目（工作目录文件夹名），否则固定应用名。
 	const cwd = chat.state?.cwd ?? "";
+	// 输入框用量环的独立 store：只让圆环随统计数字更新，不穿过 ChatInput 的 memo。
+	const usageStats = chat.state?.stats ?? null;
+	useEffect(() => {
+		setUsageStats(usageStats);
+	}, [usageStats]);
+	// 输入框里的生成速度（仅生成中显示）：App 喂样本，订阅只发生在速度标签/底栏。
+	const streamingNow = chat.state?.isStreaming ?? false;
+	const streamEst = chat.state?.streamingMessage ? estimateStreamTokens(chat.state.streamingMessage.content) : 0;
+	useEffect(() => {
+		updateStreamRate(streamingNow, streamEst);
+	}, [streamingNow, streamEst]);
 	const projectTitle = useProjectTitle();
 	useEffect(() => {
 		const name = projectTitle ? projectNameFromCwd(cwd) : "";
@@ -726,6 +740,21 @@ export function App() {
 	// Background-task panel (AI-started servers — stop individually or all).
 	const [bgTasksOpen, setBgTasksOpen] = useState(false);
 	const [historyOpen, setHistoryOpen] = useState(false);
+	const openHistory = useCallback(() => {
+		setHistoryOpen(true);
+		send({ type: "list_archived_sessions" });
+	}, [send]);
+	const openSettings = useCallback(() => {
+		setSettingsInitialSection(undefined);
+		setView("chat");
+		setWorkspacePage("settings");
+	}, []);
+	const openPlugins = useCallback(() => setWorkspacePage("plugins"), []);
+	const openSearch = useCallback(() => setGlobalSearchOpen(true), []);
+	const returnToChat = useCallback(() => {
+		setWorkspacePage(null);
+		setNewTaskOpen(false);
+	}, []);
 	// Global search panel (sessions / projects / workspace files).
 	const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
 	/** 全局搜索「会话」结果点击后的跳转目标：切到该会话并定位到命中消息。
@@ -1369,17 +1398,9 @@ export function App() {
 					}
 					setView(v);
 				}}
-				onOpenSettings={() => {
-					setSettingsInitialSection(undefined);
-					setWorkspacePage(null);
-					setView("chat");
-					setWorkspacePage("settings");
-				}}
+				onOpenSettings={openSettings}
 				onOpenBgTasks={() => setBgTasksOpen(true)}
-				onOpenHistory={() => {
-					setHistoryOpen(true);
-					send({ type: "list_archived_sessions" });
-				}}
+				onOpenHistory={openHistory}
 			/>
 			{chat.protocolMismatch && <div className="protocol-banner">⚠ {t("protocolMismatch")}</div>}
 			<div className="notices">
@@ -1489,11 +1510,15 @@ export function App() {
 								pathCompletions={chat.pathCompletions}
 								activeConversationId={chat.activeConversationId}
 								pluginsActive={pluginsOpen}
-								onOpenPlugins={() => {
-									setWorkspacePage("plugins");
-								}}
+								onOpenPlugins={openPlugins}
+								onOpenSettings={openSettings}
+								onOpenHistory={openHistory}
+								onReturnToChat={returnToChat}
+								settingsActive={settingsOpen}
+								approvalId={chat.approval?.conversationId}
+								visible={!leftCollapsed && view === "chat"}
 								onNewTask={openNewTask}
-								onOpenGlobalSearch={() => setGlobalSearchOpen(true)}
+								onOpenGlobalSearch={openSearch}
 								/* 宿主 UI 扩展点（contextmenu.session）：条目由 buildUiSlots 算好，左栏只管开菜单 +
 								   分派它自己的两条内置项（host:conv-dismiss-subagents / host:conv-force-dismiss）。 */
 								uiContextSession={uiSlots["contextmenu.session"]}
@@ -2153,7 +2178,7 @@ export function App() {
 					sessions={chat.archivedSessions}
 					onClose={() => setHistoryOpen(false)}
 					onOpen={(path) => {
-						send({ type: "switch_session", path });
+						panelSend({ type: "switch_session", path });
 						setHistoryOpen(false);
 					}}
 					onRestore={(path) => send({ type: "archive_session", path, archived: false })}
@@ -2185,13 +2210,13 @@ export function App() {
 				sessionSearch={chat.sessionSearch}
 				onClose={() => setGlobalSearchOpen(false)}
 				onSwitchSession={(path, anchors) => {
-					void send({ type: "switch_session", path });
+					void panelSend({ type: "switch_session", path });
 					// 跳到命中消息位置（锚点取自服务端返回；无锚点则只切换会话）
 					const a = anchors && anchors[0];
 					setSearchJump(a ? { path, role: a.role, timestamp: a.timestamp } : null);
 				}}
 				onSwitchProject={(path) => {
-					void send({ type: "set_cwd", path });
+					void panelSend({ type: "set_cwd", path });
 				}}
 				onPreviewFile={(path, name) => {
 					openFile(path, name);

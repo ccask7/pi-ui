@@ -229,12 +229,23 @@ try {
 		"conversations",
 		(message) =>
 			message.conversations.some(
-				(conversation) => conversation.id === backgroundConversationId && !conversation.isStreaming,
+				(conversation) =>
+					conversation.id === backgroundConversationId &&
+					!conversation.isStreaming &&
+					conversation.sessionActivity === "unread",
 			),
 		15000,
 	);
+	client.received.length = 0;
 	client.send({ type: "switch_conversation", id: backgroundConversationId });
 	await client.waitForState((state) => state.conversationId === backgroundConversationId);
+	await client.waitForType(
+		"conversations",
+		(message) =>
+			message.activeId === backgroundConversationId &&
+			message.conversations.some((c) => c.id === backgroundConversationId && !c.isStreaming && !c.sessionActivity),
+	);
+	console.log("✓ background completion is marked unread until opened");
 	await client.waitForMessage(
 		(message) => message.role === "assistant" && JSON.stringify(message.content).includes("background-finished"),
 	);

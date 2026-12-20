@@ -180,6 +180,7 @@ describe("buildUiSlots / 第 1 层：宿主默认", () => {
 		expect(slots["composer.leading"]).toEqual([]);
 		// 输入框动作区有 7 个宿主内置（上传/模板/模型/思考/权限/预设/发送），发送簇 align=end
 		expect(ids(slots["composer.actions"])).toEqual([
+			"host:composer-plus",
 			"host:composer-upload",
 			"host:composer-templates",
 			"host:composer-model",
@@ -281,6 +282,7 @@ describe("buildUiSlots / 第 1 层：宿主默认", () => {
 		expect(ids(slots["composer.leading"])).toEqual(["third:a", "third:b"]);
 		// leading 的贡献不串进 actions（actions 只有 7 个宿主内置）
 		expect(ids(slots["composer.actions"])).toEqual([
+			"host:composer-plus",
 			"host:composer-upload",
 			"host:composer-templates",
 			"host:composer-model",
@@ -299,6 +301,7 @@ describe("buildUiSlots / 第 1 层：宿主默认", () => {
 			}),
 		]);
 		expect(ids(slots["composer.actions"])).toEqual([
+			"host:composer-plus",
 			"host:composer-upload",
 			"p:x",
 			"host:composer-templates",

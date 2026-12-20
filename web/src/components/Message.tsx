@@ -1,5 +1,7 @@
 import type { LiveOutput } from "../live-output";
-import { memo, useRef, useState, type ReactNode } from "react";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { useFloatingPanel } from "../use-floating-panel";
 import {
 	FiArchive,
 	FiBookOpen,
@@ -13,6 +15,8 @@ import {
 	FiFileText,
 	FiGitBranch,
 	FiImage,
+	FiMoreHorizontal,
+	FiRotateCcw,
 	FiRefreshCw,
 	FiX,
 	FiZap,
@@ -104,6 +108,7 @@ const SLOT_ICONS: Record<string, ReactNode> = {
 	edit: <FiEdit3 />,
 	copy: <FiCopy />,
 	branch: <FiGitBranch />,
+	undo: <FiRotateCcw />,
 	text: <FiFileText />,
 	markdown: <FiCode />,
 	image: <FiImage />,
@@ -125,6 +130,79 @@ function slotIcon(icon?: string): ReactNode {
 function truncateText(text: string, max: number): string {
 	const flat = text.replace(/\s+/g, " ").trim();
 	return flat.length > max ? `${flat.slice(0, max)}…` : flat;
+}
+
+/** 只在展开时挂载浮层和监听器，避免长会话给每条消息都注册滚动事件。 */
+function MessageActionPanel({
+	anchor,
+	close,
+	children,
+}: {
+	anchor: HTMLButtonElement;
+	close: (restoreFocus?: boolean) => void;
+	children: ReactNode;
+}) {
+	const { panelRef, pos, style } = useFloatingPanel({ anchor, onClose: close });
+	const ready = !!pos;
+	useEffect(() => {
+		if (ready) panelRef.current?.querySelector<HTMLElement>("button, select")?.focus({ preventScroll: true });
+	}, [ready, panelRef]);
+	return createPortal(
+		<div
+			className="dd-menu msg-action-panel"
+			ref={panelRef}
+			style={style}
+			role="group"
+			aria-label={anchor.getAttribute("aria-label") ?? undefined}
+			onContextMenu={(e) => e.stopPropagation()}
+			onBlur={(e) => {
+				if (e.relatedTarget && e.relatedTarget !== anchor && !e.currentTarget.contains(e.relatedTarget)) close(false);
+			}}
+			onKeyDown={(e) => {
+				if (e.target instanceof HTMLSelectElement || (e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
+				const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>("button, select"));
+				const current = items.indexOf(document.activeElement as HTMLElement);
+				e.preventDefault();
+				items[(current + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
+			}}
+			onClick={(e) => {
+				if (e.target instanceof Element && e.target.closest("button")) close();
+			}}
+			onChange={() => close()}
+		>
+			{children}
+		</div>,
+		document.body,
+	);
+}
+
+function MessageMore({ children, feedback }: { children: ReactNode; feedback?: { ok: boolean } }) {
+	const t = useT();
+	const [anchor, setAnchor] = useState<HTMLButtonElement | null>(null);
+	const close = (restoreFocus = true) => {
+		if (restoreFocus) anchor?.focus({ preventScroll: true });
+		setAnchor(null);
+	};
+	const hint = feedback ? t(feedback.ok ? "copied" : "copyFailed") : t("more");
+	return (
+		<>
+			<button
+				type="button"
+				className="msg-action msg-more"
+				aria-label={t("more")}
+				title={hint}
+				aria-expanded={!!anchor}
+				onClick={(e) => setAnchor(anchor ? null : e.currentTarget)}
+			>
+				{feedback ? feedback.ok ? <FiCheckCircle /> : <FiX /> : <FiMoreHorizontal />}
+			</button>
+			{anchor && (
+				<MessageActionPanel anchor={anchor} close={close}>
+					{children}
+				</MessageActionPanel>
+			)}
+		</>
+	);
 }
 
 interface MessageProps {
@@ -358,14 +436,8 @@ export const Message = memo(function Message({
 
 	// ---- 宿主 UI 扩展点（issue #146）：message.actions 工具条 + contextmenu.message ----
 
-	/** `host:msg-copy` 的落点**不在** hover 工具条里，而是每个文本块上的复制键
-	 *  （`.msg-text-copy`：单行行内、多行右上浮层，复制的粒度是「块」而不是「整条消息」）。
-	 *  所以这里只取它的可见性：宿主（buildUiSlots）把它的 hidden 算好，本组件据此决定
-	 *  文本块上的复制键画不画 —— 这样「布局页里隐藏复制消息」才真的有效。
-	 *  宿主没传 entries（undefined）时保持旧行为：显示。 */
-	const copyAllowed = uiMessageActions
-		? uiMessageActions.some((e) => e?.id === "host:msg-copy" && e.hidden !== true)
-		: true;
+	const actionVisible = (id: string) => uiMessageActions?.some((e) => e?.id === id && !e.hidden) ?? true;
+	const copyAllowed = actionVisible("host:msg-copy");
 
 	// ---- 整条消息一键复制（issue #228）：纯文本 / Markdown / 长图 ----
 	const cardRef = useRef<HTMLDivElement>(null);
@@ -377,6 +449,8 @@ export const Message = memo(function Message({
 	/** 只有人/助手消息的文本才值得整条复制（工具卡片、附件卡各有自己的复制键）。 */
 	const canCopyWhole =
 		(message.role === "assistant" || message.role === "user") && wholeMarkdown.length > 0 && !streaming;
+	// 单段原文和整条 Markdown 完全相同时只保留一个快捷复制入口。
+	const mergeBlockCopy = canCopyWhole && actionVisible("host:msg-copy-text") && actionVisible("host:msg-copy-markdown");
 	const doWholeCopy = async (id: string) => {
 		try {
 			if (id === "host:msg-copy-text") await navigator.clipboard.writeText(messagePlainText(message.content));
@@ -430,156 +504,73 @@ export const Message = memo(function Message({
 		});
 	};
 
-	/**
-	 * 消息 hover 工具条（`message.actions` 槽位）。
-	 *  - 宿主没传 entries：回落到内置硬编码的「编辑重问」（App 未接线时行为不变）。
-	 *  - 传了 entries（哪怕空数组）：完全数据驱动 —— 顺序 = 数组顺序（宿主已排好）、
-	 *    `hidden === true` 跳过、内置条目走本组件的内置处理、其余条目点击交回 onUiAction。
-	 *  - 一条可渲染的都没有 → 整个 `.msg-actions` 容器都不画（不留空壳）。
-	 *  - 分隔线按传入位置照画（宿主已排好；这里不替它做「首尾去线」的优化）。
-	 */
-	/** 整条复制三件套的工具条按钮（数据驱动与无宿主回落共用）。 */
-	const wholeCopyNodes = (keyPrefix: string): ReactNode[] => {
-		if (!canCopyWhole) return [];
-		const defs = [
-			{ id: "host:msg-copy-text", label: t("copyText"), icon: "text" },
-			{ id: "host:msg-copy-markdown", label: t("copyMarkdown"), icon: "markdown" },
-			{ id: "host:msg-copy-image", label: t("copyImage"), icon: "image" },
-		] as const;
-		return defs.map((d) => {
-			const active = copyState?.id === d.id;
-			const ok = active && copyState.ok;
-			return (
-				<button
-					key={`${keyPrefix}${d.id}`}
-					type="button"
-					className="msg-action"
-					title={ok ? t("copied") : active ? t("copyFailed") : d.label}
-					aria-label={d.label}
-					onClick={() => void doWholeCopy(d.id)}
-				>
-					{ok ? <FiCheckCircle /> : slotIcon(d.icon)} {d.label}
-				</button>
-			);
-		});
-	};
+	// 保留布局设置中的显隐与各组内顺序，块级复制由 copyAllowed 独立控制。
 	const renderMessageActions = () => {
-		if (!uiMessageActions) {
-			const fallback = wholeCopyNodes("fb:");
-			if (!canEdit && fallback.length === 0) return null;
-			return (
-				<div className="msg-actions">
-					{canEdit && (
-						<button type="button" className="msg-action" title={t("editReaskTip")} onClick={startEdit}>
-							<FiEdit3 /> {t("editReask")}
-						</button>
-					)}
-					{fallback}
-				</div>
-			);
-		}
-		const nodes: ReactNode[] = [];
-		uiMessageActions.forEach((entry, i) => {
-			if (!entry || entry.hidden === true) return;
-			// 复制键的真实落点是文本块上的 .msg-text-copy（见 copyAllowed），工具条里跳过它。
-			if (entry.id === "host:msg-copy") return;
-			const key = `${entry.id}#${i}`;
-			const label = entry.label || entry.id;
-			// 整条一键复制三件套（issue #228）：内置处理，不交回插件。
-			if (
-				entry.id === "host:msg-copy-text" ||
-				entry.id === "host:msg-copy-markdown" ||
-				entry.id === "host:msg-copy-image"
-			) {
+		const quick: ReactNode[] = [];
+		const more: ReactNode[] = [];
+		let divider = false;
+		const add = (id: string, label: string, entry?: UiSlotEntry) => {
+			const key = id + "#" + (quick.length + more.length);
+			if (id === "host:msg-copy") return;
+			if (id === "host:msg-edit-reask") {
+				if (canEdit)
+					quick.push(
+						<button
+							type="button"
+							key={key}
+							className="msg-action"
+							title={t("editReaskTip")}
+							aria-label={label}
+							onClick={startEdit}
+						>
+							<FiEdit3 />
+						</button>,
+					);
+				return;
+			}
+			if (id === "host:msg-copy-text") {
 				if (!canCopyWhole) return;
-				const active = copyState?.id === entry.id;
-				const ok = active && copyState.ok;
-				nodes.push(
+				const active = copyState?.id === id;
+				quick.push(
 					<button
 						key={key}
 						type="button"
 						className="msg-action"
-						title={ok ? t("copied") : active ? t("copyFailed") : label}
 						aria-label={label}
-						onClick={() => void doWholeCopy(entry.id)}
+						title={active ? t(copyState.ok ? "copied" : "copyFailed") : label}
+						onClick={() => void doWholeCopy(id)}
 					>
-						{ok ? <FiCheckCircle /> : slotIcon(entry.icon)} {label}
+						{active ? copyState.ok ? <FiCheckCircle /> : <FiX /> : <FiCopy />}
 					</button>,
 				);
 				return;
 			}
-			// 内置「编辑重问」：只对用户消息、且不在流式/编辑态时出现（与旧逻辑同判据）。
-			if (entry.id === "host:msg-edit-reask") {
-				if (!canEdit) return;
-				nodes.push(
-					<button key={key} type="button" className="msg-action" title={t("editReaskTip")} onClick={startEdit}>
-						{slotIcon(entry.icon)} {label}
-					</button>,
-				);
+			if (entry?.kind === "divider") {
+				divider = more.length > 0;
 				return;
 			}
-			// 内置「派生分支」：不在流式/编辑态时出现
-			if (entry.id === "host:msg-fork") {
-				if (streaming || editing) return;
-				nodes.push(
-					<button
-						key={key}
-						type="button"
-						className="msg-action"
-						title={t("forkSessionTip")}
-						aria-label={label}
-						onClick={() => appSend({ type: "fork_session", messageId: message.id, position: "before" })}
-					>
-						{slotIcon(entry.icon)} {label}
-					</button>,
-				);
-				return;
+			if ((id === "host:msg-fork" || id === "host:msg-rollback") && streaming) return;
+			if ((id === "host:msg-copy-markdown" || id === "host:msg-copy-image") && !canCopyWhole) return;
+			if (divider) {
+				more.push(<div key={"divider-" + key} className="dd-divider" aria-hidden="true" />);
+				divider = false;
 			}
-			// 内置「回滚到此」：不在流式/编辑态时出现
-			if (entry.id === "host:msg-rollback") {
-				if (streaming || editing) return;
-				nodes.push(
-					<button
-						key={key}
-						type="button"
-						className="msg-action"
-						title={t("rollbackSessionTip")}
-						aria-label={label}
-						onClick={() => {
-							openRollbackDialog({ messageId: message.id });
-						}}
-					>
-						{slotIcon(entry.icon)} {label}
-					</button>,
-				);
-				return;
-			}
-			if (entry.kind === "divider") {
-				nodes.push(<span key={key} className="msg-action-divider" aria-hidden="true" />);
-				return;
-			}
-			if (entry.kind === "badge") {
-				// badge = 只读文本/角标，不可点（与右键菜单里的 badge 同语义）。
-				nodes.push(
+			if (entry?.kind === "badge") {
+				more.push(
 					<span key={key} className="msg-action-badge" title={label}>
 						{entry.badge ?? label}
 					</span>,
 				);
 				return;
 			}
-			// 其余（action / view / menu / page / organizer）一律画成按钮：工具条只有一行，
-			// 不做二级菜单 —— 带 children 的 menu 条目也整条交回宿主，由宿主自己展开。
-			// kind="select" 落成小下拉（切换回插件，附带选中的 value）。
-			if (entry.kind === "select" && entry.options?.length) {
-				nodes.push(
+			if (entry?.kind === "select" && entry.options?.length) {
+				more.push(
 					<select
 						key={key}
-						className="msg-action msg-action-select"
+						className="msg-action-select"
 						title={label}
 						aria-label={label}
-						value={
-							entry.options.some((o) => o.value === entry.value) ? (entry.value as string) : entry.options[0]!.value
-						}
+						value={entry.options.some((o) => o.value === entry.value) ? entry.value : entry.options[0].value}
 						onChange={(e) => onUiAction?.(entry, e.target.value)}
 					>
 						{entry.options.map((o) => (
@@ -591,22 +582,69 @@ export const Message = memo(function Message({
 				);
 				return;
 			}
-			nodes.push(
-				<button
-					key={key}
-					type="button"
-					className="msg-action"
-					title={label}
-					aria-label={label}
-					onClick={() => onUiAction?.(entry)}
-				>
-					{slotIcon(entry.icon)} {label}
-					{entry.badge ? <span className="msg-action-count">{entry.badge}</span> : null}
+			const run = () => {
+				switch (id) {
+					case "host:msg-fork":
+						appSend({ type: "fork_session", messageId: message.id, position: "before" });
+						break;
+					case "host:msg-rollback":
+						openRollbackDialog({ messageId: message.id });
+						break;
+					case "host:msg-copy-markdown":
+					case "host:msg-copy-image":
+						void doWholeCopy(id);
+						break;
+					default:
+						if (entry) onUiAction?.(entry);
+				}
+			};
+			const hint =
+				id === "host:msg-fork"
+					? t("forkSessionTip")
+					: id === "host:msg-rollback"
+						? t("rollbackSessionTip")
+						: entry?.hint;
+			more.push(
+				<button type="button" key={key} className="dd-item" onClick={run} title={hint ?? label} aria-label={label}>
+					{slotIcon(entry ? entry.icon : id === "host:msg-copy-image" ? "image" : "markdown")}
+					<span>{label}</span>
+					{entry?.badge && <span className="msg-action-count">{entry.badge}</span>}
 				</button>,
 			);
-		});
-		if (nodes.length === 0) return null;
-		return <div className="msg-actions">{nodes}</div>;
+		};
+		if (uiMessageActions) {
+			for (const entry of uiMessageActions) if (entry && !entry.hidden) add(entry.id, entry.label || entry.id, entry);
+		} else {
+			add("host:msg-edit-reask", t("editReask"));
+			add("host:msg-copy-text", t("copyText"));
+			add("host:msg-copy-markdown", t("copyMarkdown"));
+			add("host:msg-copy-image", t("copyImage"));
+		}
+		if (message.errorMessage && isLast && !streaming && onRetry) {
+			quick.push(
+				<button
+					type="button"
+					key="retry"
+					className="msg-action msg-retry-btn"
+					title={t("retryLastTip")}
+					aria-label={t("retryNow")}
+					onClick={onRetry}
+				>
+					<FiRefreshCw />
+				</button>,
+			);
+		}
+		if (!quick.length && !more.length) return null;
+		return (
+			<div className="msg-actions">
+				{quick}
+				{more.length > 0 && (
+					<MessageMore key={message.id} feedback={copyState?.id === "host:msg-copy-markdown" ? copyState : undefined}>
+						{more}
+					</MessageMore>
+				)}
+			</div>
+		);
 	};
 
 	// Goal-review verdict cards (server customType "goal-review") and wizard
@@ -685,7 +723,7 @@ export const Message = memo(function Message({
 					forceThinking={exportForceThinking}
 					forceTools={exportForceTools}
 					role={message.role}
-					showCopy={copyAllowed}
+					showCopy={copyAllowed && (!mergeBlockCopy || asText(block)?.text !== wholeMarkdown)}
 					uiContextToolCall={uiContextToolCall}
 					onUiAction={onUiAction}
 				/>,
@@ -862,13 +900,6 @@ export const Message = memo(function Message({
 						{message.errorMessage && (
 							<div className="msg-error">
 								<span className="msg-error-text">{message.errorMessage}</span>
-								{/* 最后一轮报错且已停止：给一个手动重试入口
-									（自动重试次数用完，服务端 retry_last 续跑一轮） */}
-								{isLast && !streaming && onRetry && (
-									<button type="button" className="msg-retry-btn" title={t("retryLastTip")} onClick={onRetry}>
-										<FiRefreshCw /> {t("retryNow")}
-									</button>
-								)}
 							</div>
 						)}
 						{isFileAttachment ? (

@@ -38,6 +38,8 @@ interface Props {
 	compact?: boolean;
 	/** 只画其中一个 picker（输入框槽位化后模型/思考独立控制显隐；缺省两个都画）。 */
 	only?: "model" | "thinking";
+	/** 合并入口：单个按钮 + 单个菜单同时放模型列表与思考强度（极简输入框默认）。 */
+	mergeThinking?: boolean;
 }
 
 /** Model picker + thinking-level picker. Rendered in the composer toolbar
@@ -52,6 +54,7 @@ export const ModelThinking = memo(function ModelThinking({
 	defaultModel,
 	compact = false,
 	only,
+	mergeThinking = false,
 }: Props) {
 	const t = useT();
 	const model = state?.model;
@@ -171,6 +174,15 @@ export const ModelThinking = memo(function ModelThinking({
 		supported: supportedThinking ? supportedThinking.has(v) : true,
 	}));
 	const thinkingLabel = (level: string): string => thinkingLevels.find((l) => l.value === level)?.label ?? level;
+	// 不支持思考强度的模型（或明确为空 / 仅 off 的支持列表）自动隐藏思考部分。
+	const currentModelInfo = currentModelId ? models.find((m) => m.id === currentModelId) : undefined;
+	const supportedLevels = state?.availableThinkingLevels;
+	const thinkingSupported =
+		!(currentModelInfo && currentModelInfo.reasoning === false) &&
+		!(
+			supportedLevels &&
+			(supportedLevels.length === 0 || (supportedLevels.length === 1 && supportedLevels[0] === "off"))
+		);
 
 	// Lazily fetch the model list when the dropdown opens for the first time.
 	useEffect(() => {
@@ -191,7 +203,7 @@ export const ModelThinking = memo(function ModelThinking({
 		el?.scrollIntoView({ block: "nearest" });
 	}, [modelOpen, currentModelId, models.length]);
 
-	const modelMenuContent = (
+	const modelMenuBody = (
 		<>
 			<div className="dd-header">{t("availableModels")}</div>
 			<div className="dd-search-row">
@@ -307,6 +319,11 @@ export const ModelThinking = memo(function ModelThinking({
 					})}
 				</div>
 			</div>
+		</>
+	);
+
+	const modelMenuFooter = (
+		<>
 			{/* Fixed footer — refresh / manage never scroll away. */}
 			<div className="dd-footer">
 				{/* 全局默认模型状态条 */}
@@ -343,6 +360,13 @@ export const ModelThinking = memo(function ModelThinking({
 					{t("manageModels")}
 				</button>
 			</div>
+		</>
+	);
+
+	const modelMenuContent = (
+		<>
+			{modelMenuBody}
+			{modelMenuFooter}
 		</>
 	);
 
@@ -413,6 +437,56 @@ export const ModelThinking = memo(function ModelThinking({
 			{thinkingMenuContent}
 		</Dropdown>
 	);
+	const thinkingSection = thinkingSupported ? (
+		<div className="dd-thinking">
+			<div className="dd-header">{t("thinkingLevel")}</div>
+			<div className="dd-thinking-levels" role="group" aria-label={t("thinkingLevel")}>
+				{thinkingLevels.map((l) => (
+					<button
+						key={l.value}
+						type="button"
+						className={`dd-thinking-opt ${state?.thinkingLevel === l.value ? "active" : ""}`}
+						disabled={!l.supported}
+						title={l.supported ? undefined : t("thinkingUnsupported")}
+						onClick={() => {
+							if (state?.thinkingLevel !== l.value) appSend({ type: "set_thinking", level: l.value });
+						}}
+					>
+						{l.label}
+					</button>
+				))}
+			</div>
+		</div>
+	) : null;
+
+	const mergedPicker = (
+		<Dropdown
+			trigger={
+				<>
+					<span className="chip-model" title={model?.name}>
+						{model ? model.name : t("selectModel")}
+					</span>
+					{thinkingSupported && state && (
+						<span className="chip-sub chip-thinking-sub">{thinkingLabel(state.thinkingLevel)}</span>
+					)}
+				</>
+			}
+			triggerClassName="composer-chip composer-model-btn"
+			open={modelOpen}
+			onOpenChange={setModelOpen}
+			align="left"
+			menuClassName="dd-menu-model"
+			menuRef={menuRef}
+			menuStyle={menuWidth != null ? { width: menuWidth } : undefined}
+			direction="up"
+		>
+			{modelMenuBody}
+			{thinkingSection}
+			{modelMenuFooter}
+		</Dropdown>
+	);
+	if (mergeThinking) return mergedPicker;
+
 	if (only === "model") return modelPicker;
 	if (only === "thinking") return thinkingPicker;
 

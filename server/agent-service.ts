@@ -1628,6 +1628,7 @@ export interface Conversation {
 	/** 子代理最近一次运行报错的文本（快照 error 字段的只读缓存位），消息内容不变 /
 	 *  会话重建时保留，避免重复向主对话发 notice（subagentErrorNotified 是去重键）。 */
 	subagentError?: string;
+	sessionActivity?: ConversationSummary["sessionActivity"];
 	/** 已就当前 subagentError 向主对话发过 notice 的错误文本（去重；文本变化时重置）。 */
 	subagentErrorNotified?: string;
 	/** 同行协作交接给的目标子代理 convId 列表（该子代理交接给谁）。 */
@@ -4824,6 +4825,14 @@ export class ClientSession {
 						const a = m as { role?: string; stopReason?: string };
 						return a.role === "assistant" && typeof a.stopReason === "string";
 					}) as { stopReason?: string } | undefined;
+					const reason = lastAssistant?.stopReason;
+					conv.sessionActivity = event.willRetry
+						? undefined
+						: reason === "error"
+							? "failed"
+							: reason === "stop" && conv.id !== this.activeId
+								? "unread"
+								: undefined;
 					this.emitRun(
 						conv,
 						lastAssistant?.stopReason ? { type: "run_end", stopReason: lastAssistant.stopReason } : { type: "run_end" },
@@ -4976,6 +4985,7 @@ export class ClientSession {
 				break;
 			}
 			case "agent_start": {
+				conv.sessionActivity = undefined;
 				// 轨迹事件：新一轮开始（任务文本由 prompt() 暂存；steer/内部续跑
 				// 无暂存时省略，插件回退为「继续执行」）。
 				const task = conv.pendingTask;
@@ -8666,7 +8676,9 @@ export class ClientSession {
 			} catch {
 				// session being replaced — report defaults
 			}
+			if (conv.id === this.activeId && conv.sessionActivity === "unread") conv.sessionActivity = undefined;
 			conversations.push({
+				...(conv.sessionActivity ? { sessionActivity: conv.sessionActivity } : {}),
 				id: conv.id,
 				title: conv.title,
 				cwd: conv.cwd,
@@ -8813,15 +8825,22 @@ export class ClientSession {
 				forkedParentPaths.add(normSessionPath(info.parentSessionPath));
 			}
 		}
+		// 搜索可能打开分支父会话或最近 200 条之外的会话，仍遵守归档过滤。
+		const current = this.convs?.get(this.activeId)?.session?.sessionFile;
 		const leaves = forkedParentPaths.size
-			? infos.filter((s) => !forkedParentPaths.has(normSessionPath(s.path)))
+			? infos.filter((s) => s.path === current || !forkedParentPaths.has(normSessionPath(s.path)))
 			: infos;
 		const sessions = new Map<string, SessionSummary>();
 		for (const s of leaves.length ? leaves : infos) {
 			const path = resolve(s.path);
 			if (!archives.has(path)) sessions.set(s.path, { ...sessionSummary(s), pinned: pins.has(path) });
 		}
-		return [...sessions.values()].sort((a, b) => b.modified - a.modified).slice(0, 200);
+		const ordered = [...sessions.values()].sort((a, b) => b.modified - a.modified);
+		const visible = ordered.slice(0, 200);
+		const selected = current && sessions.get(current);
+		if (selected && ordered.length > visible.length && !visible.includes(selected))
+			visible[visible.length - 1] = selected;
+		return visible;
 	}
 
 	private async pushSessions(project?: string): Promise<void> {

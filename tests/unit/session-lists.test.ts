@@ -69,6 +69,26 @@ it.each([
 	});
 });
 
+it("keeps an old search hit in the 200 displayed sessions until archived", () => {
+	const { client, infos, root } = fixture(false, false);
+	const current = infos[0].path;
+	Object.assign(client, { activeId: "active", convs: new Map([["active", { session: { sessionFile: current } }]]) });
+	const rows = Array.from({ length: 205 }, (_, i) => ({
+		...infos[0],
+		path: i ? resolve(root, String(i)) : current,
+		modified: new Date(i),
+	}));
+	const list = (archives = new Set<string>()) => client["listSessions"](rows, archives, new Map()).map((s) => s.path);
+	expect(list()).toHaveLength(200);
+	expect(list().at(-1)).toBe(current);
+	expect(list(new Set([current]))).not.toContain(current);
+	expect(
+		client["listSessions"]([infos[0], { ...infos[1], parentSessionPath: current }], new Set(), new Map()).map(
+			(s) => s.path,
+		),
+	).toContain(current);
+});
+
 it("refreshes either list independently and retries after a failed read", async () => {
 	const { client, list, emit, refresh } = fixture(true, true);
 	list.mockRejectedValueOnce(new Error("read failed"));

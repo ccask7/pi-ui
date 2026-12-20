@@ -338,7 +338,7 @@ slot 框架的原则是「插件声明、宿主渲染」——插件碰不到宿
 | `bottombar`            | 底栏（连接状态 / 上下文 / 成本那一条）                                                                       |
 | `composer.leading`     | 输入框前置区（文件上传按钮左侧，纯插件新增位）                                                               |
 | `composer.actions`     | 输入框动作区（上传按钮右侧到发送按钮之间）                                                                   |
-| `message.actions`      | 每条消息 hover 时的工具条                                                                                    |
+| `message.actions`      | 消息悬停或键盘聚焦时显示编辑重问和复制纯文本，分支、回滚、其他导出及插件条目收在「更多」中 |
 | `rightpanel.tabs`      | 右栏 tab（默认是文件树）                                                                                     |
 | `contextmenu.topbar`   | 顶栏条目右键菜单                                                                                             |
 | `contextmenu.message`  | 消息右键菜单                                                                                                 |

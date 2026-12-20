@@ -1,19 +1,27 @@
-import { memo, useEffect, useState, useCallback, useRef } from "react";
+import { memo, useLayoutEffect, useMemo, useEffect, useState, useCallback, useRef } from "react";
 import {
-	FiChevronDown,
-	FiChevronRight,
-	FiEdit2,
-	FiFolder,
-	FiFolderPlus,
-	FiPackage,
-	FiPlus,
-	FiSearch,
-	FiSidebar,
-	FiTrash2,
-} from "react-icons/fi";
+	LuArchive,
+	LuChevronDown,
+	LuChevronRight,
+	LuChevronUp,
+	LuCircleAlert,
+	LuCirclePause,
+	LuFolder,
+	LuFolderPlus,
+	LuPanelLeft,
+	LuPin,
+	LuPinOff,
+	LuPlus,
+	LuPuzzle,
+	LuSearch,
+	LuSettings,
+	LuSquarePen,
+	LuTrash2,
+} from "react-icons/lu";
 import type { ConversationSummary, ProjectSummary, SessionSummary } from "../types";
 import { useI18n, useT } from "../i18n";
 import { formatRelativeTime } from "../relative-time";
+import { cleanSessionTitle } from "../session-title";
 import { useAppField } from "../app-globals";
 import { ProjectPicker } from "./ProjectPicker.js";
 // 宿主 UI 扩展点（issue #146）：会话行的右键菜单走「slot 条目」这一条通道。
@@ -68,6 +76,12 @@ interface LeftPanelProps {
 	onToggleCollapse?: () => void;
 	/** Show skills/MCP in the existing conversation area. */
 	onOpenPlugins: () => void;
+	onOpenHistory: () => void;
+	onOpenSettings: () => void;
+	onReturnToChat: () => void;
+	settingsActive: boolean;
+	approvalId?: string;
+	visible?: boolean;
 	onNewTask: () => void;
 	pluginsActive: boolean;
 	onOpenGlobalSearch: () => void;
@@ -80,7 +94,7 @@ interface LeftPanelProps {
 	/** `leftpanel.sessions` 槽位的最终条目（host 内置 + 插件贡献，由 App 算好）。
 	 *  不传/空数组 = 不画，会话行 DOM 与旧版一字不差。 */
 	uiLeftSessions?: UiSlotEntry[];
-	/** `leftpanel.nav` 槽位的最终条目（由 App 算好）：插在「新建任务」「插件」下面的插件
+	/** `leftpanel.nav` 槽位的最终条目（由 App 算好）：插在「新建任务」下面的插件
 	 *  导航（如「记忆」）。不传/空数组 = 一个都不画，左栏 DOM 与旧版一字不差。 */
 	uiLeftNav?: UiSlotEntry[];
 	/** 当前展开的对话区插件主面板（slot main.panel）的插件 id——用来给对应导航项加 active。 */
@@ -115,6 +129,17 @@ function isEditableTarget(el: EventTarget | null): boolean {
 const LS_EXPANDED_PROJECTS = "ccui:lp-expanded-projects";
 const LS_PINNED_EXPANDED = "ccui:lp-pinned-expanded";
 const DEFAULT_VISIBLE_SESSIONS = 5;
+const TAB_POSITION = "ccui:lp-position";
+
+function readPosition() {
+	try {
+		const saved = JSON.parse(sessionStorage.getItem(TAB_POSITION) ?? "null");
+		if (saved && Array.isArray(saved.expanded) && Number.isFinite(saved.top) && Number.isFinite(saved.pinned)) {
+			return saved as { file: string | null; top: number; pinned: number; expanded: string[]; allPins: boolean };
+		}
+	} catch {}
+	return null;
+}
 
 function loadExpandedProjects(currentCwd: string): Set<string> {
 	try {
@@ -140,6 +165,12 @@ export const LeftPanel = memo(function LeftPanel({
 	collapsible,
 	onToggleCollapse,
 	onOpenPlugins,
+	onOpenHistory,
+	onOpenSettings,
+	onReturnToChat,
+	settingsActive,
+	approvalId,
+	visible = true,
 	onNewTask,
 	pluginsActive,
 	onOpenGlobalSearch,
@@ -175,8 +206,50 @@ export const LeftPanel = memo(function LeftPanel({
 	} | null>(null);
 	const [renaming, setRenaming] = useState<string | null>(null);
 	const [renameDraft, setRenameDraft] = useState("");
+	/** 归档撤销提示：归档立即生效，5 秒内可撤销（恢复原会话与置顶状态）。 */
+	const [archiveUndo, setArchiveUndo] = useState<{ path: string; name: string; pinned: boolean } | null>(null);
+	const undoTimerRef = useRef<number | null>(null);
+	const clearUndoTimer = useCallback(() => {
+		if (undoTimerRef.current !== null) {
+			window.clearTimeout(undoTimerRef.current);
+			undoTimerRef.current = null;
+		}
+	}, []);
+	useEffect(() => clearUndoTimer, [clearUndoTimer]);
+	const archiveSessionWithUndo = useCallback(
+		(path: string, name: string, pinned: boolean) => {
+			panelSend({ type: "archive_session", path, archived: true });
+			setArchiveUndo({ path, name, pinned });
+			clearUndoTimer();
+			undoTimerRef.current = window.setTimeout(() => {
+				undoTimerRef.current = null;
+				setArchiveUndo(null);
+			}, 5000);
+		},
+		[panelSend, clearUndoTimer],
+	);
+	const undoArchive = useCallback(() => {
+		if (archiveUndo) {
+			panelSend({ type: "archive_session", path: archiveUndo.path, archived: false });
+			// 归档时服务端会自动取消置顶，撤销时按归档前的状态补回。
+			if (archiveUndo.pinned) panelSend({ type: "pin_session", path: archiveUndo.path, pinned: true });
+		}
+		setArchiveUndo(null);
+		clearUndoTimer();
+	}, [archiveUndo, panelSend, clearUndoTimer]);
 	const [expandedProjects, setExpandedProjects] = useState<Set<string>>(() => loadExpandedProjects(currentCwd));
-	const [showAllProjectSessions, setShowAllProjectSessions] = useState<Set<string>>(() => new Set());
+	const [initial] = useState(readPosition);
+	const [showAllProjectSessions, setShowAllProjectSessions] = useState(() => new Set(initial?.expanded));
+	const [allPins, setAllPins] = useState(initial?.allPins ?? false);
+	const projectList = useRef<HTMLDivElement>(null);
+	const pinList = useRef<HTMLDivElement>(null);
+	const selectedRow = useRef<HTMLButtonElement>(null);
+	const currentPinned = !!currentFile && pinnedSessions.some((s) => s.path === currentFile);
+	const live = useMemo(() => {
+		const byFile = new Map<string, ConversationSummary>();
+		for (const c of conversations) if (c.sessionFile) byFile.set(c.sessionFile, c);
+		return byFile;
+	}, [conversations]);
 	const [pinnedExpanded, setPinnedExpanded] = useState(() => {
 		try {
 			return localStorage.getItem(LS_PINNED_EXPANDED) !== "0";
@@ -184,8 +257,10 @@ export const LeftPanel = memo(function LeftPanel({
 			return true;
 		}
 	});
-	const previousCwdRef = useRef(currentCwd);
+	const located = useRef<string | null>(null);
+	const restored = useRef(false);
 	const requestedProjectSessionsRef = useRef(new Set<string>());
+	const requestedSelection = useRef<string | null>(null);
 	/** 会话右键菜单（`contextmenu.session` 槽位）：见下面的 showSessionMenu / openSessionMenu /
 	 *  dispatchHostSessionEntry。宿主自己的两条（关闭已结束子代理 / 强行关闭对话）也在这个槽位里，
 	 *  与插件贡献的条目同排 —— 插件条目由 App 分发给插件，host 条目由本组件分派。 */
@@ -345,22 +420,20 @@ export const LeftPanel = memo(function LeftPanel({
 				}
 				return;
 			}
-			if (entry.id === "host:conv-delete" || entry.id === "host:conv-archive") {
+			if (entry.id === "host:conv-archive") {
 				if (target.kind !== "history" || !target.id) return;
-				const archiving = entry.id === "host:conv-archive";
+				// 归档不弹确认：立即生效 + 5 秒撤销提示（防误触且不打断操作）。
+				archiveSessionWithUndo(target.id, target.label || target.id, !!target.pinned);
+				return;
+			}
+			if (entry.id === "host:conv-delete") {
+				if (target.kind !== "history" || !target.id) return;
 				setPendingConfirm({
-					title: archiving ? t("archiveSession") : t("deleteSessionTitle"),
-					body: archiving
-						? t("archiveSessionConfirm", { name: target.label || target.id })
-						: t("deleteSessionConfirmBody", { name: target.label || target.id }),
-					confirmLabel: archiving ? t("archiveSession") : t("delete"),
-					danger: !archiving,
-					action: () =>
-						panelSend(
-							archiving
-								? { type: "archive_session", path: target.id, archived: true }
-								: { type: "delete_session", path: target.id },
-						),
+					title: t("deleteSessionTitle"),
+					body: t("deleteSessionConfirmBody", { name: target.label || target.id }),
+					confirmLabel: t("delete"),
+					danger: true,
+					action: () => panelSend({ type: "delete_session", path: target.id }),
 				});
 				return;
 			}
@@ -421,14 +494,16 @@ export const LeftPanel = memo(function LeftPanel({
 					const sess =
 						Object.values(projectSessions)
 							.flat()
-							.find((s) => s.path === target.id) ?? sessions.find((s) => s.path === target.id);
+							.find((s) => s.path === target.id) ??
+						sessions.find((s) => s.path === target.id) ??
+						pinnedSessions.find((s) => s.path === target.id);
 					setRenameDraft(sess ? displayName(sess) : (target.label ?? ""));
 					setRenaming(target.id);
 				}
 				return;
 			}
 		},
-		[panelSend, showSessionMenu, conversations, sessions, projectSessions],
+		[panelSend, showSessionMenu, conversations, sessions, projectSessions, pinnedSessions, archiveSessionWithUndo],
 	);
 	// 每次渲染把最新闭包挂给菜单用的那个 ref（同 App 的 chatRefForPlugins / ContextMenu 的
 	// activateRef：挂在 render 上的 ref，不是副作用）。
@@ -520,12 +595,53 @@ export const LeftPanel = memo(function LeftPanel({
 		} catch {}
 	}, [expandedProjects]);
 
+	// Reveal only on navigation. Later refreshes respect manual collapse and scroll.
+	useLayoutEffect(() => {
+		if (currentPinned) {
+			setPinnedExpanded(true);
+			return;
+		}
+		if (currentCwd) setExpandedProjects((prev) => (prev.has(currentCwd) ? prev : new Set(prev).add(currentCwd)));
+	}, [currentCwd, currentFile, currentPinned]);
 	useEffect(() => {
-		if (previousCwdRef.current === currentCwd) return;
-		previousCwdRef.current = currentCwd;
-		if (!currentCwd) return;
-		setExpandedProjects((prev) => new Set(prev).add(currentCwd));
-	}, [currentCwd]);
+		const save = () => {
+			try {
+				sessionStorage.setItem(
+					TAB_POSITION,
+					JSON.stringify({
+						file: currentFile,
+						top: projectList.current?.scrollTop ?? 0,
+						pinned: pinList.current?.scrollTop ?? 0,
+						expanded: [...showAllProjectSessions],
+						allPins,
+					}),
+				);
+			} catch {}
+		};
+		window.addEventListener("pagehide", save);
+		return () => window.removeEventListener("pagehide", save);
+	}, [currentFile, showAllProjectSessions, allPins]);
+	useLayoutEffect(() => {
+		if (!visible || !ready || !projects.length) return;
+		const key = currentFile ? (currentPinned ? "pin:" : "project:") + currentFile : null;
+		if (!restored.current && initial && initial.file === currentFile) {
+			if (projects.some((p) => expandedProjects.has(p.path) && !projectSessions[p.path])) return;
+			if (currentFile && !selectedRow.current) return;
+			if (projectList.current) projectList.current.scrollTop = initial.top;
+			if (pinList.current) pinList.current.scrollTop = initial.pinned;
+			restored.current = true;
+			located.current = key;
+			return;
+		}
+		if (!key) {
+			located.current = null;
+			return;
+		}
+		if (!selectedRow.current || located.current === key) return;
+		restored.current = true;
+		located.current = key;
+		selectedRow.current.scrollIntoView?.({ block: "nearest" });
+	});
 
 	useEffect(() => {
 		if (!active || !ready || status !== "open") return;
@@ -543,9 +659,20 @@ export const LeftPanel = memo(function LeftPanel({
 		for (const path of expandedProjects) {
 			if (requestedProjectSessionsRef.current.has(path)) continue;
 			requestedProjectSessionsRef.current.add(path);
+			if (path === currentCwd) requestedSelection.current = currentFile;
 			panelSend({ type: "list_project_sessions", path });
 		}
-	}, [active, ready, status, expandedProjects, panelSend]);
+	}, [active, ready, status, expandedProjects, panelSend, currentCwd, currentFile]);
+
+	// 同项目搜索命中旧会话时 cwd 不变，原有订阅不会自动刷新。
+	// 每次选择只补查一次，归档会话不在结果中也不会重复请求。
+	const currentHistory = projectSessions[currentCwd];
+	useEffect(() => {
+		if (!active || !ready || status !== "open" || requestedSelection.current === currentFile) return;
+		requestedSelection.current = currentFile;
+		if (!currentFile || currentPinned || !currentHistory || currentHistory.some((s) => s.path === currentFile)) return;
+		panelSend({ type: "list_project_sessions", path: currentCwd });
+	}, [currentFile, currentCwd, currentPinned, currentHistory, active, ready, status, panelSend]);
 
 	const togglePinned = () => {
 		setPinnedExpanded((prev) => {
@@ -580,8 +707,9 @@ export const LeftPanel = memo(function LeftPanel({
 		toggleProject(path);
 	};
 
+	/** 手动命名（s.name）原样展示；自动标题（首条消息）走本地规则清洗，零额外调用。 */
 	const displayName = (s: SessionSummary): string => {
-		const title = s.name || s.firstMessage.trim();
+		const title = s.name || cleanSessionTitle(s.firstMessage);
 		return title.length > 0 ? title : t("emptyChat");
 	};
 
@@ -609,27 +737,42 @@ export const LeftPanel = memo(function LeftPanel({
 				});
 			}}
 		>
-			{icon ?? <FiTrash2 />}
+			{icon ?? <LuTrash2 />}
 		</button>
 	);
 
+	const statusLabels = {
+		running: t("streaming"),
+		failed: t("planBoardFailed"),
+		unread: t("sessionUnread"),
+		waiting: t("waitingQuestionBadge"),
+		approval: t("toolApprovalTitle"),
+	};
 	const renderSessionRow = (s: SessionSummary) => {
 		const active = currentFile === s.path;
+		const name = displayName(s);
+		const pinned = !!s.pinned;
+		const c = live.get(s.path);
+		const waiting = c?.hasQuestion || (c && c.id === approvalId);
+		const state = waiting ? "waiting" : c?.isStreaming ? "running" : c?.error ? "failed" : c?.sessionActivity;
+		const time = formatRelativeTime(s.modified, now, locale === "zh" ? "zh" : "en");
+		const label = state ? statusLabels[state === "waiting" && !c?.hasQuestion ? "approval" : state] : time;
 		return (
 			<div
 				className="lp-row lp-tree-session-row"
 				key={s.path}
-				onContextMenu={(e) =>
-					openSessionMenu(e, { id: s.path, kind: "history", label: displayName(s), pinned: s.pinned })
-				}
+				onContextMenu={(e) => openSessionMenu(e, { id: s.path, kind: "history", label: name, pinned: s.pinned })}
 			>
 				<button
 					type="button"
 					className={`session-item ${active ? "active" : ""}`}
-					title={s.path}
+					ref={active ? selectedRow : undefined}
+					aria-current={active ? "page" : undefined}
+					title={state ? name + "\n" + label : name}
 					onClick={() => {
 						if (renaming) return;
-						if (!active) panelSend({ type: "switch_session", path: s.path });
+						if (active) onReturnToChat?.();
+						else panelSend({ type: "switch_session", path: s.path });
 					}}
 				>
 					<span className="session-info">
@@ -644,8 +787,8 @@ export const LeftPanel = memo(function LeftPanel({
 								onKeyDown={(e) => {
 									e.stopPropagation();
 									if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-										const name = renameDraft.trim();
-										if (name) panelSend({ type: "rename_session", path: s.path, name });
+										const next = renameDraft.trim();
+										if (next) panelSend({ type: "rename_session", path: s.path, name: next });
 										setRenaming(null);
 									} else if (e.key === "Escape") {
 										setRenaming(null);
@@ -654,26 +797,71 @@ export const LeftPanel = memo(function LeftPanel({
 								onBlur={() => setRenaming(null)}
 							/>
 						) : (
-							<span className="session-title">{displayName(s)}</span>
+							<span className="session-title">{name}</span>
 						)}
 					</span>
-					<span className="session-time">{formatRelativeTime(s.modified, now, locale === "zh" ? "zh" : "en")}</span>
+					<span className="session-meta" title={label}>
+						{state ? (
+							<span role="img" aria-label={label} className={`lp-status ${state}`}>
+								{state === "waiting" ? <LuCirclePause /> : state === "failed" ? <LuCircleAlert /> : null}
+							</span>
+						) : (
+							<>
+								<span className="session-time">{time}</span>
+								<span className="lp-time-short">{formatRelativeTime(s.modified, now, "short")}</span>
+							</>
+						)}
+					</span>
 				</button>
-				<button
-					type="button"
-					className="lp-del lp-rename"
-					title={t("renameSession")}
-					onClick={(e) => {
-						e.stopPropagation();
-						setPendingConfirm(null);
-						setRenameDraft(displayName(s));
-						setRenaming(s.path);
-					}}
-				>
-					<FiEdit2 />
-				</button>
+				<span className="lp-session-actions">
+					<button
+						type="button"
+						className="lp-session-action lp-pin"
+						title={pinned ? t("unpinSession") : t("pinSession")}
+						aria-label={pinned ? t("unpinSession") : t("pinSession")}
+						aria-pressed={pinned}
+						onClick={(e) => {
+							e.stopPropagation();
+							panelSend({ type: "pin_session", path: s.path, pinned: !pinned });
+						}}
+					>
+						{pinned ? <LuPinOff /> : <LuPin />}
+					</button>
+					<button
+						type="button"
+						className="lp-session-action lp-archive"
+						title={t("archiveSession")}
+						aria-label={t("archiveSession")}
+						onClick={(e) => {
+							e.stopPropagation();
+							archiveSessionWithUndo(s.path, name, pinned);
+						}}
+					>
+						<LuArchive />
+					</button>
+				</span>
 				{renderLeftSessions()}
 			</div>
+		);
+	};
+
+	// Keep the active row in the five-row preview, in chronological order.
+	const renderList = (rows: SessionSummary[], all: boolean, toggle: () => void) => {
+		const extra = rows.length - DEFAULT_VISIBLE_SESSIONS;
+		if (extra <= 0) return rows.map(renderSessionRow);
+		const shown = all ? rows : rows.slice(0, DEFAULT_VISIBLE_SESSIONS);
+		if (!all && currentFile && !shown.some((s) => s.path === currentFile)) {
+			const current = rows.find((s) => s.path === currentFile);
+			if (current) shown[shown.length - 1] = current;
+		}
+		return (
+			<>
+				{shown.map(renderSessionRow)}
+				<button type="button" className={all ? "lp-tree-less" : "lp-tree-more"} aria-expanded={all} onClick={toggle}>
+					{all ? <LuChevronUp /> : <LuChevronDown />}
+					<span>{all ? t("collapseMsg") : t("showMoreSessions", { n: extra })}</span>
+				</button>
+			</>
 		);
 	};
 
@@ -690,7 +878,7 @@ export const LeftPanel = memo(function LeftPanel({
 							aria-label={t("collapsePanel")}
 							onClick={onToggleCollapse}
 						>
-							<FiSidebar />
+							<LuPanelLeft />
 						</button>
 					)}
 					<button
@@ -700,11 +888,11 @@ export const LeftPanel = memo(function LeftPanel({
 						aria-label={t("searchGlobal")}
 						onClick={onOpenGlobalSearch}
 					>
-						<FiSearch />
+						<LuSearch />
 					</button>
 				</div>
 			</div>
-			<nav className="lp-primary-nav" aria-label={t("pluginEntry")}>
+			<nav className="lp-primary-nav" aria-label={t("newTask")}>
 				<button
 					type="button"
 					className="lp-primary-action"
@@ -713,35 +901,31 @@ export const LeftPanel = memo(function LeftPanel({
 						focusComposer();
 					}}
 				>
-					<FiPlus />
+					<LuSquarePen />
 					<span>{t("newTask")}</span>
 				</button>
-				<button
-					type="button"
-					className={`lp-primary-action${pluginsActive ? " active" : ""}`}
-					aria-pressed={pluginsActive}
-					onClick={onOpenPlugins}
-				>
-					<FiPackage />
-					<span>{t("pluginEntry")}</span>
-				</button>
-				{(uiLeftNav ?? []).map((entry) => {
-					const active = !!activeMainPanel && entry.source === `plugin:${activeMainPanel}`;
-					return (
-						<button
-							key={entry.id}
-							type="button"
-							className={`lp-primary-action${active ? " active" : ""}`}
-							aria-pressed={active}
-							title={entry.hint ?? entry.label}
-							data-slot-item={entry.id}
-							onClick={() => onUiAction?.(entry)}
-						>
-							<PluginIcon icon={entry.icon} iconSvg={entry.iconSvg} className="lp-primary-svg" />
-							<span>{entry.label}</span>
-						</button>
-					);
-				})}
+
+				{!!uiLeftNav?.length && (
+					<div className="lp-plugin-nav">
+						{uiLeftNav.map((entry) => {
+							const active = !!activeMainPanel && entry.source === `plugin:${activeMainPanel}`;
+							return (
+								<button
+									key={entry.id}
+									type="button"
+									className={`lp-primary-action${active ? " active" : ""}`}
+									aria-pressed={active}
+									title={entry.hint ?? entry.label}
+									data-slot-item={entry.id}
+									onClick={() => onUiAction?.(entry)}
+								>
+									<PluginIcon icon={entry.icon} iconSvg={entry.iconSvg} className="lp-primary-svg" />
+									<span>{entry.label}</span>
+								</button>
+							);
+						})}
+					</div>
+				)}
 			</nav>
 			{pinnedSessions.length > 0 && (
 				<div className="lp-section pinned-sessions-section">
@@ -752,10 +936,12 @@ export const LeftPanel = memo(function LeftPanel({
 						onClick={togglePinned}
 					>
 						<span className="lp-section-title">{t("pinnedSessions")}</span>
-						{pinnedExpanded ? <FiChevronDown /> : <FiChevronRight />}
+						{pinnedExpanded ? <LuChevronDown /> : <LuChevronRight />}
 					</button>
 					{pinnedExpanded && (
-						<div className="lp-tree-children pinned-sessions-list">{pinnedSessions.map(renderSessionRow)}</div>
+						<div ref={pinList} className="lp-tree-children pinned-sessions-list">
+							{renderList(pinnedSessions, allPins, () => setAllPins((v) => !v))}
+						</div>
 					)}
 				</div>
 			)}
@@ -772,11 +958,11 @@ export const LeftPanel = memo(function LeftPanel({
 							aria-label={t("manageProjects")}
 							onClick={() => setProjectPickerOpen(true)}
 						>
-							<FiFolderPlus />
+							<LuFolderPlus />
 						</button>
 					</div>
 				</div>
-				<div className="lp-section-body project-tree-scroll" role="tree" aria-label={t("projects")}>
+				<div ref={projectList} className="lp-section-body project-tree-scroll" role="tree" aria-label={t("projects")}>
 					{projects.length === 0 && <div className="panel-empty">{t("noHistory")}</div>}
 					{projects.map((p) => {
 						const activeProject = currentCwd === p.path;
@@ -795,7 +981,7 @@ export const LeftPanel = memo(function LeftPanel({
 										aria-expanded={expanded}
 										onClick={() => openProject(p.path)}
 									>
-										<FiFolder className="project-icon" />
+										<LuFolder className="project-icon" />
 										<span className="project-info">
 											<span className="project-name">{projectName(p.path)}</span>
 										</span>
@@ -808,7 +994,7 @@ export const LeftPanel = memo(function LeftPanel({
 												toggleProject(p.path);
 											}}
 										>
-											{expanded ? <FiChevronDown /> : <FiChevronRight />}
+											{expanded ? <LuChevronDown /> : <LuChevronRight />}
 										</span>
 									</button>
 									{activeProject && (
@@ -823,7 +1009,7 @@ export const LeftPanel = memo(function LeftPanel({
 												focusComposer();
 											}}
 										>
-											<FiPlus />
+											<LuPlus />
 										</button>
 									)}
 									{delButton(`proj:${p.path}`, t("deleteProject"), t("deleteProjectConfirm"), () =>
@@ -837,25 +1023,14 @@ export const LeftPanel = memo(function LeftPanel({
 										) : projectHistory.length === 0 ? (
 											<div className="panel-empty lp-tree-empty">{t("noHistory")}</div>
 										) : (
-											<>
-												{(showAllSessions ? projectHistory : projectHistory.slice(0, DEFAULT_VISIBLE_SESSIONS)).map(
-													renderSessionRow,
-												)}
-												{!showAllSessions && projectHistory.length > DEFAULT_VISIBLE_SESSIONS && (
-													<button
-														type="button"
-														className="lp-tree-more"
-														onClick={() => setShowAllProjectSessions((prev) => new Set(prev).add(p.path))}
-													>
-														<FiChevronDown />
-														<span>
-															{t("showMoreSessions", {
-																n: projectHistory.length - DEFAULT_VISIBLE_SESSIONS,
-															})}
-														</span>
-													</button>
-												)}
-											</>
+											renderList(projectHistory, showAllSessions, () =>
+												setShowAllProjectSessions((prev) => {
+													const next = new Set(prev);
+													if (showAllSessions) next.delete(p.path);
+													else next.add(p.path);
+													return next;
+												}),
+											)
 										)}
 									</div>
 								)}
@@ -864,6 +1039,30 @@ export const LeftPanel = memo(function LeftPanel({
 					})}
 				</div>
 			</div>
+			<nav className="lp-footer" aria-label={t("settings")}>
+				<button
+					type="button"
+					title={t("settings")}
+					aria-label={t("settings")}
+					aria-pressed={settingsActive}
+					onClick={onOpenSettings}
+				>
+					<LuSettings />
+					<span>{t("settings")}</span>
+				</button>
+				<button
+					type="button"
+					title={t("pluginEntry")}
+					aria-label={t("pluginEntry")}
+					aria-pressed={pluginsActive}
+					onClick={onOpenPlugins}
+				>
+					<LuPuzzle />
+				</button>
+				<button type="button" title={t("archivedHistory")} aria-label={t("archivedHistory")} onClick={onOpenHistory}>
+					<LuArchive />
+				</button>
+			</nav>
 			<ProjectPicker
 				open={projectPickerOpen}
 				currentCwd={currentCwd}
@@ -873,6 +1072,14 @@ export const LeftPanel = memo(function LeftPanel({
 				onSelectDirectory={(path) => panelSend({ type: "set_cwd", path })}
 				onCreateProject={(path) => panelSend({ type: "make_dir", path, setAsCwd: true })}
 			/>
+			{archiveUndo && (
+				<div className="lp-undo-toast" role="status">
+					<span className="lp-undo-toast-text">{t("sessionArchivedToast", { name: archiveUndo.name })}</span>
+					<button type="button" className="lp-undo-toast-btn" onClick={undoArchive}>
+						{t("undoAction")}
+					</button>
+				</div>
+			)}
 			{pendingConfirm && (
 				<ConfirmDialog
 					title={pendingConfirm.title}

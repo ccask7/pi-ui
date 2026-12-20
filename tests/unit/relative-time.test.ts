@@ -4,6 +4,15 @@ import { formatRelativeTime } from "../../web/src/relative-time.js";
 describe("formatRelativeTime", () => {
 	const NOW = 1_000_000_000_000;
 
+	it("紧凑时间按分钟、小时、天切换", () => {
+		expect([0, 5, 120, 4320].map((m) => formatRelativeTime(NOW - m * 60000, NOW, "short"))).toEqual([
+			"<1m",
+			"5m",
+			"2h",
+			"3d",
+		]);
+	});
+
 	it("1 分钟内 → 刚刚 / just now", () => {
 		expect(formatRelativeTime(NOW - 30_000, NOW, "zh")).toBe("刚刚");
 		expect(formatRelativeTime(NOW - 30_000, NOW, "en")).toBe("just now");
