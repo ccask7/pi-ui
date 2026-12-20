@@ -4419,10 +4419,12 @@ export class ClientSession {
 			} catch {
 				/* ignore */
 			}
+			const rawQuery = String(query ?? "");
 			const snapshot: PluginRequestSnapshot = {
 				conversationId: conv.id,
 				runId: this.convRunIds.get(conv.id),
-				query: truncRun(String(query ?? ""), 2000),
+				query: truncRun(rawQuery, 2000),
+				...(rawQuery.length > 2000 ? { queryTruncated: true } : {}),
 				cwd: conv.cwd,
 				projectId: this.projectKeyOf(conv.cwd),
 				temporary: !!conv.isEphemeral,

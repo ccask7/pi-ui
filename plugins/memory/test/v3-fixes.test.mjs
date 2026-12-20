@@ -71,7 +71,16 @@ function makeHost(dir, settings = {}) {
 			handlers.convChanged.push(h);
 			return () => {};
 		},
-		getToolBinding: () => null,
+		getToolBinding: () => {
+			const meta = convMeta.get(activeConv) ?? { cwd: "D:/proj/A", temporary: false, subagent: false };
+			return {
+				conversationId: activeConv,
+				cwd: meta.cwd,
+				projectId: projectKey(meta.cwd),
+				temporary: meta.temporary === true,
+				subagent: meta.subagent === true,
+			};
+		},
 		getConversationBinding: (conversationId, clientId) => {
 			let id = String(conversationId || "");
 			if (!id && clientId) {
@@ -157,7 +166,8 @@ async function openNew(dir, settings = {}) {
 		return runId;
 	};
 	const endRun = (conv, runId) => h.handlers.runEvent[0]({ type: "run_end", conversationId: conv, runId });
-	const call = async (name, params) => h.tools.get(name).execute("call-1", params);
+	let callSeq = 0;
+	const call = async (name, params) => h.tools.get(name).execute(`call-${++callSeq}`, params);
 	return { ...h, dir, op, store, snap, run, endRun, call };
 }
 
@@ -166,8 +176,11 @@ async function open(settings) {
 	const h = makeHost(dir, settings);
 	await plugin.activate(h.host);
 	h.handlers.cwd.forEach((fn) => fn("D:/proj/A"));
-	const call = async (name, params, toolCallId = "call-1", binding = undefined) =>
-		h.tools.get(name).execute(toolCallId, params, undefined, undefined, binding);
+	let callSeq = 0;
+	const call = async (name, params, toolCallId = null, binding = undefined) => {
+		const tid = toolCallId ?? `call-${++callSeq}`;
+		return h.tools.get(name).execute(tid, params, undefined, undefined, binding);
+	};
 	const op = (body) =>
 		new Promise((resolve) => {
 			h.routes.get("POST /op")({ body }, { json: (d) => resolve(d), status: () => ({ json: (d) => resolve(d) }) });
@@ -781,8 +794,8 @@ describe("第四轮审查修复", () => {
 		await wait();
 		const tempRec = p.store().records.find((r) => /蓝色导航/.test(r.content));
 		if (tempRec) {
-			assert.notEqual(tempRec.computedStatus, "active", "带「后面再定」的暂定内容必须等待确认或限定当前任务");
-			assert.equal(tempRec.scope === "task" || tempRec.quarantined === true, true);
+			assert.equal(["tentative", "experiment"].includes(tempRec.nature), true, "带「后面再定」的暂定内容不得成为正式规范");
+			assert.equal(C.isRecommendableNature(tempRec.nature), false);
 		}
 		p.setConv("c2", { cwd: "D:/proj/A" });
 		assert.equal(p.snap("c2", "蓝色导航 暂时", "r2"), null, "新对话不得自动召回临时想法");
@@ -799,7 +812,7 @@ describe("第四轮审查修复", () => {
 		p2.setConv("c2", { cwd: "D:/proj/A" });
 		assert.equal(p2.snap("c2", "绿色导航 暂时", "r3"), null, "主题相同的项目新对话不得召回任务级临时规范");
 
-		// 只是测试 / 后续可能会改：待确认，不生效
+		// 只是测试 / 后续可能会改：试验/待定，不参与长期推荐
 		for (const text of ["记住，这只是测试方案。", "记住，后续可能会改。"]) {
 			const px = await open();
 			const rid = px.run("c1", text);
@@ -807,7 +820,8 @@ describe("第四轮审查修复", () => {
 			await wait();
 			const rec = px.store().records[0];
 			assert.ok(rec);
-			assert.equal(rec.quarantined, true, `「${text}」应进入待确认`);
+			assert.equal(["tentative", "experiment"].includes(rec.nature), true, `「${text}」应为试验/待定`);
+			assert.equal(C.isRecommendableNature(rec.nature), false);
 			assert.equal(px.snap("c1", text, "r2"), null);
 		}
 

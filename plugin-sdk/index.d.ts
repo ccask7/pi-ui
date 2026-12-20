@@ -161,6 +161,7 @@ export interface PluginRequestSnapshot {
 	conversationId: string;
 	runId?: string;
 	query: string;
+	queryTruncated?: boolean;
 	cwd: string;
 	projectId: string;
 	sessionFile?: string;

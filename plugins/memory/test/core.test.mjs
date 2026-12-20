@@ -61,12 +61,14 @@ describe("V3 复核与状态", () => {
 	const DAY = C.DAY_MS;
 	const base = { type: "fact", content: "端口 8788", createdAt: 1000, updatedAt: 1000 };
 
-	it("环境/端口事实 7 天复核，方法/坑/决定 30 天，偏好/约定默认持续", () => {
-		assert.equal(C.reviewDaysOf({ ...base, type: "fact" }), 7);
-		assert.equal(C.reviewDaysOf({ ...base, type: "pitfall" }), 30);
-		assert.equal(C.reviewDaysOf({ ...base, type: "decision" }), 30);
-		assert.equal(C.reviewDaysOf({ ...base, type: "preference" }), 0);
-		assert.equal(C.reviewDaysOf({ ...base, type: "convention" }), 0);
+	it("环境事实 7 天，方法/坑/决定/未分类 30 天，明确约束/偏好/术语持续", () => {
+		assert.equal(C.reviewDaysOf({ ...base, type: "fact", content: "端口 8788" }), 7);
+		assert.equal(C.reviewDaysOf({ ...base, type: "pitfall", content: "用 Redis 缓存方案解决性能问题" }), 30);
+		assert.equal(C.reviewDaysOf({ ...base, type: "decision", content: "决定采用蓝桥架构部署" }), 30);
+		assert.equal(C.reviewDaysOf({ ...base, type: "preference", content: "喜欢简洁回答" }), 0);
+		assert.equal(C.reviewDaysOf({ ...base, type: "convention", content: "提交前必须先跑测试" }), 0);
+		// 无法分类的旧约定不再默认永久
+		assert.equal(C.reviewDaysOf({ ...base, type: "convention", content: "随便一条未分类内容" }), 30);
 	});
 
 	it("到达复核时间后退出默认推荐，但可追溯；最近使用不延后复核日期", () => {

@@ -113,6 +113,13 @@ function fmtTime(ms) {
 	return C.formatDate(t);
 }
 
+function natureBadge(rec) {
+	const nature = rec.nature || C.natureOf(rec);
+	const label = C.NATURE_LABEL[nature] ?? nature;
+	const cls = nature === "experiment" || nature === "tentative" ? "warn" : "";
+	return `<span class="mem-badge ${cls}">${esc(label)}</span>`;
+}
+
 function statusBadge(rec) {
 	const st = rec.computedStatus ?? C.statusOf(rec);
 	const map = { pending: "待确认", needs_review: "待复核", disabled: "已停用", superseded: "已替代", archived: "已归档", expired: "已失效", active: "有效" };
@@ -492,6 +499,7 @@ const view = {
 				<details class="mem-overview" open>
 					<summary>概览：有效 ${activeCount} 条 · 个人 ${personal} · 项目 ${project}</summary>
 					<div class="mem-muted" style="margin-top:6px">${esc(providedLine)}</div>
+					${d.runMode?.mode ? `<div class="mem-muted">本轮模式：${esc(C.MODE_LABEL[d.runMode.mode] ?? d.runMode.mode)}（${d.runMode.pending ? "下一轮生效" : "仅当前轮生效"}；放宽权限从下一轮恢复）</div>` : ""}
 					${latest?.items?.length ? `<div class="mem-muted" style="margin-top:4px">${latest.items.map((it) => `[${esc(it.id)}] ${esc(it.content)}（${esc(it.reason)}）`).join("<br/>")}</div>` : ""}
 				</details>
 			`;
@@ -501,6 +509,7 @@ const view = {
 			const st = r.computedStatus ?? C.statusOf(r);
 			const badges = [];
 			badges.push(scopeLabel(r));
+			badges.push(C.NATURE_LABEL[r.nature || C.natureOf(r)] ?? r.type);
 			badges.push(C.TYPE_LABEL[r.type] ?? r.type);
 			if (r.pinned) badges.push('<span class="mem-badge star">星标</span>');
 			if (st !== "active") badges.push(statusBadge(r));
@@ -520,14 +529,16 @@ const view = {
 			return `
 				${state.narrow ? `<div class="mem-actions"><button class="mem-btn" data-op="back">← 返回列表</button></div>` : ""}
 				<div class="mem-row-meta" style="margin-bottom:4px">
-					${statusBadge(r)} <span class="mem-badge">${esc(scopeLabel(r))}</span> <span class="mem-badge">${esc(C.TYPE_LABEL[r.type] ?? r.type)}</span>
+					${statusBadge(r)} ${natureBadge(r)} <span class="mem-badge">${esc(scopeLabel(r))}</span> <span class="mem-badge">${esc(C.TYPE_LABEL[r.type] ?? r.type)}</span>
 					${r.pinned ? '<span class="mem-badge star">星标</span>' : ""} <span class="mem-badge">v${r.version ?? 1}</span>
 					${r.quarantined ? '<span class="mem-badge warn">待确认</span>' : ""}
 				</div>
 				<h3>${esc(r.content)}</h3>
 				<div class="mem-kv">
 					<b>范围</b><span>${esc(scopeLabel(r))}${r.scope === "task" && r.taskId ? ` · 任务 ${esc(r.taskId)}` : r.scopeKey ? ` · ${esc(r.scopeKey)}` : ""}</span>
-					<b>核实时间</b><span>${r.verifiedUnknown ? "未核实（存量数据不把升级当天当核实日）" : fmtTime(r.lastVerifiedAt)} · ${esc(due)}</span>
+					<b>性质/生命周期</b><span>${esc(C.NATURE_LABEL[r.nature || C.natureOf(r)] ?? "")} · ${esc(r.lifetime === "run" ? "仅本轮" : r.lifetime === "task" ? "当前任务" : r.validUntil ? "指定截止" : "持续")} · 复核 ${esc(due)}</span>
+					<b>核实时间</b><span>${r.verifiedUnknown ? "未核实（存量数据不把升级当天当核实日）" : fmtTime(r.lastVerifiedAt)}</span>
+					${(r.nature === "experiment" || r.nature === "tentative") ? `<b>未生效原因</b><span>${r.nature === "experiment" ? "试验中：仅续接或追溯展示，不作为已选方案推荐" : "待定：不参与推荐，等待明确确认"}</span>` : ""}
 					${r.validUntil ? `<b>截止日期</b><span>${esc(fmtTime(r.validUntil))}（到期自动退出推荐）</span>` : ""}
 					${r.conditions ? `<b>适用条件</b><span>${esc(r.conditions)}</span>` : ""}
 					${r.rationale ? `<b>依据</b><span>${esc(r.rationale)}</span>` : ""}
@@ -539,9 +550,9 @@ const view = {
 				${r.excerpt ? `<div class="mem-quote">${esc(r.excerpt)}</div>` : ""}
 				${(r.tags ?? []).length || (r.topics ?? []).length ? `<div class="mem-row-meta">${(r.topics ?? []).map((t) => `<span class="mem-badge">#${esc(t)}</span>`).join(" ")} ${(r.tags ?? []).map((t) => `<span class="mem-badge">${esc(t)}</span>`).join(" ")}</div>` : ""}
 				<div class="mem-actions">
-					${st === "active" ? `<button class="mem-btn" data-op="verify" data-id="${esc(r.id)}">复核（更新核实时间）</button>` : ""}
+					${st === "active" ? `<button class="mem-btn" data-op="verify" data-id="${esc(r.id)}" data-version="${r.version ?? 1}">复核（更新核实时间）</button>` : ""}
 					${st !== "active" && st !== "pending" && st !== "superseded" ? `<button class="mem-btn" data-op="enable" data-id="${esc(r.id)}">恢复/启用</button>` : ""}
-					${st === "needs_review" ? `<button class="mem-btn primary" data-op="confirm" data-id="${esc(r.id)}">确认有效</button>` : ""}
+					${st === "needs_review" ? `<button class="mem-btn primary" data-op="confirm" data-id="${esc(r.id)}" data-version="${r.version ?? 1}">确认有效</button>` : ""}
 					<button class="mem-btn" data-op="edit" data-id="${esc(r.id)}">编辑</button>
 					<button class="mem-btn" data-op="toggle-star" data-id="${esc(r.id)}">${r.pinned ? "取消星标" : "星标"}</button>
 					${st !== "disabled" && st !== "archived" ? `<button class="mem-btn" data-op="disable" data-id="${esc(r.id)}">停用</button>` : ""}
@@ -606,13 +617,13 @@ const view = {
 					.map(
 						(r) => `
 					<div class="mem-card">
-						<h4>${statusBadge(r)} <span class="mem-badge">${esc(scopeLabel(r))}</span> <span class="mem-badge">${esc(C.TYPE_LABEL[r.type] ?? r.type)}</span> [${esc(r.id)}]</h4>
+						<h4>${statusBadge(r)} ${natureBadge(r)} <span class="mem-badge">${esc(scopeLabel(r))}</span> <span class="mem-badge">${esc(C.TYPE_LABEL[r.type] ?? r.type)}</span> [${esc(r.id)}]</h4>
 						<div class="mem-body">${esc(r.content)}</div>
 						<div class="mem-muted">触发原因：${esc(r.quarantineReason || (r.verifiedUnknown ? "存量数据缺少可靠核实时间" : "复核时间已到"))} · 核实 ${esc(fmtTime(r.lastVerifiedAt))}${r.reviewDueAt ? ` · 复核到期 ${esc(fmtTime(r.reviewDueAt))}` : ""}</div>
 						${r.excerpt ? `<div class="mem-quote">${esc(r.excerpt)}</div>` : ""}
 						<div class="mem-actions">
-							<button class="mem-btn primary" data-op="confirm" data-id="${esc(r.id)}">接受/确认</button>
-							<button class="mem-btn" data-op="verify" data-id="${esc(r.id)}">已重新核实</button>
+							<button class="mem-btn primary" data-op="confirm" data-id="${esc(r.id)}" data-version="${r.version ?? 1}">接受/确认</button>
+							<button class="mem-btn" data-op="verify" data-id="${esc(r.id)}" data-version="${r.version ?? 1}">已重新核实</button>
 							<button class="mem-btn" data-op="ignore-pending" data-id="${esc(r.id)}">忽略（移入回收站）</button>
 						</div>
 					</div>
@@ -891,8 +902,8 @@ const view = {
 			}
 			if (op === "housekeep") await runOp({ op: "housekeep" });
 			else if (op === "clean-backups") await runOp({ op: "clean-backups" });
-			else if (op === "verify") await runOp({ op: "verify", id });
-			else if (op === "confirm") await runOp({ op: "confirm", id });
+			else if (op === "verify") await runOp({ op: "verify", id, expectedVersion: Number(target?.getAttribute("data-version")) || undefined });
+			else if (op === "confirm") await runOp({ op: "confirm", id, expectedVersion: Number(target?.getAttribute("data-version")) || undefined });
 			else if (op === "enable") await runOp({ op: "enable", id });
 			else if (op === "disable" || op === "invalidate") await runOp({ op: "disable", id });
 			else if (op === "archive") await runOp({ op: "archive", id });

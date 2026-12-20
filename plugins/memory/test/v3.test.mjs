@@ -66,7 +66,18 @@ function makeV3Host(dir, settings = {}) {
 			handlers.convChanged.push(h);
 			return () => {};
 		},
-		getToolBinding: (toolCallId) => toolBindings.get(String(toolCallId)) ?? null,
+		getToolBinding: (toolCallId) => {
+			const fixed = toolBindings.get(String(toolCallId));
+			if (fixed) return fixed;
+			const meta = convMeta.get(activeConv) ?? { cwd: "D:/proj/A", temporary: false, subagent: false };
+			return {
+				conversationId: activeConv,
+				cwd: meta.cwd,
+				projectId: projectKey(meta.cwd),
+				temporary: meta.temporary === true,
+				subagent: meta.subagent === true,
+			};
+		},
 		getConversationBinding: (conversationId) => {
 			const id = String(conversationId || activeConv || "");
 			if (!id) return null;
@@ -123,9 +134,11 @@ async function openV3(settings) {
 	const h = makeV3Host(dir, settings);
 	const cleanup = await plugin.activate(h.host);
 	h.handlers.cwd.forEach((fn) => fn("D:/proj/A"));
-	const call = async (name, params, toolCallId = "call-1", binding = null) => {
+	let callSeq = 0;
+	const call = async (name, params, toolCallId = null, binding = null) => {
+		const tid = toolCallId ?? `call-${++callSeq}`;
 		const tool = h.tools.get(name);
-		return tool.execute(toolCallId, params, undefined, undefined, binding ?? h.host.getToolBinding(toolCallId));
+		return tool.execute(tid, params, undefined, undefined, binding ?? h.host.getToolBinding(tid));
 	};
 	const op = (body) =>
 		new Promise((resolve) => {
@@ -192,7 +205,7 @@ describe("V3 写入与防误记", () => {
 		await new Promise((r) => setTimeout(r, 30));
 		assert.equal(p.store().records.length, 1);
 		assert.match(p.store().records[0].content, /回答尽量简短/);
-		assert.equal(p.store().tasks.c1.exceptions.length, 1);
+		assert.equal((p.store().tasks.c1?.exceptions ?? []).length, 0, "本轮覆盖只存在于运行内存，不落任务记录");
 	});
 
 	it("A03 否定/引用不写；明确记住保留否定语义；限期截止", async () => {

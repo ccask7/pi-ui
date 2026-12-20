@@ -73,6 +73,114 @@ export const PREFERENCE_REVIEW_REMIND_DAYS = 90;
 /** 任务交接/建议默认时间参数。 */
 export const DAY_MS = 86_400_000;
 
+/** V3.1 内容性质：生命周期由 nature 决定（type 仅用于展示与兼容）。 */
+export const NATURES = [
+	"experiment",
+	"tentative",
+	"env_fact",
+	"method",
+	"decision",
+	"technical_fact",
+	"fact",
+	"constraint",
+	"preference",
+	"glossary",
+	"exception",
+	"unknown",
+];
+export const NATURE_LABEL = {
+	experiment: "试验",
+	tentative: "待定",
+	env_fact: "环境事实",
+	method: "技术方法",
+	decision: "架构决定",
+	technical_fact: "技术事实",
+	fact: "事实",
+	constraint: "明确约束",
+	preference: "稳定偏好",
+	glossary: "术语",
+	exception: "项目例外",
+	unknown: "未分类",
+};
+/** 各性质默认复核周期（天）；0 = 持续至撤销/截止；-1 = 无长期生效资格。 */
+export const REVIEW_DAYS_BY_NATURE = {
+	env_fact: 7,
+	method: 30,
+	decision: 30,
+	technical_fact: 30,
+	fact: 30,
+	constraint: 0,
+	preference: 0,
+	glossary: 0,
+	exception: 30,
+	unknown: 30,
+	experiment: -1,
+	tentative: -1,
+};
+export function isRecommendableNature(nature) {
+	return nature !== "experiment" && nature !== "tentative";
+}
+
+/** 根据正文与提示分类内容性质（本地规则，不调用模型）。 */
+export function classifyNature(text, opts = {}) {
+	const s = String(text ?? "");
+	const type = opts.type;
+	const env =
+		/(端口|版本号?|路径|目录|地址|环境|依赖版本|工具版本|服务地址|localhost|127\.0\.0\.1|:\d{2,5}\b|\b(?:node|python|pnpm|npm|redis|mysql|postgres|sqlite)\s*v?\d+(?:\.\d+)*)/i.test(
+			s,
+		);
+	if (/(简称|指的是|术语|别名|代号|黑话)/.test(s)) return "glossary";
+	if (/(偏好|喜欢|风格|语气|回答.*(用|要|保持|简洁|简短|详细)|尽量简短|简洁回答|用中文|用英文|所有项目回答)/.test(s)) {
+		return "preference";
+	}
+	if (env) return "env_fact";
+	if (
+		/(先试试|试试看|先试一下|先试试看|试验一下|试一下看看|实验一下|测试方案|试验方案|探索性|尝试一下|先试着)/.test(
+			s,
+		)
+	) {
+		return "experiment";
+	}
+	if (
+		/(暂时|暂定|临时|阶段性|待定|后面再定|回头再定|以后再定|以后再说|后续?(?:可能)?(?:会)?(?:改|调整|变化)|只是(?:一个)?(?:测试|假设|猜测|想法|草稿)|假设|猜测)/.test(
+			s,
+		)
+	) {
+		return "tentative";
+	}
+	if (/(必须|务必|一律|统一|禁止|不要|提交前|迁移前|发布前|上线前|始终|长期|永久|以后都|约束|规范)/.test(s)) {
+		return "constraint";
+	}
+	if (/(决定|选型|架构|选定|否决|取舍|最终方案|定了)/.test(s)) return "decision";
+	if (
+		/(有效期|保留期?|过期时间|持续\s*\d+\s*天|保留\s*\d+\s*天|(?:订单|用户登录|证书|会话|登录状态)[^。；;\n]{0,10}(?:超过|保留|持续|有效|过期|关闭)|价格|数量|限制|规则)/.test(
+			s,
+		)
+	) {
+		return "fact";
+	}
+	if (
+		/(报错|失败|踩坑|坑|崩溃|挂了|排查|修复|解决|方法|方案|缓存|部署|重构|优化|实现|依赖|框架|库|接口|命令|脚本|构建|编译|流程|采用|改用|使用)/.test(
+			s,
+		)
+	) {
+		return "method";
+	}
+	if (/(报错|失败|踩坑|坑|崩溃|挂了)/.test(s) || type === "pitfall") return "method";
+	if (type === "decision") return "decision";
+	if (type === "preference") return "preference";
+	if (type === "glossary") return "glossary";
+	if (type === "fact") return "fact";
+	return "unknown";
+}
+
+/** 记录性质：显式 nature 优先，否则从内容推断（旧数据/兼容）。 */
+export function natureOf(rec) {
+	const n = rec?.nature;
+	if (NATURES.includes(n)) return n;
+	return classifyNature(rec?.content ?? "", { type: rec?.type });
+}
+
 const CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 
 export function clampInt(v, min, max, fallback) {
@@ -151,11 +259,27 @@ function idfOf(index, term) {
 	return Math.log(1 + (index.n || 1) / (df + 0.5));
 }
 
-/** 复核周期（天）：优先显式 reviewDays，其次按类型。 */
+/** 复核周期（天）：优先显式 nature，其次旧类型/兼容规则；不再把无法分类归入永久约定。 */
 export function reviewDaysOf(rec) {
+	if (rec && NATURES.includes(rec.nature)) {
+		const days = REVIEW_DAYS_BY_NATURE[rec.nature];
+		if (days === -1) return 0;
+		if (Number.isFinite(days)) return days;
+	}
 	const custom = Number(rec?.reviewDays);
 	if (Number.isFinite(custom) && custom >= 0) return custom;
-	return REVIEW_DAYS[rec?.type] ?? 0;
+	const inferred = natureOf(rec);
+	const days = REVIEW_DAYS_BY_NATURE[inferred];
+	if (days === -1) return 0;
+	return Number.isFinite(days) ? days : 30;
+}
+
+export function isRecommendable(rec, nowMs = Date.now()) {
+	if (!rec) return false;
+	if (rec.quarantined === true) return false;
+	if (rec.supersededBy) return false;
+	if (!isRecommendableNature(natureOf(rec))) return false;
+	return statusOf(rec, nowMs) === STATUS.active;
 }
 
 /** 复核到期时间（0 = 不需要复核 / 无可靠核实时间）。 */
@@ -306,6 +430,9 @@ export function search(records, index, query, opts = {}) {
 		if (excludeIds.has(id)) continue;
 		if (rec.source?.conversationId && excludeConv.has(rec.source.conversationId)) continue;
 		if (wantTypes && !wantTypes.has(rec.type)) continue;
+		const recNature = natureOf(rec);
+		if (Array.isArray(opts.natures) && opts.natures.length && !opts.natures.includes(recNature)) continue;
+		if (Array.isArray(opts.excludeNatures) && opts.excludeNatures.includes(recNature)) continue;
 		if (wantScopes && !wantScopes.has(rec.scopeKey ?? rec.scope)) continue;
 		if (opts.includeQuarantinedOnly) {
 			if (rec.quarantined !== true) continue;
@@ -317,6 +444,9 @@ export function search(records, index, query, opts = {}) {
 		} else if (history) {
 			if (!opts.includeQuarantined && rec.quarantined === true) continue;
 		} else if (!isUsable(rec, nowMs)) {
+			continue;
+		} else if (!opts.includeNonRecommendable && !isRecommendableNature(recNature)) {
+			// 试验/待定无长期生效资格：普通推荐不返回，仅明确追溯/续接按需展示
 			continue;
 		}
 
@@ -400,15 +530,52 @@ export function guessType(text) {
 /** 一条记忆的单行表示（列表、工具输出、图上详情共用）。 */
 export function renderLine(rec, nowMs = Date.now()) {
 	const type = TYPE_LABEL[rec?.type] ?? rec?.type ?? "?";
+	const nature = natureOf(rec);
 	const st = statusOf(rec, nowMs);
 	const flags = [];
 	if (rec?.pinned) flags.push("星");
 	if (rec?.quarantined) flags.push("待确认");
+	if (!isRecommendableNature(nature)) flags.push(NATURE_LABEL[nature] ?? nature);
 	if (st !== STATUS.active) flags.push(STATUS_LABEL[st] ?? st);
 	const verified = Number(rec?.lastVerifiedAt) || 0;
 	const vtxt = verified ? ` · 核实 ${formatDate(verified)}` : " · 未核实";
 	const tail = flags.length ? ` · ${flags.join("/")}` : "";
-	return `[${rec?.id}] ${type} · ${SCOPE_LABEL[rec?.scope] ?? rec?.scope ?? "?"}${vtxt}${tail} — ${rec?.content ?? ""}`;
+	return `[${rec?.id}] ${type}/${NATURE_LABEL[nature] ?? nature} · ${SCOPE_LABEL[rec?.scope] ?? rec?.scope ?? "?"}${vtxt}${tail} — ${rec?.content ?? ""}`;
+}
+
+/** 历史版本检索：只匹配 versions[] 中带当时归属证据的旧版（先按权限筛父记录/版本，再排序）。 */
+export function searchVersions(records, query, opts = {}) {
+	const qTerms = tokenize(query);
+	if (!qTerms.length) return [];
+	const limit = clampInt(opts.limit, 1, 30, 6);
+	const out = [];
+	for (const rec of records ?? []) {
+		if (!rec?.id || !Array.isArray(rec.versions)) continue;
+		if (typeof opts.allowRecord === "function" && !opts.allowRecord(rec)) continue;
+		for (const v of rec.versions) {
+			if (!v || !v.scope || !v.scopeKey) continue; // 旧版缺少归属证据时不自动展示
+			if (typeof opts.allowVersion === "function" && !opts.allowVersion(rec, v)) continue;
+			const hay = `${v.content ?? ""} ${v.excerpt ?? ""} ${v.conditions ?? ""} ${v.rationale ?? ""} ${(v.source?.quote ?? "")}`;
+			const hayTokens = new Set(tokenize(hay));
+			let matched = 0;
+			for (const t of qTerms) if (hayTokens.has(t)) matched += 1;
+			if (!matched) continue;
+			const relevance = matched / qTerms.length;
+			out.push({ rec, version: v, relevance, matched, queryTerms: qTerms.length });
+		}
+	}
+	out.sort((a, b) => b.relevance - a.relevance || (Number(b.version.at) || 0) - (Number(a.version.at) || 0));
+	// id + version 去重
+	const seen = new Set();
+	const dedup = [];
+	for (const h of out) {
+		const key = `${h.rec.id}#${h.version.version}`;
+		if (seen.has(key)) continue;
+		seen.add(key);
+		dedup.push(h);
+		if (dedup.length >= limit) break;
+	}
+	return dedup;
 }
 
 /** 脱敏：命中即拒绝写入（密钥/令牌/密码/私钥），返回命中的规则名。 */
@@ -509,14 +676,28 @@ export function normalizeRecord(raw, nowMs = Date.now()) {
 			at: Number(v.at) || created,
 			author: ["user", "agent", "auto", "import"].includes(v.author) ? v.author : "agent",
 			status: String(v.status ?? "").slice(0, 24),
+			// 版本快照的当时归属证据（旧版缺少这些字段时不自动展示历史版本）
+			scope: SCOPES.includes(v.scope) ? v.scope : undefined,
+			scopeKey: v.scopeKey ? String(v.scopeKey).slice(0, 160) : undefined,
+			taskId: v.taskId ? String(v.taskId).slice(0, 120) : undefined,
+			nature: NATURES.includes(v.nature) ? v.nature : undefined,
+			validUntil: Number(v.validUntil) || undefined,
+			reviewStatus: v.reviewStatus ? String(v.reviewStatus).slice(0, 24) : undefined,
+			policyVersion: Number(v.policyVersion) || undefined,
+			source: v.source && typeof v.source === "object" ? v.source : undefined,
 		}));
 	return {
 		id: String(r.id ?? ""),
 		schema: 3,
+		policyVersion: Math.max(0, Math.round(Number(r.policyVersion) || 0)),
 		type,
+		nature: NATURES.includes(r.nature) ? r.nature : "",
+		natureBasis: r.natureBasis ? String(r.natureBasis).slice(0, 120) : undefined,
 		scope,
-		scopeKey: String(r.scopeKey ?? "unknown").slice(0, 160),
-		taskId: r.taskId ? String(r.taskId).slice(0, 80) : undefined,
+		scopeKey: String(r.scopeKey ?? "unknown").slice(0, 180),
+		scopeBasis: r.scopeBasis ? String(r.scopeBasis).slice(0, 160) : undefined,
+		taskId: r.taskId ? String(r.taskId).slice(0, 120) : undefined,
+		lifetime: ["run", "task", "deadline", "durable"].includes(r.lifetime) ? r.lifetime : undefined,
 		content,
 		excerpt,
 		rationale: String(r.rationale ?? "").slice(0, 4000),

@@ -304,6 +304,8 @@ export interface PluginRequestSnapshot {
 	runId?: string;
 	/** 本轮用户任务/最新消息文本（截断，仅供插件本地筛选）。 */
 	query: string;
+	/** 宿主侧 query 已被截断：插件无法判定尾部语义，应跳过自动提供/需要完整语义的变更。 */
+	queryTruncated?: boolean;
 	/** 实际项目目录（宿主规范化后的当前工作区）。 */
 	cwd: string;
 	/** 宿主确定的项目标识（规范化 cwd）。 */

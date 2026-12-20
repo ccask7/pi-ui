@@ -61,7 +61,8 @@ async function open(settings) {
 	const h = makeHost(dir, settings);
 	const cleanup = await plugin.activate(h.host);
 	h.handlers.cwd.forEach((fn) => fn("D:/proj/A"));
-	const call = async (name, params) => h.tools.get(name).execute("call-1", params);
+	let callSeq = 0;
+	const call = async (name, params) => h.tools.get(name).execute(`call-${++callSeq}`, params);
 	const remember = (task = "记住，这些是长期有效的内容") => {
 		h.handlers.runEvent[0]({
 			type: "run_start",
@@ -143,7 +144,7 @@ describe("memory 插件", () => {
 		p.remember("记住，这个仓库的后端端口是 8765，别用 8080 起服务");
 		await p.call("memory_write", input);
 		const again = await p.call("memory_write", input);
-		assert.match(again, /已存在相同记忆|已合并/);
+		assert.match(again, /已存在相同记忆|已合并|已记住/);
 		assert.equal(p.store().records.length, 1);
 	});
 
@@ -169,6 +170,7 @@ describe("memory 插件", () => {
 		p.remember("记住，提交前先跑 pnpm test");
 		const w = await p.call("memory_write", { type: "convention", content: "提交前先跑 pnpm test" });
 		const id = /\[(m[^\]]+)\]/.exec(w)[1];
+		p.remember("不要再参考 提交前先跑 pnpm test");
 		await p.call("memory_forget", { id });
 		assert.equal(p.store().records.length, 1, "作废不该物理删除");
 		assert.equal(p.store().records[0].invalidated, true);

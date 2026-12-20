@@ -24,18 +24,16 @@ function endOfWeek(ms) {
 	return d.getTime() + (7 - dow + 1) * DAY_MS - 1;
 }
 
-/** 明确要求全局/个人记忆的正向表达（不含否定；否定判断在 decideScope 中优先处理）。 */
+/** 明确要求全局/个人记忆的正向表达（不含否定；否定在 decideScope 优先处理）。
+ *  「全局生效」「跨项目共享」等孤立词组无授权效力，必须明确针对记忆保存/使用范围。 */
 export function isExplicitPersonalScope(text) {
 	const s = String(text ?? "");
-	if (/(保存为|存为|设为|标记为|记为|作为)\s*(个人|全局)\s*(记忆|偏好|规则)/.test(s)) return true;
+	if (/(保存为|存为|设为|标记为|记为|作为|保存到)\s*(个人|全局)\s*(记忆|偏好|规则|范围)?/.test(s)) return true;
 	if (/(^|[，。：:；;\s])(个人记忆|个人偏好|个人规则|全局记忆|全局规则|全局偏好)(?=$|[，。：:；;\s])/.test(s)) return true;
-	if (
-		/(所有项目(都|均|也)?(要|应|需|须|遵循|适用|通用|生效|使用)|所有项目(都|均)?(通用|这样|如此)|跨项目(生效|通用|适用|使用|共享|有效)|不管哪个项目|不限于当前项目|全局(生效|范围|通用|适用))/.test(
-			s,
-		)
-	) {
+	if (/(所有项目(都|均|也)?(要|应|需|须|遵循|适用|通用|用|使用)|所有项目[^。；,，\n]{0,12}(都|均)?(回答|使用|遵循|适用|生效))/.test(s)) {
 		return true;
 	}
+	if (/(以后|今后|无论|不管)[^。；,，\n]{0,10}所有项目|不管哪个项目|不限于当前项目/.test(s)) return true;
 	return false;
 }
 
@@ -43,8 +41,8 @@ export function isExplicitPersonalScope(text) {
 export function decideScope(text) {
 	const s = String(text ?? "");
 	const denyGlobal =
-		/(不要|别|不用|禁止|勿|不能|不得|避免)[^。；;，,\n]{0,12}(跨项目|全局|所有项目|个人记忆|个人范围|个人偏好)/.test(s) ||
-		/(跨项目|个人记忆|全局)[^。；;，,\n]{0,8}(不要|别|禁止|不共享|不生效|仅限本项目|只限本项目)/.test(s);
+		/(不要|别|不用|禁止|勿|不能|不得|避免|不是|并非|并不)[^。；;，,\n]{0,12}(跨项目|全局|所有项目|个人记忆|个人范围|个人偏好)/.test(s) ||
+		/(跨项目|个人记忆|全局)[^。；;，,\n]{0,8}(不要|别|禁止|不共享|不生效|仅限本项目|只限本项目|不是)/.test(s);
 	const projectLocked =
 		denyGlobal ||
 		/(仅|只)(限|在|用于|保存到|保存为|用在)?\s*(本|当前)项目/.test(s) ||
@@ -64,7 +62,9 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 		let trial = false;
 		const scopeInfo = decideScope(s);
 		const personalAsked = scopeInfo.scope === "personal";
-		if (/这个任务|当前任务|本次任务|这个项目先|先这样|就这样办|本轮先|这次|本轮|本次/.test(s)) taskScoped = true;
+		// 仅本轮：只存在于运行内存，不写 JSONL/交接/历史版本
+		const roundOnly = /(本轮|这一轮|这轮|本轮内|仅本轮|本次对话|当前这一轮|这次(?!.*(?:任务|项目))|本次(?!任务))/.test(s);
+		if (/这个任务|当前任务|本次任务|阶段性|阶段内|这个项目先/.test(s)) taskScoped = true;
 		if (/先试试|试试看|先试一下|先试试看|试验一下|试一下看看|实验一下|看看效果|看一下效果|先这样用|先试着/.test(s)) trial = true;
 		// 只是测试/假设/猜测：保存但不生效（待确认）
 		const tentative =
@@ -79,16 +79,20 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 		// 只有明确表达「这条记忆有效 N 天 / 接下来 N 天先这样」才解析为截止日期；
 		// 「日志保留 30 天 / 备份保留 7 天」属于事实内容，不是记忆有效期。
 		const days =
-			/(?:有效(?:期)?(?:为|是|:)?|这条(?:记忆)?|此记忆|这条规则|该规则|本约定|接下来|未来|先这样(?:执行|用)?|先按这个(?:来)?)\s*[^。；;，,\n]{0,12}?(\d+)\s*天/.exec(
+			/(?:这条(?:记忆)?|该条(?:记忆)?|此记忆|这条规则|该规则|本约定|(?:记忆|规则|约定)[^。；;，,\n]{0,8}?有效(?:期)?(?:为|是|:)?)\s*[^。；;，,\n]{0,16}?(\d+)\s*天|(?:接下来|未来|这)\s*(\d+)\s*天(?:内|之内)?\s*(?:先|暂时|只|按)|(?:先|暂时)(?:按|用|执行)[^。；;，,\n]{0,8}?(\d+)\s*天/.exec(
 				s,
 			);
-		if (days) validUntil = t + Math.max(1, Number(days[1])) * DAY_MS;
+		if (days) {
+			const n = Number(days[1] ?? days[2] ?? days[3] ?? 0);
+			if (n > 0) validUntil = t + Math.max(1, n) * DAY_MS;
+		}
 		if (/这周|本周|这个星期/.test(s)) validUntil = validUntil || endOfWeek(t);
 		if (/今天|今日|今天先/.test(s)) validUntil = validUntil || endOfDay(t);
 		if (/这周调试|本周调试/.test(s)) validUntil = validUntil || endOfWeek(t);
-		if (temporary || tentative) taskScoped = true;
+		if ((temporary || tentative) && !roundOnly) taskScoped = true;
 		return {
 			validUntil,
+			roundOnly,
 			taskScoped,
 			trial,
 			temporary,
@@ -101,17 +105,21 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 		};
 	}
 
-	/** 统一记忆决策：意图 / 范围 / 性质 / 有效期 / 确认状态（关键维度不确定时不形成正式长期记忆）。 */
+	/** 统一记忆决策：操作 / 范围 / 性质 / 有效期 / 确认状态（关键维度不确定时不形成正式长期记忆）。 */
 	function decideMemory(text) {
-		const analysis = analyzeUtterance(text);
-		const temporal = parseTemporal(text);
-		const nature = temporal.tentative
-			? "tentative"
-			: temporal.temporary
-				? "temporary"
-				: analysis.kind === "disable-intent" || analysis.kind === "correction"
-					? "correction"
-					: "factual";
+		const raw = String(text ?? "");
+		const analysis = analyzeUtterance(raw);
+		const temporal = parseTemporal(raw);
+		const clause = (() => {
+			if (analysis.kind === "correction") return clauseForCorrection(raw);
+			if (analysis.kind === "disable-intent") return disableClause(raw);
+			if (analysis.kind === "remember") return rememberClause(raw);
+			return raw;
+		})();
+		let nature = C.classifyNature(clause || raw);
+		if (temporal.tentative && nature !== "env_fact") nature = "tentative";
+		else if (temporal.trial && nature !== "env_fact") nature = "experiment";
+		else if (temporal.temporary && !["env_fact", "glossary", "preference"].includes(nature)) nature = "tentative";
 		const operation =
 			analysis.kind === "remember"
 				? "save"
@@ -119,15 +127,37 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 					? "correct"
 					: analysis.kind === "disable-intent"
 						? "disable"
-						: analysis.kind === "negated-remember"
-							? "forbid"
-							: ["quoted-example", "question", "meta-discussion"].includes(analysis.kind)
-								? "query-or-discussion"
-								: analysis.kind === "reevaluate"
-									? "reevaluate"
-									: "none";
+						: analysis.kind === "delete-intent"
+							? "delete"
+							: analysis.kind === "restore-intent"
+								? "restore"
+								: analysis.kind === "verify-intent"
+									? "verify"
+									: analysis.kind === "trace-intent"
+										? "trace"
+										: analysis.kind === "negated-remember"
+											? "exclude"
+											: ["quoted-example", "question", "meta-discussion"].includes(analysis.kind)
+												? "none"
+												: analysis.kind === "reevaluate"
+													? "reevaluate"
+													: "none";
 		const confirmation = temporal.tentative ? "pending" : "confirmed";
-		const validity = temporal.tentative ? "pending" : temporal.temporary ? "task" : temporal.validUntil ? "deadline" : "durable";
+		let validity;
+		if (temporal.roundOnly) validity = "run";
+		else if (temporal.tentative) validity = "task";
+		else if (temporal.temporary || nature === "experiment") validity = "task";
+		else if (temporal.validUntil) validity = "deadline";
+		else validity = "durable";
+		const disposition = temporal.roundOnly
+			? "round-temporary"
+			: analysis.kind === "negated-remember"
+				? "exclude"
+				: ["quoted-example", "question", "meta-discussion"].includes(analysis.kind)
+					? "ignore"
+					: nature === "experiment" || nature === "tentative"
+						? "task-record"
+						: "formal";
 		return {
 			operation,
 			intent: analysis.kind,
@@ -136,7 +166,11 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 			nature,
 			validity,
 			confirmation,
+			disposition,
+			roundOnly: temporal.roundOnly,
+			taskScoped: temporal.taskScoped,
 			validUntil: temporal.validUntil,
+			reviewDays: C.REVIEW_DAYS_BY_NATURE[nature] ?? 30,
 			temporal,
 		};
 	}
@@ -175,7 +209,22 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 			return { kind: "question" };
 		}
 
-		// 3) 明确的停用/遗忘/更正优先于新增记忆（避免「不要再参考旧端口」被存成新规则）
+		// 3) 明确的确认/删除/恢复/停用/更正优先于新增记忆
+		if (
+			/(确认|核实)(这条|那条|该条|这个)(记忆|决定|记录|条目)?(仍然|继续|还)?(有效|适用)?/.test(raw) ||
+			/这条(记忆|决定|记录|条目)?(仍然|继续|还)(有效|适用)/.test(raw) ||
+			/(重新核实|标记为有效)/.test(raw)
+		) {
+			return { kind: "verify-intent" };
+		}
+		if (
+			!/(不要|别|禁止|不用)\s*(删除|删掉|移除)/.test(raw) &&
+			/(删除|删掉|移除|彻底删除)(这条|那条|这个|该条|关于.{1,20}的)?(记忆|记录|条目)?/.test(raw) &&
+			!/(不考虑之前|抛开之前)/.test(raw)
+		) {
+			return { kind: "delete-intent" };
+		}
+		if (/(恢复)(这条|那条|该条|被删|归档)(的)?(记忆|记录|条目)/.test(raw)) return { kind: "restore-intent" };
 		if (
 			/(这条不对|别再用这条|以后别再拿|不要再参考|以后不要参考|别再参考|以后不要拿|不要再拿|停用这条|忘掉这条|撤销这条|这条记忆不对)/.test(
 				raw,
@@ -188,6 +237,9 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 				raw,
 			);
 		if (correction) return { kind: "correction" };
+		if (/(当时为什么|当时怎么|上次为什么|之前为什么|原来的理由|原先的理由|为什么采用|为什么选|历史版本|旧版本|回顾.*理由)/.test(raw)) {
+			return { kind: "trace-intent" };
+		}
 
 		// 4) 明确保存请求：句首纯记忆请求，或明确否定规则（以后不要/别再…）
 		const explicitRequest = /^(请|麻烦|帮我|请你|帮忙|麻烦你)?\s*(记住|记一下|记着|记下来|记录一下|记一条)/.test(raw);
