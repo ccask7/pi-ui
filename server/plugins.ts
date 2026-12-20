@@ -131,6 +131,10 @@ export interface PluginRunEvent {
 	at: number;
 	/** run_start：触发本轮的用户任务文本（截断 500 字；steer 等内部续跑为空）。 */
 	task?: string;
+	/** run_start：完整用户任务文本（上限较高；仍超长时保留 [truncated] 标记，插件据此跳过自动记忆）。 */
+	taskFull?: string;
+	/** run_start：用户消息入列时间（早于 agent_start；关闭记忆时间窗用）。 */
+	taskAt?: number;
 	/** 本次运行 id（同一 run 的事件共用；宿主生成）。 */
 	runId?: string;
 	/** 运行所属项目目录（宿主实际项目，非前台猜测）。 */

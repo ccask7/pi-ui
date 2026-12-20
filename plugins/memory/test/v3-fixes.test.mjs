@@ -749,3 +749,257 @@ describe("第三轮审查修复", () => {
 		assert.equal(b2.projectId, "d:/proj/b");
 	});
 });
+
+
+describe("第四轮审查修复", () => {
+	it("否定范围优先：明确不要跨项目/不要设为全局时绝不保存为全局", async () => {
+		const p = await open();
+		const rid = p.run("c1", "记住，本项目的蓝桥参数不要跨项目共享。");
+		p.endRun("c1", rid);
+		await wait();
+		let rec = p.store().records.find((r) => /蓝桥参数/.test(r.content));
+		assert.ok(rec);
+		assert.equal(rec.scope, "project", "不要跨项目必须存为项目范围");
+		p.setConv("c2", { cwd: "D:/proj/B" });
+		assert.equal(p.snap("c2", "蓝桥参数 跨项目共享", "r2"), null, "项目 B 不应召回");
+
+		const p2 = await open();
+		const rid2 = p2.run("c1", "记住，这个选项不要设为全局。");
+		p2.endRun("c1", rid2);
+		await wait();
+		rec = p2.store().records.find((r) => /这个选项/.test(r.content));
+		assert.ok(rec);
+		assert.equal(rec.scope, "project");
+		p2.setConv("c2", { cwd: "D:/proj/B" });
+		assert.equal(p2.snap("c2", "这个选项 全局", "r2"), null);
+	});
+
+	it("临时想法不永久生效：暂时/后面再定/只是测试/后续可能改不跨任务长期召回，长期统一才是正式规则", async () => {
+		const p = await open();
+		const tempTask = p.run("c1", "记住，暂时用蓝色导航，后面再定。");
+		p.endRun("c1", tempTask);
+		await wait();
+		const tempRec = p.store().records.find((r) => /蓝色导航/.test(r.content));
+		if (tempRec) {
+			assert.notEqual(tempRec.computedStatus, "active", "带「后面再定」的暂定内容必须等待确认或限定当前任务");
+			assert.equal(tempRec.scope === "task" || tempRec.quarantined === true, true);
+		}
+		p.setConv("c2", { cwd: "D:/proj/A" });
+		assert.equal(p.snap("c2", "蓝色导航 暂时", "r2"), null, "新对话不得自动召回临时想法");
+
+		// 单纯的「暂时」：限定当前任务，不跨新对话
+		const p2 = await open();
+		const ridTemp = p2.run("c1", "记住，暂时用绿色导航。");
+		p2.endRun("c1", ridTemp);
+		await wait();
+		const r2 = p2.store().records.find((r) => /绿色导航/.test(r.content));
+		assert.ok(r2);
+		assert.equal(r2.scope, "task");
+		assert.equal(r2.computedStatus, "active");
+		p2.setConv("c2", { cwd: "D:/proj/A" });
+		assert.equal(p2.snap("c2", "绿色导航 暂时", "r3"), null, "主题相同的项目新对话不得召回任务级临时规范");
+
+		// 只是测试 / 后续可能会改：待确认，不生效
+		for (const text of ["记住，这只是测试方案。", "记住，后续可能会改。"]) {
+			const px = await open();
+			const rid = px.run("c1", text);
+			px.endRun("c1", rid);
+			await wait();
+			const rec = px.store().records[0];
+			assert.ok(rec);
+			assert.equal(rec.quarantined, true, `「${text}」应进入待确认`);
+			assert.equal(px.snap("c1", text, "r2"), null);
+		}
+
+		// 长期统一：正式记忆（同项目新对话可召回）
+		const p3 = await open();
+		const ridLong = p3.run("c1", "记住，长期统一这样处理：提交前先跑测试。");
+		p3.endRun("c1", ridLong);
+		await wait();
+		const longRec = p3.store().records.find((r) => /提交前先跑测试/.test(r.content));
+		assert.ok(longRec);
+		assert.equal(longRec.scope, "project");
+		assert.equal(longRec.computedStatus, "active");
+		p3.setConv("c2", { cwd: "D:/proj/A" });
+		assert.match(p3.snap("c2", "提交前先跑测试", "r2")?.text ?? "", /提交前先跑测试/);
+	});
+
+	it("本轮最严格权限：关闭/只读/探索期间中途切回标准也不会补记；标准中途收紧立即生效", async () => {
+		// 关闭 → 标准
+		const p = await open();
+		await p.op({ op: "set-mode", conversationId: "c1", mode: "off", scope: "conversation" });
+		const rid = p.run("c1", "记住，中途切换测试 MIDRUN1");
+		await p.op({ op: "set-mode", conversationId: "c1", mode: "standard", scope: "conversation" });
+		p.endRun("c1", rid);
+		await wait(60);
+		assert.equal(p.store().records.some((r) => /MIDRUN1/.test(r.content)), false);
+
+		// 只读 → 标准
+		const p2 = await open();
+		await p2.op({ op: "set-mode", conversationId: "c1", mode: "readonly", scope: "conversation" });
+		const rid2 = p2.run("c1", "记住，中途切换测试 MIDRUN2");
+		await p2.op({ op: "set-mode", conversationId: "c1", mode: "standard", scope: "conversation" });
+		p2.endRun("c1", rid2);
+		await wait(60);
+		assert.equal(p2.store().records.some((r) => /MIDRUN2/.test(r.content)), false);
+
+		// 探索 → 标准：保留探索限制，不自动写入长期记忆
+		const p3 = await open();
+		await p3.op({ op: "set-mode", conversationId: "c1", mode: "explore", scope: "conversation" });
+		const rid3 = p3.run("c1", "记住，中途切换测试 MIDRUN3");
+		await p3.op({ op: "set-mode", conversationId: "c1", mode: "standard", scope: "conversation" });
+		p3.endRun("c1", rid3);
+		await wait(60);
+		assert.equal(p3.store().records.some((r) => /MIDRUN3/.test(r.content)), false);
+
+		// 标准 → 仅读取：中途收紧立即生效
+		const p4 = await open();
+		const rid4 = p4.run("c1", "记住，中途收紧测试 MIDRUN4");
+		await p4.op({ op: "set-mode", conversationId: "c1", mode: "readonly", scope: "conversation" });
+		p4.endRun("c1", rid4);
+		await wait(60);
+		assert.equal(p4.store().records.some((r) => /MIDRUN4/.test(r.content)), false);
+
+		// 标准 → 关闭
+		const p5 = await open();
+		const rid5 = p5.run("c1", "记住，中途关闭测试 MIDRUN5");
+		await p5.op({ op: "set-mode", conversationId: "c1", mode: "off", scope: "conversation" });
+		p5.endRun("c1", rid5);
+		await wait(60);
+		assert.equal(p5.store().records.some((r) => /MIDRUN5/.test(r.content)), false);
+	});
+
+	it("失败操作不留下部分修改：编辑正文+越权改全局被拒后，内存与磁盘保持原样", async () => {
+		const p = await open();
+		const w = await p.op({ op: "save", content: "旧的深色主题", type: "convention" });
+		await p.op({ op: "set-project-only", conversationId: "c1", projectId: "d:/proj/a", on: true });
+		const beforeStore = p.store().records.find((r) => r.id === w.id);
+		const res = await p.op({
+			op: "update",
+			conversationId: "c1",
+			id: w.id,
+			content: "新的蓝色主题",
+			scope: "global",
+		});
+		assert.equal(res.ok, false);
+		assert.match(res.text, /仅本项目|禁止/);
+		const afterStore = p.store().records.find((r) => r.id === w.id);
+		assert.equal(afterStore.content, "旧的深色主题", "失败操作不得修改内存正文");
+		assert.equal(afterStore.version, beforeStore.version, "失败操作不得产生新版本");
+		assert.equal(afterStore.scope, "project");
+		const disk = JSON.parse(readFileSync(dataDirOf(p.dir, "memories.jsonl"), "utf8").trim().split(/\r?\n/)[0]);
+		assert.equal(disk.content, "旧的深色主题", "失败操作不得写入磁盘");
+		assert.equal(disk.version, 1);
+		assert.equal(disk.versions?.length ?? 0, 0);
+	});
+
+	it("授权绑定具体条目：一次保存请求不能确认/停用无关的过期记忆", async () => {
+		const p = await open();
+		const w = await p.op({
+			op: "save",
+			content: "港口代理服务用蓝桥部署",
+			conditions: "仅限本地",
+			type: "decision",
+		});
+		const file = dataDirOf(p.dir, "memories.jsonl");
+		const rec = JSON.parse(readFileSync(file, "utf8").trim().split(/\r?\n/)[0]);
+		rec.lastVerifiedAt = Date.now() - 31 * C.DAY_MS;
+		writeFileSync(file, `${JSON.stringify(rec)}\n`);
+		const p2 = await openNew(p.dir);
+		const rid = p2.run("c1", "记住，用户喜欢简洁回答。");
+		const confirmTry = await p2.call("memory_update", { id: w.id, confirm: true });
+		const forgetTry = await p2.call("memory_forget", { id: w.id });
+		p2.endRun("c1", rid);
+		await wait();
+		assert.match(confirmTry, /拒绝|无关/);
+		assert.match(forgetTry, /拒绝|无关/);
+		const cur = p2.store().records.find((r) => r.id === w.id);
+		assert.equal(cur.computedStatus, "needs_review", "无关的过期决定不得被确认复活");
+		assert.equal(p2.snap("c1", "港口代理服务 蓝桥部署", "r2"), null);
+	});
+
+	it("宿主截断的运行事件不自动形成正式记忆；完整 taskFull 才能正确保留末尾限制", async () => {
+		const p = await open();
+		const truncated = "记住，部署流程说明……\n… [truncated]";
+		const rid = p.run("c1", truncated);
+		const toolTry = await p.call("memory_write", { type: "convention", content: "部署流程说明" });
+		p.endRun("c1", rid);
+		await wait(50);
+		assert.equal(p.store().records.length, 0, "截断事件不得自动补记");
+		assert.match(toolTry, /拒绝|截断/);
+
+		const p2 = await open();
+		const full = `记住，${"部署流程说明。".repeat(70)} 禁止部署到生产环境。`;
+		p2.handlers.runEvent[0]({
+			type: "run_start",
+			conversationId: "c1",
+			runId: "r-full",
+			task: "记住，部署流程说明……\n… [truncated]",
+			taskFull: full,
+			cwd: "D:/proj/A",
+		});
+		p2.handlers.runEvent[0]({ type: "run_end", conversationId: "c1", runId: "r-full" });
+		await wait(80);
+		const rec = p2.store().records.find((r) => /部署流程说明/.test(r.content));
+		assert.ok(rec, "完整 taskFull 应自动保存");
+		assert.match(rec.content, /禁止部署到生产环境/, "末尾限制必须完整保留（不被宿主 500 字截断）");
+	});
+
+	it("仅本轮关闭时间窗从用户消息时间 taskAt 开始，覆盖 SDK 先建消息后 agent_start 的时间差", async () => {
+		const p = await open();
+		await p.op({ op: "set-mode", conversationId: "c1", mode: "off", scope: "run" });
+		const base = Date.now();
+		const taskAt = base - 20;
+		p.handlers.runEvent[0]({
+			type: "run_start",
+			conversationId: "c1",
+			runId: "r-gap",
+			task: "关闭期间的临时输入",
+			taskAt,
+			cwd: "D:/proj/A",
+		});
+		const messageAt = taskAt + 7; // 模拟消息早于 agent_start
+		p.handlers.runEvent[0]({ type: "run_end", conversationId: "c1", runId: "r-gap" });
+		p.setConv("c2", { cwd: "D:/proj/A", sessionFile: "D:/sessions/c2.jsonl" });
+		p.setActive("c2");
+		p.setHistory([
+			{
+				conversationId: "D:/sessions/c1.jsonl",
+				title: "c1",
+				messageId: "m-gap",
+				role: "user",
+				timestamp: messageAt,
+				excerpt: "关闭期间的临时输入 山竹",
+			},
+			{
+				conversationId: "D:/sessions/c1.jsonl",
+				title: "c1",
+				messageId: "m-before-gap",
+				role: "user",
+				timestamp: taskAt - 5,
+				excerpt: "关闭之前的输入 山竹",
+			},
+		]);
+		const res = await p.op({ op: "history-search", conversationId: "c2", query: "山竹" });
+		assert.equal(res.hits.some((h) => h.messageId === "m-gap"), false, "taskAt 与 run_start 时间差内的消息必须排除");
+		assert.equal(res.hits.some((h) => h.messageId === "m-before-gap"), true);
+	});
+
+	it("数字+天只在明确记忆有效期语境下才作为截止日期（日志保留 30 天不是有效期）", async () => {
+		const p = await open();
+		const rid = p.run("c1", "记住，项目中日志保留 30 天。");
+		p.endRun("c1", rid);
+		await wait();
+		const rec = p.store().records.find((r) => /日志保留 30 天/.test(r.content));
+		assert.ok(rec);
+		assert.equal(rec.validUntil, 0, "日志保留 30 天属于事实内容，不得设置记忆有效期");
+
+		const p2 = await open();
+		const rid2 = p2.run("c1", "记住，这条记忆有效 30 天。");
+		p2.endRun("c1", rid2);
+		await wait();
+		const rec2 = p2.store().records.find((r) => /有效 30 天/.test(r.content));
+		assert.ok(rec2);
+		assert.ok(rec2.validUntil > Date.now() + 29 * C.DAY_MS, "明确记忆有效期才设置截止日期");
+	});
+});

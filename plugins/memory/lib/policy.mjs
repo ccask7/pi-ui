@@ -24,11 +24,10 @@ function endOfWeek(ms) {
 	return d.getTime() + (7 - dow + 1) * DAY_MS - 1;
 }
 
-/** 只有明确表达「个人记忆 / 全局记忆 / 所有项目遵循 / 跨项目生效」才算跨项目授权；
- *  「个人中心」「全局样式」「全局变量」是普通名词，不能当作范围授权。 */
+/** 明确要求全局/个人记忆的正向表达（不含否定；否定判断在 decideScope 中优先处理）。 */
 export function isExplicitPersonalScope(text) {
 	const s = String(text ?? "");
-	if (/(保存为|存为|设为|标记为|记为|作为)\s*(个人|全局)\s*(记忆|偏好|规则)?/.test(s)) return true;
+	if (/(保存为|存为|设为|标记为|记为|作为)\s*(个人|全局)\s*(记忆|偏好|规则)/.test(s)) return true;
 	if (/(^|[，。：:；;\s])(个人记忆|个人偏好|个人规则|全局记忆|全局规则|全局偏好)(?=$|[，。：:；;\s])/.test(s)) return true;
 	if (
 		/(所有项目(都|均|也)?(要|应|需|须|遵循|适用|通用|生效|使用)|所有项目(都|均)?(通用|这样|如此)|跨项目(生效|通用|适用|使用|共享|有效)|不管哪个项目|不限于当前项目|全局(生效|范围|通用|适用))/.test(
@@ -40,24 +39,106 @@ export function isExplicitPersonalScope(text) {
 	return false;
 }
 
+/** 范围判断（优先级）：明确禁止跨项目 → 明确限定当前项目 → 明确全局保存 → 默认当前项目。 */
+export function decideScope(text) {
+	const s = String(text ?? "");
+	const denyGlobal =
+		/(不要|别|不用|禁止|勿|不能|不得|避免)[^。；;，,\n]{0,12}(跨项目|全局|所有项目|个人记忆|个人范围|个人偏好)/.test(s) ||
+		/(跨项目|个人记忆|全局)[^。；;，,\n]{0,8}(不要|别|禁止|不共享|不生效|仅限本项目|只限本项目)/.test(s);
+	const projectLocked =
+		denyGlobal ||
+		/(仅|只)(限|在|用于|保存到|保存为|用在)?\s*(本|当前)项目/.test(s) ||
+		/只对本项目|不跨项目|不共享到其他项目|不要共享到其他项目/.test(s);
+	if (projectLocked) return { scope: "project", denyGlobal, explicit: true, locked: true };
+	if (isExplicitPersonalScope(s)) return { scope: "personal", denyGlobal: false, explicit: true, locked: false };
+	return { scope: "project", denyGlobal: false, explicit: false, locked: false };
+}
+
 export function createPolicy({ now = () => Date.now() } = {}) {
-	/** 时间范围与作用域提示。 */
+	/** 时间/范围/临时性判断（保存请求与长期授权分离）。 */
 	function parseTemporal(text) {
 		const s = String(text ?? "");
 		const t = now();
 		let validUntil = 0;
 		let taskScoped = false;
 		let trial = false;
-		let personalAsked = false;
-		personalAsked = isExplicitPersonalScope(s);
+		const scopeInfo = decideScope(s);
+		const personalAsked = scopeInfo.scope === "personal";
 		if (/这个任务|当前任务|本次任务|这个项目先|先这样|就这样办|本轮先|这次|本轮|本次/.test(s)) taskScoped = true;
 		if (/先试试|试试看|先试一下|先试试看|试验一下|试一下看看|实验一下|看看效果|看一下效果|先这样用|先试着/.test(s)) trial = true;
-		const days = /(\d+)\s*天/.exec(s);
+		// 只是测试/假设/猜测：保存但不生效（待确认）
+		const tentative =
+			/(只是|仅仅|单纯|不过是)(?:一个)?(?:测试|试验|实验|假设|猜测|想法|草稿)|(?:测试|试验|实验)(?:方案|性质|阶段)|假设方案|不确定的方案|可能只是|后续?(?:可能)?(?:会)?(?:改|调整|变化)|后面再定|回头再定|以后再定|以后再说|待定/.test(
+				s,
+			);
+		// 暂时/先按这个：阶段性要求（当前任务范围，不变成跨任务长期规范）
+		const temporary =
+			/(暂时|暂定|阶段性|阶段内|先按这个(?:来)?|先这样(?:用|执行)?|先这么(?:用|办|做)?|临时(?!目录|文件|表|端口|变量|路径|文件夹|配置|环境|服务|数据|缓存|值))/.test(
+				s,
+			);
+		// 只有明确表达「这条记忆有效 N 天 / 接下来 N 天先这样」才解析为截止日期；
+		// 「日志保留 30 天 / 备份保留 7 天」属于事实内容，不是记忆有效期。
+		const days =
+			/(?:有效(?:期)?(?:为|是|:)?|这条(?:记忆)?|此记忆|这条规则|该规则|本约定|接下来|未来|先这样(?:执行|用)?|先按这个(?:来)?)\s*[^。；;，,\n]{0,12}?(\d+)\s*天/.exec(
+				s,
+			);
 		if (days) validUntil = t + Math.max(1, Number(days[1])) * DAY_MS;
 		if (/这周|本周|这个星期/.test(s)) validUntil = validUntil || endOfWeek(t);
 		if (/今天|今日|今天先/.test(s)) validUntil = validUntil || endOfDay(t);
 		if (/这周调试|本周调试/.test(s)) validUntil = validUntil || endOfWeek(t);
-		return { validUntil, taskScoped, trial, personalAsked, explicitDeadline: validUntil > 0 };
+		if (temporary || tentative) taskScoped = true;
+		return {
+			validUntil,
+			taskScoped,
+			trial,
+			temporary,
+			tentative,
+			personalAsked,
+			scope: scopeInfo.scope,
+			denyGlobal: scopeInfo.denyGlobal,
+			scopeLocked: scopeInfo.locked,
+			explicitDeadline: validUntil > 0,
+		};
+	}
+
+	/** 统一记忆决策：意图 / 范围 / 性质 / 有效期 / 确认状态（关键维度不确定时不形成正式长期记忆）。 */
+	function decideMemory(text) {
+		const analysis = analyzeUtterance(text);
+		const temporal = parseTemporal(text);
+		const nature = temporal.tentative
+			? "tentative"
+			: temporal.temporary
+				? "temporary"
+				: analysis.kind === "disable-intent" || analysis.kind === "correction"
+					? "correction"
+					: "factual";
+		const operation =
+			analysis.kind === "remember"
+				? "save"
+				: analysis.kind === "correction"
+					? "correct"
+					: analysis.kind === "disable-intent"
+						? "disable"
+						: analysis.kind === "negated-remember"
+							? "forbid"
+							: ["quoted-example", "question", "meta-discussion"].includes(analysis.kind)
+								? "query-or-discussion"
+								: analysis.kind === "reevaluate"
+									? "reevaluate"
+									: "none";
+		const confirmation = temporal.tentative ? "pending" : "confirmed";
+		const validity = temporal.tentative ? "pending" : temporal.temporary ? "task" : temporal.validUntil ? "deadline" : "durable";
+		return {
+			operation,
+			intent: analysis.kind,
+			scope: temporal.scope,
+			denyGlobal: temporal.denyGlobal,
+			nature,
+			validity,
+			confirmation,
+			validUntil: temporal.validUntil,
+			temporal,
+		};
 	}
 
 	/** 写入意图（优先级）：禁止记录 → 引用/讨论/疑问/探索 → 停用/更正 → 明确保存。 */
@@ -187,5 +268,5 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 		return [...out];
 	}
 
-	return { parseTemporal, analyzeUtterance, rememberClause, clauseForCorrection, disableClause, exclusionSegments };
+	return { parseTemporal, decideMemory, analyzeUtterance, rememberClause, clauseForCorrection, disableClause, exclusionSegments };
 }

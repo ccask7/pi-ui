@@ -1743,6 +1743,10 @@ export interface Conversation {
 	/** 下一轮 agent_start 消费的用户任务文本（prompt() 暂存，轨迹插件的 run_start 用；
 	 *  steer/内部续跑无暂存时为空，由插件回退为「继续执行」）。 */
 	pendingTask?: string;
+	/** 本轮用户任务完整文本（供记忆插件在未截断时做意图/范围判断；超长仍带截断标记）。 */
+	pendingTaskFull?: string;
+	/** 用户消息入列时间（用于关闭记忆期间历史检索时间窗，早于 agent_start）。 */
+	pendingTaskAt?: number;
 	/** tool_call watchdog timers keyed by toolCallId — a tool that runs past
 	 *  TOOL_WATCHDOG_TIMEOUT_MS gets the session aborted instead of hanging
 	 *  the conversation forever (the SDK bash tool has no default timeout). */
@@ -1758,6 +1762,8 @@ export interface Conversation {
 
 /** 轨迹事件 payload 封顶（可直接广播/持久化，不撑爆 storage.json）。 */
 const RUN_TASK_CAP = 500;
+/** 记忆插件用的完整任务文本上限（仍超长时保留截断标记，插件会跳过自动记忆）。 */
+const RUN_TASK_FULL_CAP = 20000;
 const RUN_ARGS_CAP = 4000;
 const RUN_RESULT_CAP = 4000;
 
@@ -5232,9 +5238,23 @@ export class ClientSession {
 				// 轨迹事件：新一轮开始（任务文本由 prompt() 暂存；steer/内部续跑
 				// 无暂存时省略，插件回退为「继续执行」）。
 				const task = conv.pendingTask;
+				const taskFull = conv.pendingTaskFull;
+				const taskAt = conv.pendingTaskAt;
 				conv.pendingTask = undefined;
+				conv.pendingTaskFull = undefined;
+				conv.pendingTaskAt = undefined;
 				this.convRunIds.set(conv.id, `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`);
-				this.emitRun(conv, task ? { type: "run_start", task } : { type: "run_start" });
+				this.emitRun(
+					conv,
+					task
+						? {
+								type: "run_start",
+								task,
+								...(taskFull ? { taskFull } : {}),
+								...(taskAt ? { taskAt } : {}),
+							}
+						: { type: "run_start" },
+				);
 				// #140：本轮真的开跑了（session.isStreaming 此刻已为 true）—— 左栏
 				// 那行的「流式中」标识要立刻亮起来：首条提示词的入列 emit 早于本轮
 				// 启动，那时它还是 false；后台对话被唤醒重跑也靠这里刷新。
@@ -7656,6 +7676,8 @@ export class ClientSession {
 			// 轨迹用：暂存本轮任务文本，下一轮 agent_start 消费（steer/内部续跑
 			// 不经此处，届时 task 缺省，插件回退为「继续执行」）。
 			conv.pendingTask = text.trim() ? truncRun(text.trim(), RUN_TASK_CAP) : undefined;
+			conv.pendingTaskFull = text.trim() ? truncRun(text.trim(), RUN_TASK_FULL_CAP) : undefined;
+			conv.pendingTaskAt = text.trim() ? Date.now() : undefined;
 			// Name the conversation from its FIRST prompt immediately, before any
 			// await: the typed text IS the name. The `conv` reference was captured
 			// before the try block, so a concurrent switch/new_chat while prompt()
@@ -7860,6 +7882,8 @@ export class ClientSession {
 			}
 			// 轨迹用：下一轮 agent_start 消费（否则插件回退为「继续执行」）。
 			conv.pendingTask = "手动重试上次失败的模型请求";
+			conv.pendingTaskFull = "手动重试上次失败的模型请求";
+			conv.pendingTaskAt = Date.now();
 			await s.sendCustomMessage(
 				{
 					customType: "manual-retry",
