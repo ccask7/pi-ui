@@ -8,6 +8,7 @@
  *   - stats.json 是**长期唯一真源**：append 时同步累加，永不用 events 重算覆盖
  *     （events 只留 30 天，重算会把更早的计数清零，而淘汰判据依赖长期计数）。
  *   - 不记内容，只记 id / 工具名 / 事件类型 —— 事件文件随库增长，必须能安全分享。
+ *   - batch 模式把同一轮事件与统计合并到 flush 一次落盘（同步批量追加，无定时器）。
  *
  * 事件行：{at, ev, id?, n?, src?, conv, turn}
  *   ev: turn(每轮一条) | call(工具调用) | hint(注入) | search(检索命中) |
@@ -27,6 +28,7 @@ import {
 import { join } from "node:path";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+const EV_FIELD = { hint: "hint", search: "search", read: "read", use: "used", ignore: "ignored" };
 
 function dayKey(ms) {
 	return new Date(ms).toISOString().slice(0, 10);
@@ -39,15 +41,20 @@ export function createObserver({
 	pruneEvery = 20,
 	now = () => Date.now(),
 	log = () => {},
+	batch = false,
 } = {}) {
 	const eventsDir = join(dataDir, "events");
 	const statsFile = join(dataDir, "stats.json");
 	/** @type {Record<string, {hint:number,search:number,read:number,used:number,ignored:number,lastHit:number|null,lastUse:number|null,lastIgnore:number|null}>} */
 	let stats = {};
 	let appends = 0;
+	let eventWrites = 0;
+	let statWrites = 0;
 	/** 每个会话当前轮次（run_start 递增），让 (id, turn) 能对齐。 */
 	const turns = new Map();
 	let dirty = false;
+	const pendingEvents = [];
+	const pendingBumps = [];
 
 	function ensureDir() {
 		try {
@@ -73,6 +80,7 @@ export function createObserver({
 			writeFileSync(tmp, JSON.stringify({ version: 1, updatedAt: now(), records: stats }), "utf8");
 			renameSync(tmp, statsFile);
 			dirty = false;
+			statWrites += 1;
 		} catch (err) {
 			log("warn", `统计落盘失败：${err instanceof Error ? err.message : String(err)}`);
 		}
@@ -110,20 +118,23 @@ export function createObserver({
 		}
 	}
 
-	function emit(evt) {
-		const at = now();
-		const line = JSON.stringify({ at, ...evt });
+	/** 一次追加多条 JSONL 记录（同步；保留滚动与清理逻辑）。 */
+	function writeEvents(events) {
+		if (!Array.isArray(events) || !events.length) return;
+		const lines = events.map((e) => JSON.stringify(e.at ? e : { at: now(), ...e })).join("\n");
 		try {
 			ensureDir();
-			appendFileSync(currentFile(at), `${line}\n`, "utf8");
-			appends += 1;
-			if (appends % pruneEvery === 0) prune(at);
+			appendFileSync(currentFile(events[events.length - 1].at ?? now()), `${lines}\n`, "utf8");
+			eventWrites += 1;
+			const before = appends;
+			appends += events.length;
+			if (Math.floor(appends / pruneEvery) !== Math.floor(before / pruneEvery)) prune(now());
 		} catch (err) {
 			log("warn", `事件写入失败：${err instanceof Error ? err.message : String(err)}`);
 		}
 	}
 
-	function bump(id, field, at) {
+	function bumpNow(id, field, at) {
 		if (!id) return;
 		const row = (stats[id] = stats[id] ?? {
 			hint: 0,
@@ -142,15 +153,45 @@ export function createObserver({
 		dirty = true;
 	}
 
+	function eventRecord(evt) {
+		return { at: now(), ...evt };
+	}
+
+	function emitOne(evt) {
+		if (!batch) return writeEvents([eventRecord(evt)]);
+		pendingEvents.push(eventRecord(evt));
+		if (pendingEvents.length >= 120) flush();
+	}
+
+	function bump(id, field, at) {
+		if (!id) return;
+		if (!batch) return bumpNow(id, field, at);
+		pendingBumps.push([id, field, at]);
+		if (pendingBumps.length >= 500) flush();
+	}
+
+	function flush() {
+		if (pendingEvents.length) {
+			writeEvents(pendingEvents.splice(0));
+		}
+		for (const [id, field, at] of pendingBumps.splice(0)) bumpNow(id, field, at);
+		persistStats();
+	}
+
+	function discard() {
+		pendingEvents.length = 0;
+		pendingBumps.length = 0;
+	}
+
 	loadStats();
 
-	return {
+	const api = {
 		/** 一轮开始：turn 递增并记一条。 */
 		startTurn(conv) {
 			const key = conv || "global";
 			const turn = (turns.get(key) ?? 0) + 1;
 			turns.set(key, turn);
-			emit({ ev: "turn", conv: key, turn });
+			emitOne({ ev: "turn", conv: key, turn });
 			return turn;
 		},
 		turnOf(conv) {
@@ -158,51 +199,63 @@ export function createObserver({
 		},
 		/** 工具调用（用于主动调用率）。 */
 		call(toolName, conv) {
-			emit({ ev: "call", n: String(toolName ?? ""), conv: conv || "global", turn: this.turnOf(conv) });
+			emitOne({ ev: "call", n: String(toolName ?? ""), conv: conv || "global", turn: api.turnOf(conv) });
 		},
 		/** 记忆检索命中（一页一行）。 */
 		search(ids, conv) {
-			const turn = this.turnOf(conv);
+			const turn = api.turnOf(conv);
 			for (const id of ids ?? []) {
-				emit({ ev: "search", id, conv: conv || "global", turn });
+				emitOne({ ev: "search", id, conv: conv || "global", turn });
 				bump(id, "search", now());
 			}
 		},
 		/** 提醒注入（按条目逐行，一次 3 条 = 3 行同 turn）。 */
 		hint(ids, conv) {
-			const turn = this.turnOf(conv);
+			const turn = api.turnOf(conv);
 			for (const id of ids ?? []) {
-				emit({ ev: "hint", id, conv: conv || "global", turn });
+				emitOne({ ev: "hint", id, conv: conv || "global", turn });
 				bump(id, "hint", now());
 			}
 		},
 		/** 显式读页/读条。 */
 		read(id, conv) {
-			emit({ ev: "read", id, conv: conv || "global", turn: this.turnOf(conv) });
+			emitOne({ ev: "read", id, conv: conv || "global", turn: api.turnOf(conv) });
 			bump(id, "read", now());
 		},
 		/** 被证实用上（本轮后续工具参数里出现了它的绑定路径/命令）。 */
 		use(id, conv) {
-			emit({ ev: "use", id, conv: conv || "global", turn: this.turnOf(conv) });
+			emitOne({ ev: "use", id, conv: conv || "global", turn: api.turnOf(conv) });
 			bump(id, "used", now());
 		},
 		/** 推了但没用。 */
 		ignore(id, conv) {
-			emit({ ev: "ignore", id, conv: conv || "global", turn: this.turnOf(conv) });
+			emitOne({ ev: "ignore", id, conv: conv || "global", turn: api.turnOf(conv) });
 			bump(id, "ignored", now());
 		},
 		lint(summary) {
-			emit({ ev: "lint", n: String(summary ?? "").slice(0, 120), conv: "global", turn: 0 });
+			emitOne({ ev: "lint", n: String(summary ?? "").slice(0, 120), conv: "global", turn: 0 });
 		},
-		/** 一轮结束：把统计落盘（不用 events 重算）。 */
-		flush() {
-			persistStats();
+		/** 统一批量写入入口：一次追加多条事件并同步更新统计。 */
+		emitBatch(events) {
+			const list = (events ?? []).map((e) => (e && typeof e === "object" ? e : { ev: String(e ?? "") }));
+			writeEvents(list.map((e) => (e.at ? e : { at: now(), ...e })));
+			for (const e of list) {
+				const field = EV_FIELD[e.ev];
+				if (e.id && field) bumpNow(String(e.id), field, Number(e.at) || now());
+			}
 		},
+		/** 一轮结束：批量落盘事件与统计（不用 events 重算）。 */
+		flush,
+		/** 权限收紧/关闭时丢弃尚未落盘的批量事件与统计增量（零写入）。 */
+		discard,
 		statsFor(id) {
 			return stats[id] ?? null;
 		},
 		allStats() {
 			return stats;
+		},
+		get writes() {
+			return eventWrites + statWrites;
 		},
 		/** P0 指标：扫 events 目录现算（量小，只在手动查看时调用）。 */
 		summarize({ sinceMs = 0 } = {}) {
@@ -258,4 +311,5 @@ export function createObserver({
 			};
 		},
 	};
+	return api;
 }

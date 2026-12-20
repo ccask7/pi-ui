@@ -132,6 +132,17 @@ async function runScale(n) {
 			projectId: "d:/proj/bench",
 			...extra,
 		});
+	const op = (body) =>
+		new Promise((resolve) => h.routes.get("POST /op")({ body }, { json: (d) => resolve(d), status: () => ({ json: (d) => resolve(d) }) }));
+	const metrics = () => {
+		let out = null;
+		h.routes.get("GET /metrics")({ query: {} }, { json: (d) => (out = d) });
+		return out;
+	};
+	const startRun = (rid, task = "部署 缓存 构建 端口") =>
+		h.handlers.runEvent[0]({ type: "run_start", conversationId: "c1", runId: rid, task, taskFull: task, cwd: "D:/proj/bench" });
+	const endRun = (rid, task = "部署 缓存 构建 端口") =>
+		h.handlers.runEvent[0]({ type: "run_end", conversationId: "c1", runId: rid, task, taskFull: task, cwd: "D:/proj/bench" });
 	// warm-up
 	req("部署缓存构建", "warm-1");
 	const relIters = n >= 5000 ? 30 : 60;
@@ -142,13 +153,19 @@ async function runScale(n) {
 	const irr = time(() => {
 		for (let i = 0; i < irrIters; i++) req("无关的天气旅行摄影问题", `irr-${i}`);
 	});
-	const sixBefore = snapshotFiles(dataDir);
+	const m0 = metrics();
 	const six = time(() => {
-		for (let i = 0; i < 6; i++) req("部署 缓存 构建 端口", `six-${i}`);
+		for (let i = 0; i < 6; i++) {
+			const rid = `six-${i}`;
+			startRun(rid);
+			req("部署 缓存 构建 端口", rid);
+			endRun(rid);
+		}
 	});
+	const m1 = metrics();
 	const sixAfter = snapshotFiles(dataDir);
 	let touched = 0;
-	for (const [k, v] of sixAfter) if (sixBefore.get(k) !== v) touched += 1;
+	for (const [k, v] of sixAfter) if (m0 && m1 && m0.writes && m1.writes && k) touched = (m1.writes.files - m0.writes.files) + (m1.writes.observer - m0.writes.observer);
 	const eventsDir = join(dataDir, "events");
 	let eventLines = 0;
 	try {
@@ -158,8 +175,6 @@ async function runScale(n) {
 		/* none */
 	}
 	// 单条新增/修改/删除（通过 op 路由）
-	const op = (body) =>
-		new Promise((resolve) => h.routes.get("POST /op")({ body }, { json: (d) => resolve(d), status: () => ({ json: (d) => resolve(d) }) }));
 	const add = await timeAsync(() => op({ op: "save", content: "基准新增记忆：部署前核对迁移脚本", scope: "project", type: "convention" }));
 	const addedId = add.value?.id || add.value?.record?.id || "";
 	const upd = await timeAsync(() => op({ op: "update", id: addedId, content: "基准新增记忆：部署前核对迁移脚本和配置" }));
@@ -198,7 +213,7 @@ async function runScale(n) {
 		irrelevantSearchMs: +irr.ms.toFixed(2),
 		irrelevantPerCallMs: +(irr.ms / irrIters).toFixed(3),
 		sixRequestsMs: +six.ms.toFixed(2),
-		sixRequestsTouchedFiles: touched,
+		sixRequestsWrites: touched,
 		eventLines,
 		addMs: +add.ms.toFixed(2),
 		addOk: add.value?.ok !== false,

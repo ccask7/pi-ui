@@ -75,7 +75,7 @@ export default {
 		const TRASH_TTL_MS = 30 * C.DAY_MS;
 		const HOUSEKEEP_EVERY_MS = 24 * 60 * 60 * 1000;
 
-		const obs = createObserver({ dataDir: dir, log: (lvl, ...args) => host.log(lvl, ...args) });
+		const obs = createObserver({ dataDir: dir, log: (lvl, ...args) => host.log(lvl, ...args), batch: true });
 		const policy = createPolicy({ now: nowMs });
 		const { parseTemporal, decideMemory, analyzeUtterance, rememberClause, clauseForCorrection, disableClause, exclusionSegments } = policy;
 
@@ -89,6 +89,14 @@ export default {
 		let v31Migration = null;
 		let readonly = false;
 		let txAudit = null;
+		let stateDirty = false;
+		function markStateDirty() {
+			stateDirty = true;
+		}
+		function flushState() {
+			if (!stateDirty || readonly) return;
+			persistState();
+		}
 
 		function ensureDirs() {
 			try {
@@ -469,6 +477,7 @@ export default {
 					if (Array.isArray(arr) && arr.length > 5) state.provided[k] = arr.slice(-5);
 				}
 				writeJsonAtomic(stateFile, state);
+				stateDirty = false;
 				return true;
 			} catch {
 				return false;
@@ -1983,7 +1992,7 @@ export default {
 			if (!perm.read) return [];
 			const history = opts.includeHistory === true || opts.includeInvalidated === true;
 			if (history && !perm.trace) return [];
-			const reevalFlag = !!(binding?.runId && modes.runFlags?.[binding.runId]?.excludeOld === true);
+			const reevalFlag = !!(binding?.runId && runFlags.get(binding.runId)?.excludeOld === true);
 			const noOld = !perm.recommendHistory || reevalFlag || opts.excludeOld === true;
 			const types = opts.types ?? (noOld && !history ? allowedTypesForMode("explore", query) : undefined);
 			const scopeKeys = opts.scopeKeys ?? defaultScopeKeys(binding);
@@ -2064,7 +2073,7 @@ export default {
 		function searchCacheSignature(binding, perm) {
 			const convId = binding?.conversationId || "";
 			const runId = binding?.runId || "";
-			const flag = runId ? modes.runFlags?.[runId] : null;
+			const flag = runId ? runFlags.get(runId) : null;
 			return HASH(
 				JSON.stringify({
 					perm,
@@ -2218,10 +2227,9 @@ export default {
 			if (isConversationExcluded(binding.conversationId)) return null;
 			const reEval = analysis.kind === "reevaluate";
 			if (reEval && binding.runId) {
-				modes.runFlags[binding.runId] = { excludeOld: true, at: nowMs() };
-				if (canRecord) persistModes();
+				runFlags.set(binding.runId, { excludeOld: true, at: nowMs() });
 			}
-			const excludeOld = reEval || (!!binding.runId && modes.runFlags?.[binding.runId]?.excludeOld === true);
+			const excludeOld = reEval || (!!binding.runId && runFlags.get(binding.runId)?.excludeOld === true);
 			const noOld = !perm.recommendHistory || excludeOld;
 			const allowPersonal = !isProjectOnly(binding.projectId);
 			let candidates = searchMemories(query, {
@@ -2336,7 +2344,7 @@ export default {
 				cost.injections = (Number(cost.injections) || 0) + 1;
 				cost.injectedTokens = (Number(cost.injectedTokens) || 0) + tokens;
 				cost.autoModelCalls = 0;
-				persistState();
+				markStateDirty();
 				obs.hint(ids, binding.conversationId);
 			}
 			return { text, ids, historyCount: 0, meta: { mode, tokens } };
@@ -2535,6 +2543,7 @@ export default {
 
 		// ---------------------------------------------------------------- 运行事件/反馈
 		const runMeta = new Map();
+		const runFlags = new Map();
 		const runs = new Map();
 		/** 仅本轮的内存记录：不进 JSONL/交接/历史版本，run_end 即清空。 */
 		const runLocal = new Map();
@@ -3235,12 +3244,14 @@ export default {
 					}
 				}
 				obs.flush();
+				flushState();
+			} else {
+				obs.discard();
+				stateDirty = false;
 			}
 			runs.delete(convId);
-			if (ev.runId && modes.runFlags?.[ev.runId]) {
-				delete modes.runFlags[ev.runId];
-				persistModes();
-			}
+			const activeRunId = ev.runId || meta?.runId || "";
+			if (activeRunId) runFlags.delete(activeRunId);
 			let modesChanged = false;
 			if (!endPerm.read && !binding.temporary && getMode(convId) !== "off") {
 				modesChanged = markClosedWindow(convId, false) || modesChanged;
@@ -3496,6 +3507,7 @@ export default {
 				audit: { adds, kills, rejects, misrecordRate: adds > 0 ? Number((kills / adds).toFixed(3)) : null },
 				cost: state.cost ?? {},
 				perRecord: obs.allStats(),
+				writes: { files: store.committedFiles, observer: obs.writes },
 			});
 		});
 

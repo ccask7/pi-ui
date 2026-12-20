@@ -118,6 +118,7 @@ export function createStore({ dir, files, log = () => {}, beforeReplace = () => 
 		const tmp = `${file}.tmp`;
 		writeFileSync(tmp, content, "utf8");
 		renameSync(tmp, file);
+		committedFiles += 1;
 	}
 
 	/** 多文件提交：changed 只放实际变化的 key；失败时保证正式文件回到调用前。 */

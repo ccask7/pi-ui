@@ -257,6 +257,25 @@ describe("C01–C04 一致性与缓存", () => {
 		assert.equal(s.hint, 3);
 		assert.equal(s.use, 1);
 		assert.equal(s.ignore, 1);
+		// batch 模式：同一轮事件与统计合并为 2 次落盘；discard 零写入
+		const bdir = mkdtempSync(join(tmpdir(), "mem-obs-batchmode-"));
+		const b = createObserver({ dataDir: bdir, batch: true });
+		b.startTurn("c1");
+		b.call("memory_search", "c1");
+		b.hint(["a", "a", "b"], "c1");
+		b.search(["a"], "c1");
+		assert.equal(b.writes, 0, "flush 前不落盘");
+		b.flush();
+		assert.equal(b.writes, 2, "一次事件追加 + 一次统计落盘");
+		assert.equal(lines(bdir).length, 6);
+		assert.equal(b.statsFor("a")?.hint, 2);
+		const ddir = mkdtempSync(join(tmpdir(), "mem-obs-discard-"));
+		const d = createObserver({ dataDir: ddir, batch: true });
+		d.startTurn("c1");
+		d.hint(["x"], "c1");
+		d.discard();
+		assert.equal(d.writes, 0);
+		assert.equal(existsSync(join(ddir, "events")), false);
 	});
 
 	it("C08 精简提示后保留低信任声明、关键限制与完整条件", async () => {
