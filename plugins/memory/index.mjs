@@ -307,7 +307,10 @@ export default {
 						}
 						out.push(rec);
 					}
-					records = out.filter((r, i, arr) => arr.findIndex((x) => x.id === r.id) === i);
+					{
+						const seenIds = new Set();
+						records = out.filter((r) => (seenIds.has(r.id) ? false : (seenIds.add(r.id), true)));
+					}
 					{
 						// V3.1 生命周期/权限迁移（幂等）：先只读盘点，再备份并落盘合格项。
 						const mig = migrateRecords(records);
@@ -589,8 +592,10 @@ export default {
 		// ---------------------------------------------------------------- 索引/环境
 		let cwd = "";
 		let index = C.buildIndex(records);
+		const lineCache = new Map();
 		const rebuild = () => {
 			index = C.buildIndex(records);
+			lineCache.clear();
 		};
 
 		function projectKeyOf(pathValue) {
@@ -827,6 +832,7 @@ export default {
 			return excludes.messages.some((m) => m.conversationId === convId && m.messageId === messageId);
 		}
 		function isSourceExcluded(rec) {
+			if (!excludes.conversations.length && !excludes.messages.length) return false;
 			const conv = rec?.source?.conversationId;
 			const msg = rec?.source?.messageId;
 			if (conv && isConversationExcluded(conv)) return true;
@@ -871,9 +877,10 @@ export default {
 			return [...String(text ?? "")].map((ch) => ch.codePointAt(0) >>> 0);
 		}
 		function isTextExcluded(text) {
+			if (!excludes.hashes.length && !(excludes.blocks?.length)) return false;
 			const raw = String(text ?? "");
 			if (!raw) return false;
-			if (excludes.hashes.includes(HASH(raw))) return true;
+			if (excludes.hashes.length && excludes.hashes.includes(HASH(raw))) return true;
 			const blocks = excludes.blocks ?? [];
 			if (!blocks.length) return false;
 			const vals = codePoints(raw);
@@ -1981,6 +1988,14 @@ export default {
 			const types = opts.types ?? (noOld && !history ? allowedTypesForMode("explore", query) : undefined);
 			const scopeKeys = opts.scopeKeys ?? defaultScopeKeys(binding);
 			const natures = opts.natures ?? (noOld && !history ? EXPLORE_ALLOWED_NATURES : undefined);
+			const accessFilter = (rec) => {
+				if (isSourceExcluded(rec)) return false;
+				if (isTextExcluded(rec.content) || isTextExcluded(rec.excerpt)) return false;
+				if (rec.scope !== "global" && binding?.projectId && rec.scopeKey !== binding.projectId) return false;
+				if (rec.scope === "global" && isProjectOnly(binding?.projectId)) return false;
+				if (rec.scope === "task" && !taskAccessible(rec, binding)) return false;
+				return true;
+			};
 			const hits = C.search(records, index, query, {
 				scopeKeys,
 				types,
@@ -1992,6 +2007,7 @@ export default {
 				includeNonRecommendable: opts.includeExperiments === true || opts.includeNonRecommendable === true,
 				limit: C.clampInt(opts.limit, 1, 30, 8),
 				nowMs: now,
+				filter: accessFilter,
 			});
 			const allowed = filterHitsForAccess(hits, binding);
 			const statsAllowed = !readonly && !binding?.temporary && perm.stats && perm.read;
@@ -2033,6 +2049,16 @@ export default {
 			const src = v.source?.quote ? `；当时原话：${String(v.source.quote).slice(0, 120)}` : "";
 			const replaced = rec && rec.version && rec.version > (v.version || 1) ? `；已由当前 v${rec.version} 替代` : "";
 			return `[${h.rec.id}] 历史版本 v${v.version}（不作为现行建议）· ${date} · ${scope}${statusLabel} — ${v.content}${basis}${src}${replaced}`;
+		}
+
+		function renderLineCached(rec, now) {
+			const key = `${rec.id}:${rec.version}:${rec.updatedAt}:${rec.status}:${rec.lastVerifiedAt}:${rec.validUntil}:${rec.verifiedUnknown ? 1 : 0}:${rec.quarantined ? 1 : 0}:${rec.pinned ? 1 : 0}:${C.statusOf(rec, now)}:${Math.floor(now / C.DAY_MS)}`;
+			const hit = lineCache.get(key);
+			if (hit) return hit;
+			const line = C.renderLine(rec, now);
+			if (lineCache.size > 800) lineCache.clear();
+			lineCache.set(key, line);
+			return line;
 		}
 
 		function searchCacheSignature(binding, perm) {
@@ -2093,7 +2119,7 @@ export default {
 				if (entries.length >= maxCandidates) break;
 				const key = `${h.rec.id}:v${h.rec.version || 1}`;
 				if (budget.seen.has(key)) continue;
-				const line = C.renderLine(h.rec, nowMs());
+				const line = renderLineCached(h.rec, nowMs());
 				const extra = h.rec.excerpt ? `\n  原话：${h.rec.excerpt.slice(0, 240)}` : "";
 				const cost = C.estimateTokens(line + extra);
 				if (cost > 800) continue; // 单条建议不超过 800，不截断关键条件

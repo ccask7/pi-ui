@@ -42,11 +42,11 @@ export function migrateRecords(input) {
 	};
 	for (const raw of input ?? []) {
 		summary.total += 1;
-		const rec = { ...raw };
-		if ((Number(rec.policyVersion) || 0) >= POLICY_VERSION) {
-			out.push(rec);
+		if ((Number(raw.policyVersion) || 0) >= POLICY_VERSION) {
+			out.push(raw);
 			continue;
 		}
+		const rec = { ...raw };
 		summary.legacy += 1;
 		const terminal = TERMINAL.has(rec.status) || rec.invalidated === true;
 		if (terminal) summary.preservedTerminal += 1;

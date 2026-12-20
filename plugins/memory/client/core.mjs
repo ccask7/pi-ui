@@ -182,6 +182,9 @@ export function natureOf(rec) {
 }
 
 const CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
+function isCjkCode(cp) {
+	return (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff);
+}
 
 export function clampInt(v, min, max, fallback) {
 	const n = Math.round(Number(v));
@@ -218,13 +221,14 @@ export function tokenize(text) {
 		run = "";
 	};
 	for (const ch of s) {
-		if (CJK_RE.test(ch)) {
+		const cp = ch.codePointAt(0);
+		if (isCjkCode(cp)) {
 			flushWord();
 			run += ch;
 			continue;
 		}
 		flushRun();
-		if (/[a-z0-9_]/.test(ch)) buf += ch;
+		if ((cp >= 48 && cp <= 57) || (cp >= 97 && cp <= 122) || cp === 95) buf += ch;
 		else flushWord();
 	}
 	flushWord();
@@ -232,26 +236,24 @@ export function tokenize(text) {
 	return [...out];
 }
 
-/** 建倒排：term → 记录 id 集合；同时留每条记录自己的词条集合。 */
+/** 建倒排：term → 记录 id 列表，并保留 id → 记录映射（检索时不再重建）。 */
 export function buildIndex(records) {
 	const postings = new Map();
-	const termsById = new Map();
+	const byId = new Map();
 	const list = Array.isArray(records) ? records : [];
 	for (const rec of list) {
 		if (!rec || !rec.id) continue;
-		const terms = new Set(
-			tokenize(
-				`${rec.content ?? ""} ${rec.excerpt ?? ""} ${rec.conditions ?? ""} ${rec.rationale ?? ""} ${(rec.tags ?? []).join(" ")} ${(rec.topics ?? []).join(" ")}`,
-			),
+		byId.set(rec.id, rec);
+		const terms = tokenize(
+			`${rec.content ?? ""} ${rec.excerpt ?? ""} ${rec.conditions ?? ""} ${rec.rationale ?? ""} ${(rec.tags ?? []).join(" ")} ${(rec.topics ?? []).join(" ")}`,
 		);
-		termsById.set(rec.id, terms);
 		for (const t of terms) {
 			let bucket = postings.get(t);
 			if (!bucket) postings.set(t, (bucket = []));
 			bucket.push(rec.id);
 		}
 	}
-	return { postings, termsById, n: termsById.size };
+	return { postings, byId, n: byId.size };
 }
 
 function idfOf(index, term) {
@@ -388,8 +390,8 @@ export function differsCritically(a, b) {
 
 /**
  * 检索。默认只返回仍可用于当前推荐的记录（active、未到复核、未停用/替代/归档）。
- * opts: { scopeKeys?, types?, includeHistory?, includeQuarantined?, includeQuarantinedOnly?,
- *         limit?, nowMs?, excludeIds?, excludeConversationIds? }
+ * opts: { scopeKeys?, types?, natures?, excludeNatures?, includeHistory?, includeQuarantined?,
+ *         includeQuarantinedOnly?, limit?, nowMs?, excludeIds?, excludeConversationIds?, filter? }
  */
 export function search(records, index, query, opts = {}) {
 	const nowMs = Number(opts.nowMs ?? Date.now());
@@ -397,25 +399,43 @@ export function search(records, index, query, opts = {}) {
 	const qTerms = tokenize(query);
 	const wantTypes = Array.isArray(opts.types) && opts.types.length ? new Set(opts.types) : null;
 	const wantScopes = Array.isArray(opts.scopeKeys) && opts.scopeKeys.length ? new Set(opts.scopeKeys) : null;
+	const natures = Array.isArray(opts.natures) && opts.natures.length ? new Set(opts.natures) : null;
+	const excludeNatures =
+		Array.isArray(opts.excludeNatures) && opts.excludeNatures.length ? new Set(opts.excludeNatures) : null;
 	const excludeIds = opts.excludeIds instanceof Set ? opts.excludeIds : new Set(opts.excludeIds ?? []);
 	const excludeConv = new Set(opts.excludeConversationIds ?? []);
-
-	const byId = new Map();
-	for (const rec of records ?? []) if (rec?.id) byId.set(rec.id, rec);
+	const filterHit = typeof opts.filter === "function" ? opts.filter : null;
+	const list = records ?? [];
+	const byId =
+		index?.byId instanceof Map && index.byId.size >= list.length
+			? index.byId
+			: (() => {
+					const m = new Map();
+					for (const rec of list) if (rec?.id) m.set(rec.id, rec);
+					return m;
+				})();
+	const history = opts.includeHistory === true || opts.includeInvalidated === true;
 
 	const candidates = new Map();
 	if (!qTerms.length) {
-		for (const rec of records ?? []) candidates.set(rec.id, { rel: 0, matched: 0, queryTerms: 0 });
+		for (const rec of list) if (rec?.id) candidates.set(rec.id, { rel: 0, matched: 0, queryTerms: 0 });
 	} else {
+		const postings = index?.postings;
 		let totalIdf = 0;
-		for (const t of qTerms) totalIdf += idfOf(index, t);
-		const hits = new Map();
+		const weighted = [];
 		for (const t of qTerms) {
-			for (const id of index.postings.get(t) ?? []) {
-				const cur = hits.get(id) ?? { rel: 0, terms: 0 };
-				cur.rel += idfOf(index, t);
-				cur.terms += 1;
-				hits.set(id, cur);
+			const w = idfOf(index, t);
+			totalIdf += w;
+			weighted.push([t, w]);
+		}
+		const hits = new Map();
+		for (const [t, w] of weighted) {
+			for (const id of postings?.get(t) ?? []) {
+				const cur = hits.get(id);
+				if (cur) {
+					cur.rel += w;
+					cur.terms += 1;
+				} else hits.set(id, { rel: w, terms: 1 });
 			}
 		}
 		for (const [id, h] of hits)
@@ -424,20 +444,18 @@ export function search(records, index, query, opts = {}) {
 
 	const out = [];
 	for (const [id, cand] of candidates) {
-		const relevance = cand.rel;
 		const rec = byId.get(id);
 		if (!rec) continue;
 		if (excludeIds.has(id)) continue;
 		if (rec.source?.conversationId && excludeConv.has(rec.source.conversationId)) continue;
 		if (wantTypes && !wantTypes.has(rec.type)) continue;
 		const recNature = natureOf(rec);
-		if (Array.isArray(opts.natures) && opts.natures.length && !opts.natures.includes(recNature)) continue;
-		if (Array.isArray(opts.excludeNatures) && opts.excludeNatures.includes(recNature)) continue;
+		if (natures && !natures.has(recNature)) continue;
+		if (excludeNatures && excludeNatures.has(recNature)) continue;
 		if (wantScopes && !wantScopes.has(rec.scopeKey ?? rec.scope)) continue;
 		if (opts.includeQuarantinedOnly) {
 			if (rec.quarantined !== true) continue;
 		} else if (rec.quarantined === true && !opts.includeQuarantined) continue;
-		const history = opts.includeHistory === true || opts.includeInvalidated === true;
 		if (rec.invalidated === true && !history) continue;
 		if (opts.includeQuarantined === true && rec.quarantined === true) {
 			/* 显式查隔离区/待确认：允许返回（不参与默认推送） */
@@ -446,15 +464,15 @@ export function search(records, index, query, opts = {}) {
 		} else if (!isUsable(rec, nowMs)) {
 			continue;
 		} else if (!opts.includeNonRecommendable && !isRecommendableNature(recNature)) {
-			// 试验/待定无长期生效资格：普通推荐不返回，仅明确追溯/续接按需展示
 			continue;
 		}
+		if (filterHit && !filterHit(rec)) continue;
 
 		const imp = clampInt(rec.importance, 1, 5, 3);
 		const verified = Number(rec.lastVerifiedAt) || Number(rec.updatedAt) || Number(rec.createdAt) || nowMs;
 		const ageDays = Math.max(0, (nowMs - verified) / DAY_MS);
 		const recency = Math.pow(2, -ageDays / 180);
-		// 相关性优先；状态/复核时间不随使用延后（这里只用核实日期做弱排序）。
+		const relevance = cand.rel;
 		const score =
 			(qTerms.length ? 0.82 * relevance : 0) +
 			0.08 * recency +
