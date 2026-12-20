@@ -77,3 +77,12 @@ node plugins/memory/eval/run.mjs           # 题库（读 ~/.pi-web 的库）
 - **幂等与失败回滚**：同运行同工具调用/写操作重试最多提交一次；`mutate()` 失败回滚，不留下部分更新；UI 复核/确认带 `expectedVersion`，版本冲突明确提示。
 
 验收回归见 `plugins/memory/test/v31.test.mjs`（B01–B14）。
+
+## 优化与模块（V3.1 专项）
+
+- 存储：`lib/store.mjs` 多文件事务（临时文件 + 事务日志哈希 + 备份回滚），启动自动恢复未完成事务，恢复失败只读保护；审计成功记录在提交后写入。
+- 运行：`lib/runtime.mjs` 模式权限交集、排除片段匹配、统一运行对象（预算、临时记忆、工具幂等/返回/使用集合、权限快照与决策）；`memory_search` 缓存统一在运行预算内并按权限/模式/数据版本失效。
+- 检索/注入：`lib/retrieval.mjs` 负责检索、历史版本、预算装填、请求前注入与交接摘要；索引复用 `byId`、IDF 预计算、访问过滤前置。
+- HTTP：`lib/http.mjs` 管理界面路由；`lib/observe.mjs` 支持事件/统计批量落盘（默认逐条兼容，插件按运行批量）与零写入丢弃；状态文件仅在运行结束/事务提交时合并写入。
+- `decideMemory` 统一输出 `lifetime`/`excludeOld`/`requiresConfirmation`；重新评估与历史追溯表达优先于普通疑问句。
+- 基准与报告：`npm run bench:memory`（隔离临时目录，0/14/100/1000/5000 条）；`docs/memory-optimization-report.md`、`docs/memory-optimization-baseline.json`、`docs/memory-optimization-after.json`。回归新增 `test/optimization.test.mjs`（C01–C10）。

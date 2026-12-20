@@ -10,7 +10,6 @@
  *   - 幂等：policyVersion=2 的记录不再处理。
  */
 import * as C from "../client/core.mjs";
-
 export const POLICY_VERSION = 2;
 const DAY_MS = C.DAY_MS;
 const TERMINAL = new Set([
@@ -19,8 +18,6 @@ const TERMINAL = new Set([
 	C.STATUS.superseded,
 	C.STATUS.expired,
 ]);
-
-/** 只读盘点/迁移（返回新数组与不含正文的计数摘要）。 */
 export function migrateRecords(input) {
 	const now = Date.now();
 	const out = [];
@@ -53,11 +50,7 @@ export function migrateRecords(input) {
 		let status = rec.status;
 		let quarantined = rec.quarantined === true;
 		let quarantineReason = rec.quarantineReason;
-
-		// 1) 内容性质：旧数据没有 nature，按内容/类型保守分类（不默认永久约定）
 		let nature = C.NATURES.includes(rec.nature) ? rec.nature : C.classifyNature(rec.content, { type: rec.type });
-
-		// 2) 作用域依据与隔离
 		let scopeBasis = rec.scopeBasis;
 		if (rec.scope === "global") {
 			const confirmedPreference =
@@ -74,7 +67,6 @@ export function migrateRecords(input) {
 				summary.globalQuarantined += 1;
 			}
 		} else if (rec.scope === "task") {
-			// 新版本地任务 ID 形如 t_xxx；旧版借用对话 ID/缺失归属一律隔离
 			const validTaskId = !!rec.taskId && rec.taskId !== "unknown" && String(rec.taskId).startsWith("t_");
 			if (!validTaskId) {
 				quarantined = true;
@@ -94,8 +86,6 @@ export function migrateRecords(input) {
 				summary.unownedProject += 1;
 			}
 		}
-
-		// 3) 复核期限：按 nature 从原核实时间计算；不能通过重分类延长原到期时间
 		const lastVerified = Number(rec.lastVerifiedAt) || 0;
 		if (lastVerified <= 0 || rec.verifiedUnknown === true) {
 			rec.verifiedUnknown = true;
@@ -122,7 +112,6 @@ export function migrateRecords(input) {
 			if (stricterDue > 0) rec.reviewAt = stricterDue;
 			if (stricterDue > 0 && stricterDue <= now && !terminal && !quarantined) status = C.STATUS.needs_review;
 		}
-
 		if (nature === "experiment" || nature === "tentative") {
 			summary.experimentRetired += 1;
 			if (!terminal && !quarantined) status = C.STATUS.needs_review; // 退出推荐，仍可追溯
@@ -133,7 +122,6 @@ export function migrateRecords(input) {
 		} else {
 			summary.methodReclass += 1;
 		}
-
 		rec.nature = nature;
 		rec.natureBasis = rec.natureBasis || "v31-migration";
 		rec.policyVersion = POLICY_VERSION;
@@ -152,8 +140,6 @@ export function migrateRecords(input) {
 	}
 	return { records: out, summary };
 }
-
-/** 只读盘点：不修改输入，输出不含正文的迁移摘要。 */
 export function previewMigration(input) {
 	const r = migrateRecords(input);
 	return { changed: r.summary.changed, summary: r.summary };

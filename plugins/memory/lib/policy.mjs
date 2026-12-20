@@ -5,27 +5,20 @@
  * 零 I/O、零宿主依赖，可独立单测。
  */
 import * as C from "../client/core.mjs";
-
 const DAY_MS = C.DAY_MS;
-
 function dayStart(ms) {
 	const d = new Date(ms);
 	d.setHours(0, 0, 0, 0);
 	return d.getTime();
 }
-
 function endOfDay(ms) {
 	return dayStart(ms) + DAY_MS - 1;
 }
-
 function endOfWeek(ms) {
 	const d = new Date(dayStart(ms));
 	const dow = d.getDay() === 0 ? 7 : d.getDay(); // 周一=1 ... 周日=7
 	return d.getTime() + (7 - dow + 1) * DAY_MS - 1;
 }
-
-/** 明确要求全局/个人记忆的正向表达（不含否定；否定在 decideScope 优先处理）。
- *  「全局生效」「跨项目共享」等孤立词组无授权效力，必须明确针对记忆保存/使用范围。 */
 export function isExplicitPersonalScope(text) {
 	const s = String(text ?? "");
 	if (/(保存为|存为|设为|标记为|记为|作为|保存到)\s*(个人|全局)\s*(记忆|偏好|规则|范围)?/.test(s)) return true;
@@ -36,8 +29,6 @@ export function isExplicitPersonalScope(text) {
 	if (/(以后|今后|无论|不管)[^。；,，\n]{0,10}所有项目|不管哪个项目|不限于当前项目/.test(s)) return true;
 	return false;
 }
-
-/** 范围判断（优先级）：明确禁止跨项目 → 明确限定当前项目 → 明确全局保存 → 默认当前项目。 */
 export function decideScope(text) {
 	const s = String(text ?? "");
 	const denyGlobal =
@@ -51,9 +42,7 @@ export function decideScope(text) {
 	if (isExplicitPersonalScope(s)) return { scope: "personal", denyGlobal: false, explicit: true, locked: false };
 	return { scope: "project", denyGlobal: false, explicit: false, locked: false };
 }
-
 export function createPolicy({ now = () => Date.now() } = {}) {
-	/** 时间/范围/临时性判断（保存请求与长期授权分离）。 */
 	function parseTemporal(text) {
 		const s = String(text ?? "");
 		const t = now();
@@ -62,22 +51,17 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 		let trial = false;
 		const scopeInfo = decideScope(s);
 		const personalAsked = scopeInfo.scope === "personal";
-		// 仅本轮：只存在于运行内存，不写 JSONL/交接/历史版本
 		const roundOnly = /(本轮|这一轮|这轮|本轮内|仅本轮|本次对话|当前这一轮|这次(?!.*(?:任务|项目))|本次(?!任务))/.test(s);
 		if (/这个任务|当前任务|本次任务|阶段性|阶段内|这个项目先/.test(s)) taskScoped = true;
 		if (/先试试|试试看|先试一下|先试试看|试验一下|试一下看看|实验一下|看看效果|看一下效果|先这样用|先试着/.test(s)) trial = true;
-		// 只是测试/假设/猜测：保存但不生效（待确认）
 		const tentative =
 			/(只是|仅仅|单纯|不过是)(?:一个)?(?:测试|试验|实验|假设|猜测|想法|草稿)|(?:测试|试验|实验)(?:方案|性质|阶段)|假设方案|不确定的方案|可能只是|后续?(?:可能)?(?:会)?(?:改|调整|变化)|后面再定|回头再定|以后再定|以后再说|待定/.test(
 				s,
 			);
-		// 暂时/先按这个：阶段性要求（当前任务范围，不变成跨任务长期规范）
 		const temporary =
 			/(暂时|暂定|阶段性|阶段内|先按这个(?:来)?|先这样(?:用|执行)?|先这么(?:用|办|做)?|临时(?!目录|文件|表|端口|变量|路径|文件夹|配置|环境|服务|数据|缓存|值))/.test(
 				s,
 			);
-		// 只有明确表达「这条记忆有效 N 天 / 接下来 N 天先这样」才解析为截止日期；
-		// 「日志保留 30 天 / 备份保留 7 天」属于事实内容，不是记忆有效期。
 		const days =
 			/(?:这条(?:记忆)?|该条(?:记忆)?|此记忆|这条规则|该规则|本约定|(?:记忆|规则|约定)[^。；;，,\n]{0,8}?有效(?:期)?(?:为|是|:)?)\s*[^。；;，,\n]{0,16}?(\d+)\s*天|(?:接下来|未来|这)\s*(\d+)\s*天(?:内|之内)?\s*(?:先|暂时|只|按)|(?:先|暂时)(?:按|用|执行)[^。；;，,\n]{0,8}?(\d+)\s*天/.exec(
 				s,
@@ -104,8 +88,6 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 			explicitDeadline: validUntil > 0,
 		};
 	}
-
-	/** 统一记忆决策：操作 / 范围 / 性质 / 有效期 / 确认状态（关键维度不确定时不形成正式长期记忆）。 */
 	function decideMemory(text) {
 		const raw = String(text ?? "");
 		const analysis = analyzeUtterance(raw);
@@ -177,23 +159,17 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 			temporal,
 		};
 	}
-
-	/** 写入意图（优先级）：禁止记录 → 引用/讨论/疑问/探索 → 停用/更正 → 明确保存。 */
 	function analyzeUtterance(text) {
 		const raw = String(text ?? "").trim();
 		if (!raw) return { kind: "none" };
-		// 1) 禁止记录
 		const negRemember =
 			/(不要|别|不用|无需|不必|禁止|忘记|忘掉)\s*(记住|记下|记录|保存|记着|记下来|写入|存下来|这段|这条)/.test(raw) ||
 			/(别记|不要记|不要保存|忘记这|忘掉这)/.test(raw);
 		if (negRemember) return { kind: "negated-remember" };
-
-		// 2) 引用、讨论、元讨论、疑问、探索：不能当作保存授权
 		const quotedExample =
 			/(例如|比如|假如|如果|假设|举例|打个比方)[^。！？\n]{0,40}(记住|记一下|记着|以后都)/.test(raw) ||
 			/["'“「『][^"'”」』]{0,60}(记住|记一下|记着|以后都|不要再|别再)[^"'”」』]{0,60}["'“」』]/.test(raw);
 		if (quotedExample) return { kind: "quoted-example" };
-		// 历史追溯与重新评估优先于普通疑问句，避免「当时为什么选择…」「有更好的方法吗」被误判为普通提问
 		if (/(当时为什么|当时怎么|上次为什么|之前为什么|原来的理由|原先的理由|为什么采用|为什么选|历史版本|旧版本|回顾.*理由)/.test(raw)) {
 			return { kind: "trace-intent" };
 		}
@@ -222,8 +198,6 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 		) {
 			return { kind: "question" };
 		}
-
-		// 3) 明确的确认/删除/恢复/停用/更正优先于新增记忆
 		if (
 			/(确认|核实)(这条|那条|该条|这个)(记忆|决定|记录|条目)?(仍然|继续|还)?(有效|适用)?/.test(raw) ||
 			/这条(记忆|决定|记录|条目)?(仍然|继续|还)(有效|适用)/.test(raw) ||
@@ -251,19 +225,15 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 				raw,
 			);
 		if (correction) return { kind: "correction" };
-		// 4) 明确保存请求：句首纯记忆请求，或明确否定规则（以后不要/别再…）
 		const explicitRequest = /^(请|麻烦|帮我|请你|帮忙|麻烦你)?\s*(记住|记一下|记着|记下来|记录一下|记一条)/.test(raw);
 		const negRule = /(以后不要|以后别|再也别|不要再|别再)/.test(raw);
 		const devInstruction = /(把|将|这里|这个|按钮|背景|布局|样式).{0,12}(改为|改成|改用|换成)/.test(raw);
 		if (explicitRequest || (negRule && !devInstruction && !memoryWord)) return { kind: "remember" };
 		if (negRule && !devInstruction && /(自动提交|提交代码|默认|以后|禁止)/.test(raw)) {
-			// 例如「以后不要自动提交代码」：没有「记住」字样但表达了长期约束
 			return { kind: "remember" };
 		}
 		return { kind: "none" };
 	}
-
-	/** 只移除纯记忆请求前缀，保留否定/时间/范围等实际语义。 */
 	function rememberClause(task) {
 		let t = String(task ?? "").trim();
 		if (!t) return "";
@@ -272,8 +242,6 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 		t = t.replace(/[。.!！\s]+$/u, "");
 		return t;
 	}
-
-	/** 从明确更正语句里去掉更正标记，保留要更正的事实与限定条件。 */
 	function clauseForCorrection(task) {
 		const raw = String(task ?? "").trim();
 		if (!raw) return "";
@@ -285,8 +253,6 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 		body = body.replace(/[。.!！\s]+$/u, "");
 		return body;
 	}
-
-	/** 从「不要再参考之前的端口 8788」里提取用于定位旧记忆的主题。 */
 	function disableClause(task) {
 		const raw = String(task ?? "").trim();
 		if (!raw) return "";
@@ -298,8 +264,6 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 		body = body.replace(/[。.!！\s]+$/u, "");
 		return body || raw;
 	}
-
-	/** 把「不要记住这段：X」拆成若干可哈希匹配的片段（调用方只存哈希/长度）。 */
 	function exclusionSegments(text) {
 		const raw = String(text ?? "").trim();
 		if (!raw) return [];
@@ -326,6 +290,5 @@ export function createPolicy({ now = () => Date.now() } = {}) {
 		}
 		return [...out];
 	}
-
 	return { parseTemporal, decideMemory, analyzeUtterance, rememberClause, clauseForCorrection, disableClause, exclusionSegments };
 }

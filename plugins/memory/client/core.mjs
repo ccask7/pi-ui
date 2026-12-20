@@ -9,10 +9,7 @@
  *   - 建议（quarantined / pending）与正式内容分开存放，未确认前不参与推荐。
  *   - 相关性/关键词只做本地筛选，不调用模型。
  */
-
-/** 7 类记忆。类型决定复核周期与排序偏好，不决定生死。 */
 export const TYPES = ["task", "pitfall", "decision", "convention", "fact", "glossary", "preference"];
-
 export const TYPE_LABEL = {
 	task: "任务",
 	pitfall: "坑",
@@ -22,14 +19,8 @@ export const TYPE_LABEL = {
 	glossary: "术语",
 	preference: "偏好",
 };
-
-/** 范围：global = 个人（跨项目），project = 当前项目，task = 当前任务。 */
 export const SCOPES = ["global", "project", "task"];
-
-/** 作用域展示名。 */
 export const SCOPE_LABEL = { global: "个人", project: "项目", task: "任务" };
-
-/** 记忆状态（正式）。待确认/隔离区单独用 quarantined 标记。 */
 export const STATUS = {
 	active: "active",
 	needs_review: "needs_review",
@@ -38,7 +29,6 @@ export const STATUS = {
 	archived: "archived",
 	expired: "expired",
 };
-
 export const STATUS_LABEL = {
 	active: "有效",
 	needs_review: "待复核",
@@ -48,8 +38,6 @@ export const STATUS_LABEL = {
 	expired: "已失效",
 	pending: "待确认",
 };
-
-/** 对话记忆模式（§5.1）。 */
 export const MODES = ["standard", "explore", "readonly", "off"];
 export const MODE_LABEL = {
 	standard: "标准",
@@ -57,8 +45,6 @@ export const MODE_LABEL = {
 	readonly: "仅读取",
 	off: "关闭",
 };
-
-/** 复核周期（天）。0 = 默认持续（偏好/约定/术语/任务）。 */
 export const REVIEW_DAYS = {
 	fact: 7,
 	pitfall: 30,
@@ -68,12 +54,8 @@ export const REVIEW_DAYS = {
 	glossary: 0,
 	task: 0,
 };
-
 export const PREFERENCE_REVIEW_REMIND_DAYS = 90;
-/** 任务交接/建议默认时间参数。 */
 export const DAY_MS = 86_400_000;
-
-/** V3.1 内容性质：生命周期由 nature 决定（type 仅用于展示与兼容）。 */
 export const NATURES = [
 	"experiment",
 	"tentative",
@@ -102,7 +84,6 @@ export const NATURE_LABEL = {
 	exception: "项目例外",
 	unknown: "未分类",
 };
-/** 各性质默认复核周期（天）；0 = 持续至撤销/截止；-1 = 无长期生效资格。 */
 export const REVIEW_DAYS_BY_NATURE = {
 	env_fact: 7,
 	method: 30,
@@ -120,8 +101,6 @@ export const REVIEW_DAYS_BY_NATURE = {
 export function isRecommendableNature(nature) {
 	return nature !== "experiment" && nature !== "tentative";
 }
-
-/** 根据正文与提示分类内容性质（本地规则，不调用模型）。 */
 export function classifyNature(text, opts = {}) {
 	const s = String(text ?? "");
 	const type = opts.type;
@@ -130,9 +109,7 @@ export function classifyNature(text, opts = {}) {
 			s,
 		);
 	if (/(简称|指的是|术语|别名|代号|黑话)/.test(s)) return "glossary";
-	if (/(偏好|喜欢|风格|语气|回答.*(用|要|保持|简洁|简短|详细)|尽量简短|简洁回答|用中文|用英文|所有项目回答)/.test(s)) {
-		return "preference";
-	}
+	if (/(偏好|喜欢|风格|语气|回答.*(用|要|保持|简洁|简短|详细)|尽量简短|简洁回答|用中文|用英文|所有项目回答)/.test(s)) { return "preference"; }
 	if (env) return "env_fact";
 	if (
 		/(先试试|试试看|先试一下|先试试看|试验一下|试一下看看|实验一下|测试方案|试验方案|探索性|尝试一下|先试着)/.test(
@@ -148,9 +125,7 @@ export function classifyNature(text, opts = {}) {
 	) {
 		return "tentative";
 	}
-	if (/(必须|务必|一律|统一|禁止|不要|提交前|迁移前|发布前|上线前|始终|长期|永久|以后都|约束|规范)/.test(s)) {
-		return "constraint";
-	}
+	if (/(必须|务必|一律|统一|禁止|不要|提交前|迁移前|发布前|上线前|始终|长期|永久|以后都|约束|规范)/.test(s)) { return "constraint"; }
 	if (/(决定|选型|架构|选定|否决|取舍|最终方案|定了)/.test(s)) return "decision";
 	if (
 		/(有效期|保留期?|过期时间|持续\s*\d+\s*天|保留\s*\d+\s*天|(?:订单|用户登录|证书|会话|登录状态)[^。；;\n]{0,10}(?:超过|保留|持续|有效|过期|关闭)|价格|数量|限制|规则)/.test(
@@ -173,38 +148,27 @@ export function classifyNature(text, opts = {}) {
 	if (type === "fact") return "fact";
 	return "unknown";
 }
-
-/** 记录性质：显式 nature 优先，否则从内容推断（旧数据/兼容）。 */
 export function natureOf(rec) {
 	const n = rec?.nature;
 	if (NATURES.includes(n)) return n;
 	return classifyNature(rec?.content ?? "", { type: rec?.type });
 }
-
 const CJK_RE = /[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]/;
 function isCjkCode(cp) {
 	return (cp >= 0x3400 && cp <= 0x4dbf) || (cp >= 0x4e00 && cp <= 0x9fff) || (cp >= 0xf900 && cp <= 0xfaff);
 }
-
 export function clampInt(v, min, max, fallback) {
 	const n = Math.round(Number(v));
 	if (!Number.isFinite(n)) return fallback;
 	return Math.min(max, Math.max(min, n));
 }
-
 export function scopeKind(rec) {
 	return rec?.scope === "global" ? "personal" : "project";
 }
-
-/** 记录此刻的有效强度（V3 只保留给旧界面/历史数据参考，不决定生命周期）。 */
 export function effectiveStrength(rec, nowMs) {
 	if (isUsable(rec, nowMs)) return 1;
 	return 0;
 }
-
-/**
- * 分词：中文按两字滑窗、英文/数字按词（小写）。返回去重后的词条数组。
- */
 export function tokenize(text) {
 	const s = String(text ?? "").toLowerCase();
 	const out = new Set();
@@ -235,8 +199,6 @@ export function tokenize(text) {
 	flushRun();
 	return [...out];
 }
-
-/** 建倒排：term → 记录 id 列表，并保留 id → 记录映射（检索时不再重建）。 */
 export function buildIndex(records) {
 	const postings = new Map();
 	const byId = new Map();
@@ -255,13 +217,10 @@ export function buildIndex(records) {
 	}
 	return { postings, byId, n: byId.size };
 }
-
 function idfOf(index, term) {
 	const df = index.postings.get(term)?.length ?? 0;
 	return Math.log(1 + (index.n || 1) / (df + 0.5));
 }
-
-/** 复核周期（天）：优先显式 nature，其次旧类型/兼容规则；不再把无法分类归入永久约定。 */
 export function reviewDaysOf(rec) {
 	if (rec && NATURES.includes(rec.nature)) {
 		const days = REVIEW_DAYS_BY_NATURE[rec.nature];
@@ -275,7 +234,6 @@ export function reviewDaysOf(rec) {
 	if (days === -1) return 0;
 	return Number.isFinite(days) ? days : 30;
 }
-
 export function isRecommendable(rec, nowMs = Date.now()) {
 	if (!rec) return false;
 	if (rec.quarantined === true) return false;
@@ -283,8 +241,6 @@ export function isRecommendable(rec, nowMs = Date.now()) {
 	if (!isRecommendableNature(natureOf(rec))) return false;
 	return statusOf(rec, nowMs) === STATUS.active;
 }
-
-/** 复核到期时间（0 = 不需要复核 / 无可靠核实时间）。 */
 export function reviewDueAt(rec) {
 	const explicit = Number(rec?.reviewAt);
 	if (Number.isFinite(explicit) && explicit > 0) return explicit;
@@ -294,24 +250,18 @@ export function reviewDueAt(rec) {
 	if (!base) return 0;
 	return base + days * DAY_MS;
 }
-
-/** 是否超过明确截止日期。 */
 export function isExpired(rec, nowMs = Date.now()) {
 	if (!rec) return true;
 	if (rec.status === STATUS.expired) return true;
 	const until = Number(rec?.validUntil);
 	return Number.isFinite(until) && until > 0 && until <= nowMs;
 }
-
-/** 是否到复核时间（含存量无可靠核实时间的记录：不把升级当天当核实日）。 */
 export function isReviewDue(rec, nowMs = Date.now()) {
 	if (!rec) return true;
 	if (rec.verifiedUnknown === true) return true;
 	const due = reviewDueAt(rec);
 	return due > 0 && due <= nowMs;
 }
-
-/** 当前状态（显式状态优先，其次截止/复核派生）。 */
 export function statusOf(rec, nowMs = Date.now()) {
 	if (!rec) return STATUS.disabled;
 	const s = rec.status;
@@ -321,16 +271,12 @@ export function statusOf(rec, nowMs = Date.now()) {
 	if (isReviewDue(rec, nowMs)) return STATUS.needs_review;
 	return STATUS.active;
 }
-
-/** 有效（可进入默认推荐）。 */
 export function isUsable(rec, nowMs = Date.now()) {
 	if (!rec) return false;
 	if (rec.quarantined === true) return false;
 	if (rec.supersededBy) return false;
 	return statusOf(rec, nowMs) === STATUS.active;
 }
-
-/** 是否可被普通检索返回（有效 + 待复核；不含停用/替代/归档）。 */
 export function isRetrievable(rec, nowMs = Date.now()) {
 	if (!rec) return false;
 	if (rec.quarantined === true) return false;
@@ -338,20 +284,15 @@ export function isRetrievable(rec, nowMs = Date.now()) {
 	const st = statusOf(rec, nowMs);
 	return st === STATUS.active || st === STATUS.needs_review;
 }
-
-/** 旧接口兼容：作废/过期/停用/替代 = 不可用。 */
 export function isInvalidated(rec, nowMs = Date.now()) {
 	if (!rec) return true;
 	if (rec.invalidated === true) return true;
 	const st = statusOf(rec, nowMs);
 	return st === STATUS.expired || st === STATUS.disabled || st === STATUS.superseded || st === STATUS.archived;
 }
-
 export function isVisible(rec, nowMs = Date.now()) {
 	return isUsable(rec, nowMs);
 }
-
-/** 估算 token（中文按字、英文按 ~4 字符；保守留余量）。 */
 export function estimateTokens(text) {
 	const s = String(text ?? "");
 	let cjk = 0;
@@ -362,8 +303,6 @@ export function estimateTokens(text) {
 	}
 	return cjk + Math.ceil(other / 3);
 }
-
-/** 关键差异 token：数字、路径、命令/引号内容、否定词。相似度不能裁定这些变化。 */
 export function criticalTokens(text) {
 	const s = String(text ?? "");
 	const out = new Set();
@@ -372,14 +311,11 @@ export function criticalTokens(text) {
 		out.add(`path:${m[0].trim().toLowerCase().replace(/\\/g, "/")}`);
 	for (const m of s.matchAll(/[`"“]([^`"”]+)[`"”]/g)) out.add(`lit:${m[1].toLowerCase()}`);
 	for (const m of s.matchAll(/\b[A-Za-z][A-Za-z0-9_.-]*\/[A-Za-z0-9_.@-]+\b/g)) out.add(`cmd:${m[0].toLowerCase()}`);
-	// 英文命令/包名（npm/pnpm、apt/brew 等）变化不能被当作同一结论
 	for (const m of s.matchAll(/\b[A-Za-z][A-Za-z0-9_]{1,}\b/g)) out.add(`w:${m[0].toLowerCase()}`);
 	const neg = (s.match(/不要|不能|别|禁止|不再|无需|不用|never|don't|do not|not\s|no\s/gi) ?? []).length;
 	out.add(`neg:${Math.min(3, neg)}`);
 	return [...out].sort();
 }
-
-/** 两条结论是否在关键 token 上不同（不同则禁止合并）。 */
 export function differsCritically(a, b) {
 	const A = criticalTokens(a);
 	const B = criticalTokens(b);
@@ -387,12 +323,6 @@ export function differsCritically(a, b) {
 	for (let i = 0; i < A.length; i += 1) if (A[i] !== B[i]) return true;
 	return false;
 }
-
-/**
- * 检索。默认只返回仍可用于当前推荐的记录（active、未到复核、未停用/替代/归档）。
- * opts: { scopeKeys?, types?, natures?, excludeNatures?, includeHistory?, includeQuarantined?,
- *         includeQuarantinedOnly?, limit?, nowMs?, excludeIds?, excludeConversationIds?, filter? }
- */
 export function search(records, index, query, opts = {}) {
 	const nowMs = Number(opts.nowMs ?? Date.now());
 	const limit = clampInt(opts.limit, 1, 50, 8);
@@ -415,7 +345,6 @@ export function search(records, index, query, opts = {}) {
 					return m;
 				})();
 	const history = opts.includeHistory === true || opts.includeInvalidated === true;
-
 	const candidates = new Map();
 	if (!qTerms.length) {
 		for (const rec of list) if (rec?.id) candidates.set(rec.id, { rel: 0, matched: 0, queryTerms: 0 });
@@ -441,7 +370,6 @@ export function search(records, index, query, opts = {}) {
 		for (const [id, h] of hits)
 			candidates.set(id, { rel: totalIdf > 0 ? h.rel / totalIdf : 0, matched: h.terms, queryTerms: qTerms.length });
 	}
-
 	const out = [];
 	for (const [id, cand] of candidates) {
 		const rec = byId.get(id);
@@ -458,7 +386,6 @@ export function search(records, index, query, opts = {}) {
 		} else if (rec.quarantined === true && !opts.includeQuarantined) continue;
 		if (rec.invalidated === true && !history) continue;
 		if (opts.includeQuarantined === true && rec.quarantined === true) {
-			/* 显式查隔离区/待确认：允许返回（不参与默认推送） */
 		} else if (history) {
 			if (!opts.includeQuarantined && rec.quarantined === true) continue;
 		} else if (!isUsable(rec, nowMs)) {
@@ -467,7 +394,6 @@ export function search(records, index, query, opts = {}) {
 			continue;
 		}
 		if (filterHit && !filterHit(rec)) continue;
-
 		const imp = clampInt(rec.importance, 1, 5, 3);
 		const verified = Number(rec.lastVerifiedAt) || Number(rec.updatedAt) || Number(rec.createdAt) || nowMs;
 		const ageDays = Math.max(0, (nowMs - verified) / DAY_MS);
@@ -497,8 +423,6 @@ export function search(records, index, query, opts = {}) {
 	);
 	return out.slice(0, limit);
 }
-
-/** 相对时间（工具输出与界面共用）。 */
 export function relTime(ms, nowMs = Date.now()) {
 	const t = Number(ms) || 0;
 	if (!t) return "时间未知";
@@ -508,7 +432,6 @@ export function relTime(ms, nowMs = Date.now()) {
 	if (diff < 30 * DAY_MS) return `${Math.round(diff / DAY_MS)} 天前`;
 	return `${Math.round(diff / (30 * DAY_MS))} 个月前`;
 }
-
 export function formatDate(ms) {
 	const t = Number(ms) || 0;
 	if (!t) return "未知";
@@ -516,7 +439,6 @@ export function formatDate(ms) {
 	const pad = (n) => String(n).padStart(2, "0");
 	return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
-
 export const TYPE_ALIASES = {
 	坑: "pitfall",
 	错误: "pitfall",
@@ -528,7 +450,6 @@ export const TYPE_ALIASES = {
 	偏好: "preference",
 	任务: "task",
 };
-
 export function guessType(text) {
 	const s = String(text ?? "");
 	if (
@@ -544,8 +465,6 @@ export function guessType(text) {
 	if (/简称|代号|指的是|黑话|叫它/i.test(s)) return "glossary";
 	return "convention";
 }
-
-/** 一条记忆的单行表示（列表、工具输出、图上详情共用）。 */
 export function renderLine(rec, nowMs = Date.now()) {
 	const type = TYPE_LABEL[rec?.type] ?? rec?.type ?? "?";
 	const nature = natureOf(rec);
@@ -560,8 +479,6 @@ export function renderLine(rec, nowMs = Date.now()) {
 	const tail = flags.length ? ` · ${flags.join("/")}` : "";
 	return `[${rec?.id}] ${type}/${NATURE_LABEL[nature] ?? nature} · ${SCOPE_LABEL[rec?.scope] ?? rec?.scope ?? "?"}${vtxt}${tail} — ${rec?.content ?? ""}`;
 }
-
-/** 历史版本检索：只匹配 versions[] 中带当时归属证据的旧版（先按权限筛父记录/版本，再排序）。 */
 export function searchVersions(records, query, opts = {}) {
 	const qTerms = tokenize(query);
 	if (!qTerms.length) return [];
@@ -583,7 +500,6 @@ export function searchVersions(records, query, opts = {}) {
 		}
 	}
 	out.sort((a, b) => b.relevance - a.relevance || (Number(b.version.at) || 0) - (Number(a.version.at) || 0));
-	// id + version 去重
 	const seen = new Set();
 	const dedup = [];
 	for (const h of out) {
@@ -595,8 +511,6 @@ export function searchVersions(records, query, opts = {}) {
 	}
 	return dedup;
 }
-
-/** 脱敏：命中即拒绝写入（密钥/令牌/密码/私钥），返回命中的规则名。 */
 const SECRET_RULES = [
 	["私钥块", /-----BEGIN [A-Z ]*PRIVATE KEY-----/],
 	["OpenAI/Anthropic 风格 key", /\b(?:sk|sk-ant|sk-proj)-[A-Za-z0-9_-]{16,}/],
@@ -607,18 +521,14 @@ const SECRET_RULES = [
 	["连接串带凭据", /\b[a-z]+:\/\/[^\s:@/]+:[^\s@/]{6,}@/i],
 	["长十六进制串", /\b[0-9a-f]{32,}\b/i],
 ];
-
 export function redact(text) {
 	const s = String(text ?? "");
 	for (const [name, re] of SECRET_RULES) if (re.test(s)) return { hit: name };
 	return { hit: null };
 }
-
-/** 删除指纹：归一化词条集合。 */
 export function fingerprint(content) {
 	return tokenize(content).sort().slice(0, 160);
 }
-
 export function jaccard(a, b) {
 	const A = new Set(a ?? []);
 	const B = new Set(b ?? []);
@@ -627,7 +537,6 @@ export function jaccard(a, b) {
 	for (const x of A) if (B.has(x)) inter += 1;
 	return inter / (A.size + B.size - inter);
 }
-
 export function hitsBlacklist(entry, list, threshold = 0.8) {
 	const fp = fingerprint(entry?.content ?? "");
 	for (const item of list ?? []) {
@@ -637,7 +546,6 @@ export function hitsBlacklist(entry, list, threshold = 0.8) {
 	}
 	return false;
 }
-
 export function normalizeTopics(raw) {
 	const list = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(/[,，;；]/) : [];
 	const out = [];
@@ -657,8 +565,6 @@ export function normalizeTopics(raw) {
 	}
 	return out;
 }
-
-/** 写入归一化：把工具/界面/存量记录统一成 V3 记录。 */
 export function normalizeRecord(raw, nowMs = Date.now()) {
 	const r = raw && typeof raw === "object" ? raw : {};
 	const type = TYPES.includes(r.type) ? r.type : "pitfall";
@@ -694,7 +600,6 @@ export function normalizeRecord(raw, nowMs = Date.now()) {
 			at: Number(v.at) || created,
 			author: ["user", "agent", "auto", "import"].includes(v.author) ? v.author : "agent",
 			status: String(v.status ?? "").slice(0, 24),
-			// 版本快照的当时归属证据（旧版缺少这些字段时不自动展示历史版本）
 			scope: SCOPES.includes(v.scope) ? v.scope : undefined,
 			scopeKey: v.scopeKey ? String(v.scopeKey).slice(0, 160) : undefined,
 			taskId: v.taskId ? String(v.taskId).slice(0, 120) : undefined,

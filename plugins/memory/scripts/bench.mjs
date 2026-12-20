@@ -163,6 +163,21 @@ async function runScale(n) {
 		}
 	});
 	const m1 = metrics();
+	const m2 = metrics();
+	const single = time(() => {
+		startRun("single");
+		for (let i = 0; i < 6; i++) req("部署 缓存 构建 端口", "single");
+		endRun("single");
+	});
+	const m3 = metrics();
+	const singleWrites =
+		m2 && m3 && m2.writes && m3.writes
+			? {
+					total: m3.writes.files - m2.writes.files + (m3.writes.observer - m2.writes.observer),
+					files: m3.writes.files - m2.writes.files,
+					observer: m3.writes.observer - m2.writes.observer,
+				}
+			: { total: 0, files: 0, observer: 0 };
 	const sixAfter = snapshotFiles(dataDir);
 	let touched = 0;
 	for (const [k, v] of sixAfter) if (m0 && m1 && m0.writes && m1.writes && k) touched = (m1.writes.files - m0.writes.files) + (m1.writes.observer - m0.writes.observer);
@@ -214,6 +229,8 @@ async function runScale(n) {
 		irrelevantPerCallMs: +(irr.ms / irrIters).toFixed(3),
 		sixRequestsMs: +six.ms.toFixed(2),
 		sixRequestsWrites: touched,
+		singleRunSixRequestsMs: +single.ms.toFixed(2),
+		singleRunSixRequestsWrites: singleWrites,
 		eventLines,
 		addMs: +add.ms.toFixed(2),
 		addOk: add.value?.ok !== false,

@@ -1,0 +1,157 @@
+{
+  "at": "2026-12-20T10:21:34.984Z",
+  "node": "v24.14.0",
+  "toolsTokens": {
+    "memory_search": 271,
+    "memory_write": 441,
+    "memory_update": 324,
+    "memory_forget": 196
+  },
+  "scales": [
+    {
+      "records": 14,
+      "activateMs": 6.34,
+      "relevantSearchMs": 14.94,
+      "relevantPerCallMs": 0.249,
+      "irrelevantSearchMs": 1.12,
+      "irrelevantPerCallMs": 0.019,
+      "sixRequestsMs": 7.91,
+      "sixRequestsWrites": 18,
+      "singleRunSixRequestsMs": 1.61,
+      "singleRunSixRequestsWrites": {
+        "total": 3,
+        "files": 1,
+        "observer": 2
+      },
+      "eventLines": 1029,
+      "addMs": 6.36,
+      "addOk": true,
+      "updateMs": 3.56,
+      "updateOk": true,
+      "deleteMs": 2.83,
+      "deleteOk": true,
+      "handoffMs": 2.5,
+      "historySearchMs": 1,
+      "switchMs": 0.36,
+      "rssMB": 59.3,
+      "heapMB": 10.3,
+      "sampleContextTokens": 221,
+      "sampleContextItems": 5,
+      "tools": {
+        "memory_search": 193,
+        "memory_write": 303,
+        "memory_update": 265,
+        "memory_forget": 136
+      }
+    },
+    {
+      "records": 100,
+      "activateMs": 2.66,
+      "relevantSearchMs": 12.36,
+      "relevantPerCallMs": 0.206,
+      "irrelevantSearchMs": 0.61,
+      "irrelevantPerCallMs": 0.01,
+      "sixRequestsMs": 6.68,
+      "sixRequestsWrites": 18,
+      "singleRunSixRequestsMs": 1.85,
+      "singleRunSixRequestsWrites": {
+        "total": 3,
+        "files": 1,
+        "observer": 2
+      },
+      "eventLines": 1102,
+      "addMs": 4.32,
+      "addOk": true,
+      "updateMs": 4.26,
+      "updateOk": true,
+      "deleteMs": 4.32,
+      "deleteOk": true,
+      "handoffMs": 2.87,
+      "historySearchMs": 0.23,
+      "switchMs": 0.19,
+      "rssMB": 61.4,
+      "heapMB": 10.4,
+      "sampleContextTokens": 144,
+      "sampleContextItems": 3,
+      "tools": {
+        "memory_search": 193,
+        "memory_write": 303,
+        "memory_update": 265,
+        "memory_forget": 136
+      }
+    },
+    {
+      "records": 1000,
+      "activateMs": 12.46,
+      "relevantSearchMs": 28.49,
+      "relevantPerCallMs": 0.475,
+      "irrelevantSearchMs": 0.59,
+      "irrelevantPerCallMs": 0.01,
+      "sixRequestsMs": 9.14,
+      "sixRequestsWrites": 18,
+      "singleRunSixRequestsMs": 3.14,
+      "singleRunSixRequestsWrites": {
+        "total": 3,
+        "files": 1,
+        "observer": 2
+      },
+      "eventLines": 1102,
+      "addMs": 18,
+      "addOk": true,
+      "updateMs": 20.5,
+      "updateOk": true,
+      "deleteMs": 18.52,
+      "deleteOk": true,
+      "handoffMs": 11.75,
+      "historySearchMs": 0.87,
+      "switchMs": 0.61,
+      "rssMB": 93.8,
+      "heapMB": 22,
+      "sampleContextTokens": 144,
+      "sampleContextItems": 3,
+      "tools": {
+        "memory_search": 193,
+        "memory_write": 303,
+        "memory_update": 265,
+        "memory_forget": 136
+      }
+    },
+    {
+      "records": 5000,
+      "activateMs": 41.27,
+      "relevantSearchMs": 37.54,
+      "relevantPerCallMs": 1.251,
+      "irrelevantSearchMs": 0.25,
+      "irrelevantPerCallMs": 0.008,
+      "sixRequestsMs": 15.98,
+      "sixRequestsWrites": 20,
+      "singleRunSixRequestsMs": 9.02,
+      "singleRunSixRequestsWrites": {
+        "total": 3,
+        "files": 1,
+        "observer": 2
+      },
+      "eventLines": 652,
+      "addMs": 72.98,
+      "addOk": true,
+      "updateMs": 76.23,
+      "updateOk": true,
+      "deleteMs": 78.26,
+      "deleteOk": true,
+      "handoffMs": 40.76,
+      "historySearchMs": 2.89,
+      "switchMs": 7.77,
+      "rssMB": 237,
+      "heapMB": 64,
+      "sampleContextTokens": 144,
+      "sampleContextItems": 3,
+      "tools": {
+        "memory_search": 271,
+        "memory_write": 441,
+        "memory_update": 324,
+        "memory_forget": 196
+      }
+    }
+  ],
+  "toolsTotal": 1232
+}
