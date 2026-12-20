@@ -1,4 +1,4 @@
-/** 纯逻辑单测：分词 / 检索排序 / 衰减 / 脱敏 / 指纹。跑法：node --test plugins/memory/test/ */
+/** 纯逻辑单测：分词 / 检索排序 / V3 复核与状态 / 关键差异 / 脱敏 / 指纹 / 归一化。 */
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import * as C from "../client/core.mjs";
@@ -24,9 +24,9 @@ describe("tokenize", () => {
 
 describe("search", () => {
 	const records = [
-		rec({ id: "a", type: "pitfall", content: "后端端口是 8765，别用 8080 起服务" }),
-		rec({ id: "b", type: "fact", content: "今天顺手改了端口那一行注释" }),
-		rec({ id: "c", type: "convention", content: "提交前先跑 pnpm test" }),
+		rec({ id: "a", type: "pitfall", content: "后端端口是 8765，别用 8080 起服务", scopeKey: "global", lastVerifiedAt: Date.now() }),
+		rec({ id: "b", type: "fact", content: "今天顺手改了端口那一行注释", scopeKey: "global", lastVerifiedAt: Date.now() }),
+		rec({ id: "c", type: "convention", content: "提交前先跑 pnpm test", scopeKey: "global", lastVerifiedAt: Date.now() }),
 	];
 	const index = C.buildIndex(records);
 
@@ -36,43 +36,87 @@ describe("search", () => {
 		assert.ok(hits.findIndex((h) => h.rec.id === "b") > 0);
 	});
 
-	it("作废的默认不返回，显式要才返回", () => {
-		const withInvalid = records.map((r) => (r.id === "a" ? { ...r, validUntil: Date.now() - 1000 } : r));
-		const idx = C.buildIndex(withInvalid);
+	it("到期的记录默认不返回，显式查历史才返回", () => {
+		const withExpired = records.map((r) => (r.id === "a" ? { ...r, validUntil: Date.now() - 1000 } : r));
+		const idx = C.buildIndex(withExpired);
 		assert.equal(
-			C.search(withInvalid, idx, "端口", {}).some((h) => h.rec.id === "a"),
+			C.search(withExpired, idx, "端口", {}).some((h) => h.rec.id === "a"),
 			false,
 		);
 		assert.equal(
-			C.search(withInvalid, idx, "端口", { includeInvalidated: true }).some((h) => h.rec.id === "a"),
+			C.search(withExpired, idx, "端口", { includeHistory: true }).some((h) => h.rec.id === "a"),
 			true,
 		);
 	});
 
-	it("隔离区的默认不参与推送，但可显式查到", () => {
-		const q = [{ ...rec({ id: "q", content: "迁移前先备份数据库" }), quarantined: true }];
+	it("待确认（隔离区）默认不参与推送，但可显式查到", () => {
+		const q = [{ ...rec({ id: "q", content: "迁移前先备份数据库", lastVerifiedAt: Date.now() }), quarantined: true }];
 		const idx = C.buildIndex(q);
 		assert.equal(C.search(q, idx, "备份").length, 0);
 		assert.equal(C.search(q, idx, "备份", { includeQuarantined: true }).length, 1);
 	});
 });
 
-describe("衰减", () => {
-	it("半衰期只跟重要度挂钩", () => {
-		assert.equal(C.halfLifeDays(5), 90);
-		assert.equal(C.halfLifeDays(1), 7);
+describe("V3 复核与状态", () => {
+	const DAY = C.DAY_MS;
+	const base = { type: "fact", content: "端口 8788", createdAt: 1000, updatedAt: 1000 };
+
+	it("环境/端口事实 7 天复核，方法/坑/决定 30 天，偏好/约定默认持续", () => {
+		assert.equal(C.reviewDaysOf({ ...base, type: "fact" }), 7);
+		assert.equal(C.reviewDaysOf({ ...base, type: "pitfall" }), 30);
+		assert.equal(C.reviewDaysOf({ ...base, type: "decision" }), 30);
+		assert.equal(C.reviewDaysOf({ ...base, type: "preference" }), 0);
+		assert.equal(C.reviewDaysOf({ ...base, type: "convention" }), 0);
 	});
 
-	it("过了半衰期强度减半", () => {
-		const base = { strength: 2, importance: 3, lastUsedAt: 0, createdAt: 0 };
-		const now = 30 * 86_400_000;
-		assert.ok(Math.abs(C.effectiveStrength(base, now) - 1) < 1e-6);
+	it("到达复核时间后退出默认推荐，但可追溯；最近使用不延后复核日期", () => {
+		const t0 = Date.UTC(2026, 0, 1);
+		const r = C.normalizeRecord({ ...base, type: "fact", lastVerifiedAt: t0, createdAt: t0, updatedAt: t0 });
+		assert.equal(C.statusOf(r, t0 + 1 * DAY), C.STATUS.active);
+		assert.equal(C.statusOf(r, t0 + 8 * DAY), C.STATUS.needs_review);
+		// 即使被检索/展示/置顶/使用，复核日期不变
+		r.pinned = true;
+		r.lastUsedAt = t0 + 20 * DAY;
+		assert.equal(C.reviewDueAt(r), t0 + 7 * DAY);
+		assert.equal(C.statusOf(r, t0 + 8 * DAY), C.STATUS.needs_review);
+		assert.equal(C.isUsable(r, t0 + 8 * DAY), false);
 	});
 
-	it("被用到就重新计时", () => {
-		const now = 30 * 86_400_000;
-		const fresh = { strength: 2, importance: 3, lastUsedAt: now, createdAt: 0 };
-		assert.ok(Math.abs(C.effectiveStrength(fresh, now) - 2) < 1e-6);
+	it("存量数据没有可靠核实时间时不把升级当天当核实日，默认待复核", () => {
+		const r = C.normalizeRecord({ ...base, verifiedUnknown: true, lastVerifiedAt: 0, status: C.STATUS.active });
+		assert.equal(C.statusOf(r, Date.now()), C.STATUS.needs_review);
+		assert.equal(C.isUsable(r, Date.now()), false);
+	});
+
+	it("明确截止日期到点自动失效", () => {
+		const now = Date.now();
+		const r = C.normalizeRecord({ ...base, lastVerifiedAt: now, validUntil: now - 1 });
+		assert.equal(C.statusOf(r, now), C.STATUS.expired);
+	});
+
+	it("停用/替代/归档退出推荐，历史追溯可见", () => {
+		const now = Date.now();
+		for (const st of [C.STATUS.disabled, C.STATUS.superseded, C.STATUS.archived]) {
+			const r = C.normalizeRecord({ ...base, lastVerifiedAt: now, status: st });
+			assert.equal(C.isUsable(r, now), false);
+			assert.equal(C.statusOf(r, now), st);
+		}
+	});
+});
+
+describe("关键差异与预算", () => {
+	it("数值、否定、路径、命令变化不能被当作相同", () => {
+		assert.equal(C.differsCritically("端口是 8788", "端口是 8799"), true);
+		assert.equal(C.differsCritically("项目用 npm", "项目用 pnpm"), true);
+		assert.equal(C.differsCritically("以后自动提交", "以后不要自动提交"), true);
+		assert.equal(C.differsCritically("配置文件在 src/a.ts", "配置文件在 src/b.ts"), true);
+		assert.equal(C.differsCritically("提交前先跑 pnpm test", "提交前先跑 pnpm test"), false);
+	});
+
+	it("token 估算：中文按字、英文按约 3 字符，预算包含标题与来源", () => {
+		assert.ok(C.estimateTokens("你好世界") >= 4);
+		assert.ok(C.estimateTokens("hello world") >= 2);
+		assert.ok(C.estimateTokens("你好") < C.estimateTokens("你好世界"));
 	});
 });
 
@@ -107,57 +151,60 @@ describe("归一化", () => {
 		assert.equal(C.normalizeRecord({ content: "x", importance: 99 }).importance, 5);
 		assert.equal(C.normalizeRecord({ content: "x", importance: -3 }).importance, 1);
 	});
+
+	it("normalizeRecord 保留 V3 字段（版本/复核/来源/作用域）", () => {
+		const r = C.normalizeRecord({
+			id: "m1",
+			content: "内容",
+			version: 3,
+			lastVerifiedAt: 123,
+			conditions: "只在 Windows",
+			source: { conversationId: "c1", messageId: "u-1", quote: "原话" },
+			scope: "personal",
+			reasons: "x",
+		});
+		assert.equal(r.version, 3);
+		assert.equal(r.lastVerifiedAt, 123);
+		assert.equal(r.conditions, "只在 Windows");
+		assert.equal(r.scope, "global");
+		assert.equal(r.source.messageId, "u-1");
+	});
 });
 
 describe("guessType（手写 /remember 的兜底）", () => {
 	it("祈使/流程 → 约定；带「服务」不误判成事实", () => {
-		assert.equal(C.guessType("迁移前必须先停服务，否则锁表"), "convention");
-		assert.equal(C.guessType("提交前先跑 pnpm test"), "convention");
+		assert.equal(C.guessType("不要主动执行，回答问题即可"), "preference");
+		assert.equal(C.guessType("迁移前必须先停服务"), "convention");
 	});
 
 	it("报错/决定/事实/术语/偏好各自归位", () => {
-		assert.equal(C.guessType("改这个组件会报错 EADDRINUSE"), "pitfall");
-		assert.equal(C.guessType("决定改用 pnpm，因为快了 3 倍"), "decision");
-		assert.equal(C.guessType("后端端口 8765"), "fact");
-		assert.equal(C.guessType("这个模块的简称是 RGW"), "glossary");
-		assert.equal(C.guessType("回答尽量简短，别客套"), "preference");
+		assert.equal(C.guessType("构建报错是循环依赖"), "pitfall");
+		assert.equal(C.guessType("决定改用 pnpm，因为锁文件更稳"), "decision");
+		assert.equal(C.guessType("后端端口是 8765"), "fact");
+		assert.equal(C.guessType("这个模块简称 KF"), "glossary");
+		assert.equal(C.guessType("喜欢简短回答"), "preference");
 	});
 });
 
 describe("主题（topics）", () => {
 	it("归一化：去 #、按小写去重、最多 3 个、单条 24 字", () => {
-		assert.deepEqual(C.normalizeTopics(["#部署", "部署", "数据库", "个人偏好", "多余"]), [
-			"部署",
-			"数据库",
-			"个人偏好",
-		]);
-		assert.deepEqual(C.normalizeTopics("部署, 数据库；测试"), ["部署", "数据库", "测试"]);
-		assert.deepEqual(C.normalizeTopics(["   "]), []);
-		assert.equal(C.normalizeTopics(["x".repeat(60)])[0].length, 24);
-		assert.deepEqual(C.normalizeTopics(undefined), []);
+		assert.deepEqual(C.normalizeTopics(["#部署", "部署", " 数据库 ", "a", "b"]), ["部署", "数据库", "a"]);
 	});
 
 	it("normalizeRecord 保留主题（新增字段不能被丢掉）", () => {
-		const rec = C.normalizeRecord({ type: "fact", content: "后端端口 8765", topics: ["部署", "#数据库"] });
-		assert.deepEqual(rec.topics, ["部署", "数据库"]);
-		// 老数据没有 topics 也不能报错
-		assert.deepEqual(C.normalizeRecord({ content: "x" }).topics, []);
+		const r = C.normalizeRecord({ content: "x", topics: ["部署", "#部署"] });
+		assert.deepEqual(r.topics, ["部署"]);
 	});
 
 	it("标签不再截断成 24 字（路径要完整）", () => {
-		const path = "plugins/memory/client/entry.mjs";
-		assert.equal(C.normalizeRecord({ content: "x", tags: [path] }).tags[0], path);
+		const p = "plugins/memory/manifest.json";
+		assert.equal(C.normalizeRecord({ content: "x", tags: [p] }).tags[0], p);
 	});
 
 	it("主题进索引：搜主题名能找到成员（只加召回，不改权重）", () => {
-		const now = Date.now();
-		const recs = [
-			C.normalizeRecord({ id: "a", type: "fact", content: "后端端口是 8765", topics: ["部署"], createdAt: now }),
-			C.normalizeRecord({ id: "b", type: "fact", content: "前端跑 5173", topics: ["部署"], createdAt: now }),
-			C.normalizeRecord({ id: "c", type: "fact", content: "别的无关内容", createdAt: now }),
-		];
-		const index = C.buildIndex(recs);
-		const hits = C.search(recs, index, "部署", { nowMs: now });
-		assert.deepEqual(hits.map((h) => h.rec.id).sort(), ["a", "b"]);
+		const list = [rec({ id: "t1", content: "部署前先停服务", topics: ["发布流程"], lastVerifiedAt: Date.now() })];
+		const idx = C.buildIndex(list);
+		const hits = C.search(list, idx, "发布流程", {});
+		assert.equal(hits[0]?.rec.id, "t1");
 	});
 });

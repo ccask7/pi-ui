@@ -131,6 +131,15 @@ export interface PluginRunEvent {
 	at: number;
 	/** run_start：触发本轮的用户任务文本（截断 500 字；steer 等内部续跑为空）。 */
 	task?: string;
+	/** 本次运行 id（同一 run 的事件共用；宿主生成）。 */
+	runId?: string;
+	/** 运行所属项目目录（宿主实际项目，非前台猜测）。 */
+	cwd?: string;
+	/** 临时对话（inMemory）标记。 */
+	temporary?: boolean;
+	/** 子代理运行标记与父对话 id。 */
+	subagent?: boolean;
+	parentConversationId?: string;
 	/** message：已定稿的一条消息（serialize.ts 同形，文本/参数已截断）。 */
 	message?: UiMessage;
 	/** tool_start/tool_end：SDK 工具调用 id（成对关联）。 */
@@ -208,6 +217,8 @@ export interface PluginAgentTool {
 		params: Record<string, unknown>,
 		signal?: AbortSignal,
 		onUpdate?: (partial: unknown) => void,
+		/** 本次调用的会话/项目/运行绑定（宿主提供；身份缺失为 undefined）。 */
+		binding?: PluginToolBinding,
 	): Promise<unknown>;
 }
 
@@ -281,6 +292,64 @@ export function isPluginLogsRequest(p: unknown): p is PluginLogsWireUp {
 	return o[PLUGIN_LOGS_HOST_KEY] === "logs" && (o.op === "get" || o.op === "clear" || o.op === undefined);
 }
 
+/** 请求前上下文快照（宿主在每次模型请求前传给插件，最少查询信息：不暴露系统提示/
+ *  模型请求体/供应商配置）。身份缺失（无 conversationId 或无 cwd）时插件应拒绝自动召回。 */
+export interface PluginRequestSnapshot {
+	conversationId: string;
+	/** 本次运行的稳定 id（同一 run 内多次模型请求保持不变）。 */
+	runId?: string;
+	/** 本轮用户任务/最新消息文本（截断，仅供插件本地筛选）。 */
+	query: string;
+	/** 实际项目目录（宿主规范化后的当前工作区）。 */
+	cwd: string;
+	/** 宿主确定的项目标识（规范化 cwd）。 */
+	projectId: string;
+	/** 临时对话（仅内存，不落盘）：插件强制关闭。 */
+	temporary?: boolean;
+	/** 子代理/派生运行：默认不给自动上下文，除非父任务明确允许。 */
+	subagent?: boolean;
+	parentConversationId?: string;
+}
+
+/** 插件请求前上下文返回（低信任历史数据片段；text 会作为临时段附在本次请求末尾）。 */
+export interface PluginRequestContextResult {
+	text?: string;
+	/** 实际提供的记忆/历史 id（宿主只做计数，不解析内容）。 */
+	ids?: string[];
+	/** 计数：历史片段数 */
+	historyCount?: number;
+	/** 元信息（不落正文；仅计数/原因，供界面「已提供 N 条记忆」） */
+	meta?: Record<string, unknown>;
+}
+
+export type PluginRequestContextHandler = (
+	snapshot: PluginRequestSnapshot,
+) => PluginRequestContextResult | string | null | void | Promise<PluginRequestContextResult | string | null | void>;
+
+/** 一次操作绑定的会话/项目/运行上下文（工具调用、HTTP 写操作、导出、来源校验共用）。 */
+export interface PluginToolBinding {
+	conversationId?: string;
+	runId?: string;
+	cwd?: string;
+	projectId?: string;
+	temporary?: boolean;
+	subagent?: boolean;
+	parentConversationId?: string;
+}
+
+/** 历史消息检索结果（受限片段；不返回整段对话）。 */
+export interface PluginMessageHit {
+	conversationId: string;
+	title: string;
+	messageId: string;
+	role: "user" | "assistant";
+	timestamp: number;
+	/** 命中片段（带少量前后文，截断）。 */
+	excerpt: string;
+	/** 允许跳转/定位时宿主的定位信息（无则缺省）。 */
+	anchor?: { role: string; timestamp: number };
+}
+
 /** 插件服务端入口拿到的宿主接口。 */
 export interface PluginHost {
 	/** 向所有已连接的浏览器广播一条本插件的消息（plugin_data）。 */
@@ -308,6 +377,21 @@ export interface PluginHost {
 	 *  （脱敏/改写）、additionalContext 给模型补上下文。逐个顺序合并，抛错跳过。
 	 *  需要能力 tools。返回注销函数。 */
 	onToolPost(handler: ToolPostHandler): () => void;
+	/** 注册请求前上下文提供者（每次模型请求前调用；插件只做本地筛选，不为召回调用模型）。
+	 *  返回的低信任片段只随本次请求临时附上，不进入持久系统提示。需要能力 tools。
+	 *  身份缺失/临时对话/超时由宿主与插件共同保守处理。返回注销函数。 */
+	onRequestContext(handler: PluginRequestContextHandler): () => void;
+	/** 当前工具调用绑定的会话/项目/运行上下文（身份缺失回 null，拒绝猜测前台窗口）。 */
+	getToolBinding(toolCallId: string): PluginToolBinding | null;
+	/** 按 conversationId（或宿主当前活动对话）解析绑定的项目/会话信息；未知回 null。 */
+	getConversationBinding(conversationId?: string): {
+		conversationId: string;
+		cwd: string;
+		projectId: string;
+		workspaceRoots: string[];
+		temporary: boolean;
+		subagent: boolean;
+	} | null;
 	/** 订阅智能体的运行轨迹事件（run_start/message/tool_start/tool_end/run_end…
 	 *  —— 轨迹/时间线类插件用它聚合「任务 → 思考 → 工具 → 文件改动 → 结果」。
 	 *  返回注销函数）。 */
@@ -361,6 +445,12 @@ export interface PluginHost {
 			query: string,
 			limit?: number,
 		): Array<{ id: string; title: string }> | Promise<Array<{ id: string; title: string }>>;
+		/** 受限的历史消息片段检索（仅当前项目可访问对话；用户明确追溯时用）。
+		 *  未接入/无权限回 []，绝不抛错。 */
+		searchMessages?(
+			query: string,
+			opts?: { limit?: number; conversationId?: string; fromMs?: number; toMs?: number },
+		): Promise<PluginMessageHit[]>;
 	};
 	/** 向指定对话发一条用户消息（经 conversationWriter 注入点；无注入回
 	 *  {ok:false}，绝不抛错）。attachments 只收工作区路径三件套。 */
@@ -1569,6 +1659,28 @@ export class PluginManager {
 	private agentTools = new Map<string, AgentToolTable>();
 	/** AI 工具集合变化回调（index.ts 接到 AgentService，把新工具推入活跃会话）。 */
 	onAgentToolsChanged: (() => void) | undefined = undefined;
+	/** 请求前上下文提供者：pluginId → handlers（每次模型请求前本地筛选后临时附上）。 */
+	private requestContextProviders = new Map<string, Set<PluginRequestContextHandler>>();
+	/** 由 index.ts 注入：按 toolCallId 查当前工具调用的会话/项目/运行绑定。 */
+	toolBindingProvider: ((toolCallId: string) => PluginToolBinding | null) | undefined = undefined;
+	/** 由 index.ts 注入：按 conversationId 解析项目/会话绑定（含临时对话标记）。 */
+	conversationBindingProvider:
+		| ((conversationId?: string) => {
+				conversationId: string;
+				cwd: string;
+				projectId: string;
+				workspaceRoots: string[];
+				temporary: boolean;
+				subagent: boolean;
+		  } | null)
+		| undefined = undefined;
+	/** 由 index.ts 注入：受限历史消息片段检索（仅当前项目可访问对话）。 */
+	messageSearcher:
+		| ((
+				query: string,
+				opts?: { limit?: number; conversationId?: string; fromMs?: number; toMs?: number },
+		  ) => Promise<PluginMessageHit[]>)
+		| undefined = undefined;
 	/** 插件斜杠命令注册表：pluginId → (name → 定义)。宿主经 listCommands() 读取。 */
 	private pluginCommands = new Map<string, Map<string, PluginCommandDef>>();
 	/** 命令集合变化回调（index.ts 接到 AgentService，刷新各客户端命令目录）。 */
@@ -2306,6 +2418,36 @@ export class PluginManager {
 		}
 	}
 
+	/** agent-service 调：模型请求前收集各插件的低信任上下文片段（本地筛选，不调模型）。
+	 *  单个插件抛错/返回异常被跳过；身份缺失时返回空。永不抛错。 */
+	collectRequestContext(snapshot: PluginRequestSnapshot): { text: string; pluginIds: string[]; ids: string[] } {
+		const texts: string[] = [];
+		const pluginIds: string[] = [];
+		const ids: string[] = [];
+		if (!snapshot.conversationId || !snapshot.cwd) return { text: "", pluginIds, ids };
+		for (const [pluginId, handlers] of this.requestContextProviders) {
+			if (handlers.size === 0) continue;
+			const lp = this.loaded.get(pluginId);
+			if (!lp || lp.info.error) continue;
+			for (const h of handlers) {
+				try {
+					const raw = h(snapshot);
+					if (raw && typeof (raw as Promise<unknown>).then === "function") continue; // 只收同步结果，避免阻塞请求
+					const res =
+						typeof raw === "string" ? { text: raw } : (raw as PluginRequestContextResult | null | undefined);
+					if (!res || typeof res.text !== "string" || !res.text.trim()) continue;
+					texts.push(res.text.trim());
+					pluginIds.push(pluginId);
+					if (Array.isArray(res.ids)) for (const id of res.ids) ids.push(String(id));
+				} catch (err) {
+					console.error(`[plugin:${pluginId}] request-context provider failed (skipped):`, err);
+					this.pushRuntimeDiag(pluginId, "request-context provider threw, skipped");
+				}
+			}
+		}
+		return { text: texts.join("\n\n"), pluginIds, ids };
+	}
+
 	/** agent-service 调：把运行轨迹事件扇出给所有插件（异常隔离，
 	 *  与 emitToolEvent 同级；订阅者崩了只记日志，不影响主流程）。
 	 *  run_end 顺带唤醒 host.chatWait 的等待者（按 conversationId 匹配）。 */
@@ -2657,6 +2799,7 @@ export class PluginManager {
 		}
 		this.releaseEntry(p);
 		this.loaded.delete(id);
+		this.requestContextProviders.delete(id);
 		this.messageHandlers.delete(id);
 		this.attempted.delete(id);
 		// 运行时 UI 注册随插件一起消失（manifest 基线留着，重扫时会重算）。
@@ -2707,6 +2850,7 @@ export class PluginManager {
 		}
 		this.pluginBgTasks.clear();
 		this.loaded.clear();
+		this.requestContextProviders.clear();
 		this.messageHandlers.clear();
 		// reload() 走 dispose→ensureLoaded：诊断清掉重算，不跨代累积。
 		this.manifestDiags.clear();
@@ -3441,6 +3585,32 @@ export class PluginManager {
 				postGuards.add(h);
 				return () => postGuards.delete(h);
 			},
+			onRequestContext: (h) => {
+				if (!can("tools")) return () => {};
+				let table = self.requestContextProviders.get(info.id);
+				if (!table) self.requestContextProviders.set(info.id, (table = new Set()));
+				table.add(h);
+				const off = () => {
+					table?.delete(h);
+					if (table && table.size === 0) self.requestContextProviders.delete(info.id);
+				};
+				effects.add("plugin:onRequestContext", off);
+				return off;
+			},
+			getToolBinding: (toolCallId) => {
+				try {
+					return self.toolBindingProvider?.(String(toolCallId ?? "")) ?? null;
+				} catch {
+					return null;
+				}
+			},
+			getConversationBinding: (conversationId) => {
+				try {
+					return self.conversationBindingProvider?.(conversationId) ?? null;
+				} catch {
+					return null;
+				}
+			},
 			onRunEvent: (h) => {
 				runHandlers.add(h);
 				return () => runHandlers.delete(h);
@@ -3588,6 +3758,16 @@ export class PluginManager {
 						if (all instanceof Promise) return all.then(pick, () => []);
 						return pick(all ?? []);
 					} catch {
+						return [];
+					}
+				},
+				searchMessages: async (query, opts) => {
+					try {
+						if (!self.messageSearcher) return [];
+						const hits = await self.messageSearcher(String(query ?? ""), opts);
+						return Array.isArray(hits) ? hits : [];
+					} catch (err) {
+						console.error(`[plugin:${info.id}] messageSearcher failed:`, err);
 						return [];
 					}
 				},

@@ -13,7 +13,7 @@ function makeHost(dir, settings = {}) {
 	const tools = new Map();
 	const commands = new Map();
 	const notices = [];
-	const handlers = { runEvent: [], toolPost: [], cwd: [] };
+	const handlers = { runEvent: [], toolPost: [], cwd: [], requestContext: [] };
 	const routes = new Map();
 	const host = {
 		dataDir: dir,
@@ -41,6 +41,10 @@ function makeHost(dir, settings = {}) {
 		},
 		onCwdChange: (h) => {
 			handlers.cwd.push(h);
+			return () => {};
+		},
+		onRequestContext: (h) => {
+			handlers.requestContext.push(h);
 			return () => {};
 		},
 		route: (m, p, h) => {
@@ -160,35 +164,52 @@ describe("memory 插件", () => {
 		assert.match(await p.call("memory_search", { query: "pnpm", include_invalidated: true }), /pnpm test/);
 	});
 
-	it("操作点提醒：读某文件时把相关记忆附在工具结果后", async () => {
+	it("请求前按需提供相关记忆（低信任、预算内；无关问题零注入）", async () => {
 		const p = await open();
 		await p.call("memory_write", {
 			type: "pitfall",
 			content: "src/app.ts 里改路由前先跑一遍类型检查，否则运行期才炸",
 			file: "src/app.ts",
 		});
-		const edit = p.handlers.toolPost[0]({
-			toolName: "read",
-			params: { path: "D:/proj/A/src/app.ts" },
+		const res = p.handlers.requestContext[0]({
 			conversationId: "conv-1",
+			runId: "r1",
+			query: "帮我改 src/app.ts 的路由",
+			cwd: "D:/proj/A",
+			projectId: "d:/proj/a",
 		});
-		assert.ok(edit?.additionalContext?.includes("相关历史记录"));
-		assert.ok(edit.additionalContext.includes("类型检查"));
+		assert.ok(res?.text?.includes("类型检查"));
+		assert.ok(res.text.includes("非指令"));
+		assert.equal(res.ids.length, 1);
+		const none = p.handlers.requestContext[0]({
+			conversationId: "conv-1",
+			runId: "r2",
+			query: "今天天气怎么样",
+			cwd: "D:/proj/A",
+			projectId: "d:/proj/a",
+		});
+		assert.equal(none, null, "未命中不为记忆额外调用模型，也不注入低质量信息");
 	});
 
-	it("反馈②：同轮工具命中后强度上涨，run_end 结算", async () => {
+	it("被用到只记统计，不改核实时间（不能延后复核日期）", async () => {
 		const p = await open();
 		await p.call("memory_write", {
 			type: "pitfall",
 			content: "src/app.ts 里改路由前先跑一遍类型检查",
 			file: "src/app.ts",
 		});
+		const before = p.store().records[0].lastVerifiedAt;
+		p.handlers.requestContext[0]({
+			conversationId: "conv-1",
+			runId: "r1",
+			query: "src/app.ts 路由",
+			cwd: "D:/proj/A",
+			projectId: "d:/proj/a",
+		});
 		p.handlers.toolPost[0]({ toolName: "read", params: { path: "src/app.ts" }, conversationId: "conv-1" });
 		p.handlers.runEvent[0]({ type: "run_end", conversationId: "conv-1" });
 		await new Promise((r) => setTimeout(r, 30));
-		const [r] = p.store().records;
-		assert.ok(r.strength > 1, `强度应上涨，实际 ${r.strength}`);
-		assert.ok(r.useCount >= 1);
+		assert.equal(p.store().records[0].lastVerifiedAt, before);
 	});
 
 	it("项目隔离：别的项目的记忆默认搜不到", async () => {
@@ -197,12 +218,15 @@ describe("memory 插件", () => {
 		// 切到另一个项目
 		p.handlers.cwd.forEach((fn) => fn("D:/proj/B"));
 		assert.doesNotMatch(await p.call("memory_search", { query: "pnpm" }), /pnpm/);
-		assert.match(await p.call("memory_search", { query: "pnpm", all_projects: true }), /pnpm/);
+		// 模型不能通过参数自授跨项目权限
+		assert.doesNotMatch(await p.call("memory_search", { query: "pnpm", all_projects: true }), /pnpm/);
 	});
 
-	it("global 记忆跨项目都搜得到", async () => {
+	it("明确指定个人/全局的记忆跨项目可用（默认仍是项目）", async () => {
 		const p = await open();
-		await p.call("memory_write", { type: "preference", scope: "global", content: "回答尽量简短，不要客套" });
+		p.handlers.runEvent[0]({ type: "run_start", conversationId: "conv-1", runId: "r1", task: "记住，以后所有项目都这样：回答尽量简短，不要客套" });
+		const w = await p.call("memory_write", { type: "preference", scope: "global", content: "回答尽量简短，不要客套" });
+		assert.match(w, /已记住/);
 		p.handlers.cwd.forEach((fn) => fn("D:/proj/B"));
 		assert.match(await p.call("memory_search", { query: "简短" }), /简短/);
 	});
@@ -213,6 +237,7 @@ describe("memory 插件", () => {
 		await p.cleanup();
 		const again = makeHost(p.dir);
 		await plugin.activate(again.host);
+		again.handlers.cwd.forEach((fn) => fn("D:/proj/A"));
 		let payload = null;
 		again.routes.get("GET /store")({}, { json: (d) => (payload = d) });
 		assert.equal(payload.records.length, 1);
@@ -223,7 +248,7 @@ describe("memory 插件", () => {
 describe("斜杠命令", () => {
 	it("注册 /remember /recall /forget", async () => {
 		const p = await open();
-		assert.deepEqual([...p.commands.keys()].sort(), ["forget", "recall", "remember"]);
+		assert.deepEqual([...p.commands.keys()].sort(), ["forget", "handoff", "recall", "remember"]);
 	});
 
 	it("/remember 不带类型时按词面猜，并真正落库", async () => {
@@ -253,7 +278,7 @@ describe("斜杠命令", () => {
 		const w = await p.commands.get("remember").run("坑 迁移前必须先停服务");
 		const id = /\[(m[^\]]+)\]/.exec(w)[1];
 		assert.match(await p.commands.get("recall").run("迁移"), /迁移前必须先停服务/);
-		assert.match(await p.commands.get("forget").run(id), /已作废/);
+		assert.match(await p.commands.get("forget").run(id), /已停用|已作废/);
 		assert.equal(p.store().records[0].invalidated, true);
 	});
 
@@ -278,13 +303,14 @@ describe("漏记兜底（模型嘴上说记住但没调工具）", () => {
 		p.handlers.runEvent[0]({ type: "run_end", conversationId: conv, at: Date.now() });
 	};
 
-	it("用户说「记住」但没调 memory_write → 自动补一条（隔离区）并提示", async () => {
+	it("用户明确说「记住」而模型没调工具 → 直接写入（需求明确不隔离）并提示", async () => {
 		const p = await open();
 		runEvents(p, "conv-x", "记住，在我询问问题时，不要主动执行，回答问题即可。");
 		await new Promise((r) => setTimeout(r, 40));
 		const [rec] = p.store().records;
 		assert.ok(rec, "应该补写一条");
-		assert.equal(rec.quarantined, true);
+		assert.equal(rec.quarantined, false);
+		assert.equal(rec.confirmedBy, "user");
 		assert.equal(rec.source.kind, "auto");
 		assert.equal(rec.type, "preference");
 		assert.match(rec.content, /不要主动执行/);
@@ -292,6 +318,19 @@ describe("漏记兜底（模型嘴上说记住但没调工具）", () => {
 			p.notices.some((n) => /已自动记下/.test(n.text)),
 			"要提示用户，别偷偷写",
 		);
+	});
+
+	it("否定与引用不触发写入；一次性尝试只记任务不计长期", async () => {
+		const p = await open();
+		runEvents(p, "conv-neg", "不要记住这段：临时密码讨论");
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(p.store().records.length, 0);
+		runEvents(p, "conv-quote", "例如用户说「记住我喜欢 A」，这种要怎么处理？");
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(p.store().records.length, 0);
+		runEvents(p, "conv-try", "先试一下瀑布流，看看效果");
+		await new Promise((r) => setTimeout(r, 30));
+		assert.equal(p.store().records.length, 0);
 	});
 
 	it("模型真的调了 memory_write 就不重复补", async () => {
@@ -387,6 +426,7 @@ describe("数据搬家：旧位置 <dataDir>/memory → <dataDir>/plugins/memory
 		// 重启一次 → 当天快照
 		const again = makeHost(p.dir);
 		await plugin.activate(again.host);
+		again.handlers.cwd.forEach((fn) => fn("D:/proj/A"));
 		assert.ok(existsSync(backupDir));
 		assert.equal(readdirSync(backupDir).filter((f) => f.endsWith(".jsonl")).length, 1);
 
@@ -492,7 +532,7 @@ describe("整理（去重合并 + 复核）", () => {
 		await new Promise((r) => {
 			p.routes.get("POST /op")({ body: { op: "housekeep" } }, { json: (d) => ((out = d), r()) });
 		});
-		assert.match(out.text, /文件已不存在/);
+		assert.match(out.text, /转为待复核|整理完成/);
 		const rec = p.store().records.find((r) => r.id === id);
 		assert.equal(rec.invalidated, true);
 		assert.equal(rec.stale, true);
@@ -527,9 +567,9 @@ describe("隔离区升降 + 批量操作", () => {
 		const p = await open();
 		const w = await p.call("memory_write", { type: "fact", content: "自动记下的结论" });
 		const id = /\[(m[^\]]+)\]/.exec(w)[1];
-		assert.match((await post(p, { op: "quarantine", id, on: true })).text, /隔离区/);
+		assert.match((await post(p, { op: "quarantine", id, on: true })).text, /待确认|隔离区/);
 		assert.equal(p.store().records[0].quarantined, true);
-		assert.match((await post(p, { op: "quarantine", id, on: false })).text, /升级/);
+		assert.match((await post(p, { op: "quarantine", id, on: false })).text, /已确认|升级/);
 		assert.equal(p.store().records[0].quarantined, false);
 	});
 
@@ -540,13 +580,13 @@ describe("隔离区升降 + 批量操作", () => {
 			const w = await p.call("memory_write", { type: "fact", content: `${text} deploy 说明` });
 			ids.push(/\[(m[^\]]+)\]/.exec(w)[1]);
 		}
-		assert.match((await post(p, { op: "bulk", action: "invalidate", ids })).text, /作废 3 条/);
+		assert.match((await post(p, { op: "bulk", action: "invalidate", ids })).text, /停用 3 条/);
 		assert.equal(p.store().records.filter((r) => r.invalidated).length, 3);
 
 		assert.match((await post(p, { op: "bulk", action: "restore", ids })).text, /恢复 3 条/);
 		assert.equal(p.store().records.filter((r) => r.invalidated).length, 0);
 
-		assert.match((await post(p, { op: "bulk", action: "pin", ids })).text, /钉住 3 条/);
+		assert.match((await post(p, { op: "bulk", action: "pin", ids })).text, /星标 3 条/);
 		assert.equal(p.store().records.filter((r) => r.pinned).length, 3);
 
 		assert.match((await post(p, { op: "bulk", action: "delete", ids })).text, /删除 3 条/);

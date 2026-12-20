@@ -64,6 +64,7 @@ export interface PluginAgentTool {
 		params: Record<string, unknown>,
 		signal?: AbortSignal,
 		onUpdate?: (partial: unknown) => void,
+		binding?: PluginToolBinding,
 	): Promise<unknown>;
 }
 
@@ -155,6 +156,48 @@ export type ToolGuardPreDecision =
 	| { decision: "deny"; reason?: string; reasonEn?: string }
 	| { decision: "ask"; reason?: string; reasonEn?: string };
 
+/** 请求前上下文快照（宿主传给插件的最少查询信息；身份缺失时拒绝自动召回）。 */
+export interface PluginRequestSnapshot {
+	conversationId: string;
+	runId?: string;
+	query: string;
+	cwd: string;
+	projectId: string;
+	temporary?: boolean;
+	subagent?: boolean;
+	parentConversationId?: string;
+}
+
+/** 请求前上下文返回（低信任历史数据片段，只随本次请求临时附上）。 */
+export interface PluginRequestContextResult {
+	text?: string;
+	ids?: string[];
+	historyCount?: number;
+	meta?: Record<string, unknown>;
+}
+
+/** 工具调用的会话/项目/运行绑定（身份缺失为 undefined）。 */
+export interface PluginToolBinding {
+	conversationId?: string;
+	runId?: string;
+	cwd?: string;
+	projectId?: string;
+	temporary?: boolean;
+	subagent?: boolean;
+	parentConversationId?: string;
+}
+
+/** 历史消息检索结果（受限片段，不返回整段对话）。 */
+export interface PluginMessageHit {
+	conversationId: string;
+	title: string;
+	messageId: string;
+	role: "user" | "assistant";
+	timestamp: number;
+	excerpt: string;
+	anchor?: { role: string; timestamp: number };
+}
+
 /** 插件服务端入口拿到的宿主接口（精简：全量见 server/plugins.ts PluginHost）。 */
 export interface PluginHost {
 	broadcast(payload: unknown): void;
@@ -170,6 +213,23 @@ export interface PluginHost {
 	/** 注册工具 post 编辑守卫（只对 bash/read 生效；要 "tools" 能力）。 */
 	onToolPost(handler: (req: unknown) => unknown): () => void;
 	onRunEvent(handler: (ev: unknown) => void): () => void;
+	/** 请求前上下文提供者（每次模型请求前调用；插件只做本地筛选，不调模型）。 */
+	onRequestContext(
+		handler: (
+			snapshot: PluginRequestSnapshot,
+		) => PluginRequestContextResult | string | null | void | Promise<PluginRequestContextResult | string | null | void>,
+	): () => void;
+	/** 当前工具调用绑定的会话/项目/运行上下文（身份缺失回 null）。 */
+	getToolBinding(toolCallId: string): PluginToolBinding | null;
+	/** 按 conversationId 解析项目/会话绑定；未知回 null。 */
+	getConversationBinding(conversationId?: string): {
+		conversationId: string;
+		cwd: string;
+		projectId: string;
+		workspaceRoots: string[];
+		temporary: boolean;
+		subagent: boolean;
+	} | null;
 	getActiveConversation(): unknown;
 	onConversationChanged(handler: () => void): () => void;
 	registerAgentTool(tool: PluginAgentTool): () => void;
@@ -238,6 +298,10 @@ export interface PluginHost {
 			query: string,
 			limit?: number,
 		): Array<{ id: string; title: string }> | Promise<Array<{ id: string; title: string }>>;
+		searchMessages?(
+			query: string,
+			opts?: { limit?: number; conversationId?: string; fromMs?: number; toMs?: number },
+		): Promise<PluginMessageHit[]>;
 	};
 	/** 向指定对话发一条用户消息（无注入回 {ok:false}，绝不抛错）。 */
 	prompt(

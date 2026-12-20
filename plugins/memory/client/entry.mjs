@@ -1,22 +1,13 @@
 /**
- * memory 视图（`client/entry.mjs`）—— 一张会变模糊的图。
+ * memory 管理界面（V3）。
  *
- * 读数据只走插件的 HTTP 路由（`/plugins-api/memory/*`）：视图挂不挂在取决于用户点不点
- * 这个视图，不能拿 mount 当命脉；HTTP 在浏览器侧任何时候都能用，多标签页也天然一致。
- * API 前缀从 bundle 自己的 URL 推（`<base>/plugins/memory/client/entry.mjs` →
- * `<base>/plugins-api/memory`），nginx 子路径反代不用额外配置。
- *
- * 视觉编码（这是本插件"遗忘"的可视化，不是装饰）：
- *   大小 = 有效强度（越淡越小）、透明度 = 强度、颜色 = 类型、
- *   灰实心点 = 作废、虚线圈 = 隔离区、金色环 = 钉住。
- * 边 4 类：共享标签 / 指向同一文件·服务 / 取代关系（双时态）/ 同一次任务产生。
- *
- * 力导向是手写的（插件 bundle 不能 import npm）：O(n²) 斥力 + 弹簧 + 中心引力，
- * 几百个节点以内足够；只在不平衡或有交互时跑 rAF，静止即停。
+ * 主入口仍是左栏「记忆」：列表 + 按需详情。五个入口（§7）：
+ *   记忆 / 继续工作 / 查历史 / 待处理 / 更多与设置。
+ * 宽容器并排列表与详情，窄容器点击条目进入详情（返回保留筛选与滚动位置）。
+ * 所有数据只走插件 HTTP 路由（/plugins-api/memory/*）；不常驻注入任何内容。
  */
 import * as C from "./core.mjs";
 
-/** 从 bundle URL 推 API 前缀（同 notes 的做法）。 */
 function resolveApiBase(importMetaUrl) {
 	const base = String(importMetaUrl);
 	const idx = base.indexOf("/plugins/");
@@ -26,92 +17,80 @@ function resolveApiBase(importMetaUrl) {
 
 const API = resolveApiBase(import.meta.url);
 
-const TYPE_COLOR = {
-	task: "#4ea1ff",
-	pitfall: "#ff6b6b",
-	decision: "#b98bff",
-	convention: "#3ecf8e",
-	fact: "#f0b429",
-	glossary: "#59c2d6",
-	preference: "#ff8fc8",
-};
-
 const STYLE = `
-.mem-root{position:absolute;inset:0;display:flex;flex-direction:column;background:var(--msgs-bg,transparent);color:var(--text,#e6e6ea);font:13px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
-.mem-bar{display:flex;gap:8px;align-items:center;padding:7px 12px;border-bottom:1px solid var(--border,rgba(255,255,255,.08))}
-.mem-search{position:relative;flex:1;display:flex;align-items:center;gap:7px;min-width:0;box-shadow:inset 0 -1px 0 transparent;transition:box-shadow .18s ease}
-.mem-search:focus-within{box-shadow:inset 0 -1px 0 var(--accent, rgba(120,170,255,.6))}
-.mem-search svg{width:14px;height:14px;flex:none;opacity:.45}
-.mem-search input{flex:1;min-width:0;padding:5px 0;border:none;background:transparent;color:inherit;font:inherit;outline:none}
-.mem-search input::placeholder{color:var(--text-faint,#7b7f8a)}
-.mem-hits{flex:none;font-size:11.5px;color:var(--text-faint,#7b7f8a);font-variant-numeric:tabular-nums}
-.mem-actions{display:flex;gap:2px;flex:none}
-.mem-icon{position:relative;width:28px;height:28px;display:inline-flex;align-items:center;justify-content:center;border:none;border-radius:7px;background:transparent;color:inherit;opacity:.68;cursor:pointer;transition:opacity .15s ease,background .15s ease}
-.mem-icon:hover{opacity:1;background:color-mix(in srgb, var(--text,#e6e6ea) 8%, transparent)}
-.mem-icon.on{opacity:1;background:var(--accent-soft,rgba(120,170,255,.16))}
-.mem-icon svg{width:15px;height:15px}
-.mem-flag{position:absolute;top:4px;right:4px;width:5px;height:5px;border-radius:50%;background:var(--accent,#7aa2ff)}
-.mem-filters{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:7px 12px;border-bottom:1px solid var(--border,rgba(255,255,255,.07));background:transparent;animation:mem-slide .16s ease}
-.mem-filters[hidden]{display:none}
-@keyframes mem-slide{from{opacity:0;transform:translateY(-4px)}to{opacity:1;transform:none}}
-.mem-btn{padding:5px 10px;border-radius:7px;border:1px solid var(--border,rgba(255,255,255,.14));background:var(--chip-bg,rgba(255,255,255,.04));color:inherit;font:inherit;font-size:12px;cursor:pointer;transition:background .15s ease}
-.mem-btn:hover{background:color-mix(in srgb, var(--text,#e6e6ea) 8%, transparent)}
+.mem-root{position:absolute;inset:0;display:flex;flex-direction:column;background:var(--msgs-bg,transparent);color:var(--text,#e6e6ea);font:13px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif;overflow:hidden}
+.mem-top{display:flex;gap:8px;align-items:center;padding:7px 12px;border-bottom:1px solid var(--border,rgba(255,255,255,.08));flex:none}
+.mem-project{font-size:12px;color:var(--text-dim,rgba(230,230,234,.65));max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mem-search{flex:1;display:flex;align-items:center;gap:6px;min-width:0}
+.mem-search input{flex:1;min-width:0;padding:5px 8px;border-radius:7px;border:1px solid var(--border,rgba(255,255,255,.12));background:var(--inputbox-bg,rgba(255,255,255,.04));color:inherit;font:inherit;outline:none}
+.mem-btn{padding:5px 10px;border-radius:7px;border:1px solid var(--border,rgba(255,255,255,.14));background:var(--chip-bg,rgba(255,255,255,.04));color:inherit;font:inherit;font-size:12px;cursor:pointer;white-space:nowrap}
+.mem-btn:hover{background:color-mix(in srgb, var(--text,#e6e6ea) 9%, transparent)}
 .mem-btn.on{background:var(--accent-soft,rgba(120,170,255,.22));border-color:var(--accent,rgba(120,170,255,.5))}
-.mem-btn:disabled{opacity:.4;cursor:default}
-.mem-chips{display:flex;gap:4px;flex-wrap:wrap}
-.mem-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;border:1px solid var(--border,rgba(255,255,255,.1));background:transparent;color:inherit;font:inherit;font-size:12px;cursor:pointer;opacity:.5;transition:opacity .15s ease,background .15s ease}
-.mem-chip:hover{opacity:.85}
-.mem-chip.on{opacity:1;background:color-mix(in srgb, var(--text,#e6e6ea) 8%, transparent);border-color:var(--border,rgba(255,255,255,.2))}
-.mem-dot{width:8px;height:8px;border-radius:50%;display:inline-block}
-.mem-topic{padding:1px 7px;border-radius:999px;background:var(--accent-soft,rgba(120,170,255,.14));color:var(--accent,#9dc0ff);font-size:11.5px}
-.mem-menu{position:absolute;top:42px;right:10px;z-index:30;min-width:172px;padding:5px;border-radius:10px;border:1px solid var(--border,rgba(255,255,255,.12));background:var(--menu-bg,#171a21);box-shadow:0 12px 30px rgba(0,0,0,.5);display:flex;flex-direction:column;animation:mem-pop .14s ease}
-.mem-menu[hidden]{display:none}
-@keyframes mem-pop{from{opacity:0;transform:translateY(-4px) scale(.98)}to{opacity:1;transform:none}}
-.mem-menu button{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 9px;border:none;border-radius:7px;background:transparent;color:inherit;font:inherit;text-align:left;cursor:pointer}
-.mem-menu button:hover{background:color-mix(in srgb, var(--text,#e6e6ea) 8%, transparent)}
-.mem-badge{min-width:17px;padding:0 5px;border-radius:999px;background:color-mix(in srgb, var(--text,#e6e6ea) 8%, transparent);font-size:11px;line-height:16px;text-align:center;color:var(--text-dim,rgba(230,230,234,.8))}
-.mem-badge[hidden]{display:none}
-.mem-banner{display:flex;align-items:center;gap:8px;padding:6px 12px;border-bottom:1px solid var(--accent,rgba(120,170,255,.26));background:var(--accent-soft,rgba(120,170,255,.08));font-size:12px;color:var(--text,#e6e6ea)}
-.mem-banner[hidden]{display:none}
-.mem-banner button{margin-left:auto;padding:2px 8px;border:none;border-radius:6px;background:transparent;color:var(--accent,#9dc0ff);font:inherit;cursor:pointer}
-.mem-banner button:hover{background:var(--accent-soft,rgba(120,170,255,.14))}
-.mem-toast{position:absolute;left:50%;bottom:18px;transform:translateX(-50%);z-index:40;max-width:min(560px,90%);padding:7px 12px;border-radius:9px;border:1px solid var(--border,rgba(255,255,255,.12));background:var(--menu-bg,#181b22);box-shadow:0 12px 28px rgba(0,0,0,.45);font-size:12px;pointer-events:none;animation:mem-pop .16s ease}
+.mem-btn.primary{background:var(--accent,rgba(120,170,255,.75));border-color:transparent;color:#fff}
+.mem-btn.danger{color:#ff8b8b;border-color:rgba(255,120,120,.4)}
+.mem-btn:disabled{opacity:.45;cursor:default}
+.mem-tabs{display:flex;gap:2px;padding:0 10px;border-bottom:1px solid var(--border,rgba(255,255,255,.08));flex:none}
+.mem-tab{padding:8px 10px;border:none;background:transparent;color:var(--text-dim,rgba(230,230,234,.65));font:inherit;font-size:12.5px;cursor:pointer;border-bottom:2px solid transparent}
+.mem-tab:hover{color:inherit}
+.mem-tab.on{color:inherit;border-bottom-color:var(--accent,rgba(120,170,255,.8))}
+.mem-count{display:inline-block;min-width:16px;padding:0 4px;margin-left:4px;border-radius:999px;background:var(--accent,rgba(120,170,255,.75));color:#fff;font-size:10.5px;line-height:15px;text-align:center}
+.mem-count[hidden]{display:none}
+.mem-content{flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden}
+.mem-split{flex:1;min-height:0;display:flex;overflow:hidden}
+.mem-list{width:360px;max-width:44%;min-width:240px;border-right:1px solid var(--border,rgba(255,255,255,.08));overflow:auto;padding:10px}
+.mem-detail{flex:1;min-width:0;overflow:auto;padding:14px 16px}
+.mem-pane{flex:1;overflow:auto;padding:14px 16px}
+.mem-root.narrow .mem-list{width:100%;max-width:none;border-right:none}
+.mem-root.narrow .mem-detail{display:none}
+.mem-root.narrow.show-detail .mem-list{display:none}
+.mem-root.narrow.show-detail .mem-detail{display:block}
+.mem-filters{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px}
+.mem-chip{display:inline-flex;align-items:center;gap:4px;padding:2px 8px;border-radius:999px;border:1px solid var(--border,rgba(255,255,255,.12));background:transparent;color:inherit;font:inherit;font-size:11.5px;cursor:pointer;opacity:.65}
+.mem-chip:hover{opacity:.9}
+.mem-chip.on{opacity:1;background:var(--accent-soft,rgba(120,170,255,.18));border-color:var(--accent,rgba(120,170,255,.5))}
+.mem-overview{border:1px solid var(--border,rgba(255,255,255,.08));border-radius:9px;padding:8px 10px;margin-bottom:10px;background:var(--card-bg,rgba(255,255,255,.025));font-size:12px}
+.mem-overview summary{cursor:pointer;color:var(--text-dim,rgba(230,230,234,.72))}
+.mem-row{display:flex;flex-direction:column;gap:3px;padding:8px 9px;border-radius:8px;border:1px solid transparent;cursor:pointer;margin-bottom:4px}
+.mem-row:hover{background:color-mix(in srgb, var(--text,#e6e6ea) 5%, transparent)}
+.mem-row.on{background:var(--accent-soft,rgba(120,170,255,.12));border-color:var(--accent,rgba(120,170,255,.35))}
+.mem-row-title{font-size:12.5px;word-break:break-word;line-height:1.45}
+.mem-row-meta{display:flex;gap:5px;flex-wrap:wrap;align-items:center;color:var(--text-dim,rgba(230,230,234,.58));font-size:11px}
+.mem-badge{display:inline-block;padding:0 6px;border-radius:999px;font-size:10.5px;line-height:17px;background:color-mix(in srgb, var(--text,#e6e6ea) 9%, transparent)}
+.mem-badge.warn{background:rgba(240,180,41,.18);color:#f0c24b}
+.mem-badge.bad{background:rgba(255,107,107,.16);color:#ff8b8b}
+.mem-badge.ok{background:rgba(62,207,142,.16);color:#55d6a1}
+.mem-badge.star{background:rgba(240,180,41,.2);color:#f3c658}
+.mem-detail h3{margin:0 0 6px;font-size:15px;font-weight:600;word-break:break-word}
+.mem-kv{display:grid;grid-template-columns:88px 1fr;gap:4px 10px;font-size:12px;color:var(--text-dim,rgba(230,230,234,.7));margin:8px 0}
+.mem-kv b{font-weight:500;color:var(--text-dim,rgba(230,230,234,.52))}
+.mem-body{white-space:pre-wrap;word-break:break-word;background:var(--card-bg,rgba(255,255,255,.04));border-radius:8px;padding:9px 11px;margin:8px 0}
+.mem-quote{border-left:2px solid var(--border,rgba(255,255,255,.2));padding-left:8px;color:var(--text-dim,rgba(230,230,234,.72));white-space:pre-wrap;margin:6px 0;font-family:ui-monospace,Consolas,monospace;font-size:12px;max-height:140px;overflow:auto}
+.mem-actions{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0}
+.mem-form{display:flex;flex-direction:column;gap:7px;max-width:680px}
+.mem-form label{display:flex;flex-direction:column;gap:3px;font-size:12px;color:var(--text-dim,rgba(230,230,234,.68))}
+.mem-form input,.mem-form select,.mem-form textarea{padding:6px 8px;border-radius:7px;border:1px solid var(--border,rgba(255,255,255,.14));background:var(--inputbox-bg,rgba(255,255,255,.04));color:inherit;font:inherit;width:100%;box-sizing:border-box}
+.mem-form textarea{min-height:68px;resize:vertical}
+.mem-form-row{display:flex;gap:8px;flex-wrap:wrap}
+.mem-form-row label{flex:1;min-width:120px}
+.mem-card{border:1px solid var(--border,rgba(255,255,255,.1));border-radius:9px;padding:10px 12px;margin-bottom:8px;background:var(--card-bg,rgba(255,255,255,.025))}
+.mem-card h4{margin:0 0 6px;font-size:13px;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.mem-muted{color:var(--text-faint,rgba(230,230,234,.5));font-size:12px}
+.mem-empty{padding:28px 12px;text-align:center;color:var(--text-faint,rgba(230,230,234,.55))}
+.mem-empty .mem-actions{justify-content:center}
+.mem-version{border:1px solid var(--border,rgba(255,255,255,.08));border-radius:7px;padding:7px 9px;margin-bottom:6px;font-size:12px}
+.mem-version .mem-muted{margin-bottom:3px}
+.mem-note{font-size:12px;color:var(--text-dim,rgba(230,230,234,.65));background:var(--accent-soft,rgba(120,170,255,.08));border:1px solid rgba(120,170,255,.22);border-radius:8px;padding:7px 10px;margin-bottom:10px}
+.mem-toast{position:absolute;left:50%;bottom:16px;transform:translateX(-50%);z-index:40;max-width:min(640px,92%);padding:8px 12px;border-radius:9px;border:1px solid var(--border,rgba(255,255,255,.14));background:var(--menu-bg,#181b22);box-shadow:0 12px 28px rgba(0,0,0,.45);font-size:12px;display:flex;gap:10px;align-items:center}
 .mem-toast[hidden]{display:none}
-.mem-main{position:relative;flex:1;display:flex;min-height:0}
-.mem-canvas-wrap{position:relative;flex:1;min-width:0}
-.mem-canvas{display:block;width:100%;height:100%;cursor:grab;touch-action:none}
-.mem-canvas.dragging{cursor:grabbing}
-.mem-empty{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:6px;color:var(--text-dim,rgba(230,230,234,.5));pointer-events:none;text-align:center;padding:24px}
-.mem-side{width:310px;flex:none;border-left:1px solid var(--border,rgba(255,255,255,.08));background:var(--panel-bg,transparent);padding:12px;overflow:auto;display:none}
-.mem-side.open{display:block}
-.mem-side h3{margin:0 0 6px;font-size:14px;font-weight:600}
-.mem-meta{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px;color:var(--text-dim,rgba(230,230,234,.62));font-size:12px}
-.mem-body{white-space:pre-wrap;word-break:break-word;background:var(--card-bg,rgba(255,255,255,.04));border-radius:8px;padding:8px 10px;margin-bottom:10px}
-.mem-quote{border-left:2px solid var(--border,rgba(255,255,255,.18));padding-left:8px;color:var(--text-dim,rgba(230,230,234,.7));white-space:pre-wrap;margin-bottom:10px;font-family:ui-monospace,Consolas,monospace;font-size:12px;max-height:160px;overflow:auto}
-.mem-actions{display:flex;gap:6px;flex-wrap:wrap}
-.mem-batchbar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:6px 10px;border-bottom:1px solid var(--border,rgba(255,255,255,.08));background:var(--card-bg,rgba(120,170,255,.07))}
-.mem-batchbar[hidden]{display:none}
-.mem-batch-count{color:var(--text-dim,rgba(230,230,234,.7));font-size:12px;margin-right:4px}
-.mem-trash{position:absolute;inset:0;overflow:auto;padding:14px 16px;display:none}
-.mem-trash.open{display:block}
-.mem-trash-head{display:flex;gap:10px;align-items:center;margin-bottom:10px;color:var(--text,rgba(230,230,234,.8));font-size:13px;font-weight:600}
-.mem-trash-row{display:flex;gap:10px;align-items:flex-start;padding:8px 10px;border:1px solid var(--border,rgba(255,255,255,.08));border-radius:8px;margin-bottom:8px;background:var(--card-bg,transparent)}
-.mem-trash-main{flex:1;min-width:0}
-.mem-trash-text{word-break:break-word}
-.mem-trash-meta{color:var(--text-dim,rgba(230,230,234,.55));font-size:12px;margin-top:2px}
-.mem-edit{display:flex;flex-direction:column;gap:6px;margin-bottom:10px}
-.mem-edit label{font-size:12px;color:var(--text-dim,rgba(230,230,234,.6))}
-.mem-edit textarea,.mem-edit select,.mem-edit input{padding:6px 8px;border-radius:7px;border:1px solid var(--border,rgba(255,255,255,.14));background:var(--inputbox-bg,rgba(255,255,255,.04));color:inherit;font:inherit;width:100%;box-sizing:border-box}
-.mem-edit textarea{min-height:76px;resize:vertical}
-.mem-edit-row{display:flex;gap:6px}
-.mem-drop{color:var(--text-faint,rgba(230,230,234,.45));font-size:12px;text-align:center;padding:20px}
-.mem-bar-note{color:var(--text-dim,rgba(230,230,234,.55));font-size:12px}
-.mem-strength{height:4px;border-radius:2px;background:var(--border,rgba(255,255,255,.12));overflow:hidden;margin-bottom:10px}
-.mem-strength > i{display:block;height:100%;background:linear-gradient(90deg,#4ea1ff,#3ecf8e)}
+.mem-toast button{border:none;background:transparent;color:var(--accent,#9dc0ff);font:inherit;cursor:pointer;padding:0 2px}
+.mem-overlay{position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.45);display:flex;align-items:center;justify-content:center;padding:20px}
+.mem-dialog{width:min(560px,94vw);max-height:86vh;overflow:auto;border-radius:12px;border:1px solid var(--border,rgba(255,255,255,.14));background:var(--panel-bg,#171a21);color:var(--text,#e6e6ea);padding:14px 16px;font:13px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif;box-shadow:0 20px 50px rgba(0,0,0,.55)}
+.mem-dialog h3{margin:0 0 8px;font-size:14px}
+.mem-dialog .mem-actions{justify-content:flex-end;margin-top:12px}
 `;
 
 function ensureStyles() {
-	const id = "ccui-memory-style";
+	const id = "ccui-memory-style-v3";
 	if (document.getElementById(id)) return;
 	const s = document.createElement("style");
 	s.id = id;
@@ -119,1261 +98,990 @@ function ensureStyles() {
 	document.head.appendChild(s);
 }
 
-const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
-
-/** 建边：4 类关系，去重、限量（避免高标签量的节点把图连成毛线球）。 */
-function buildEdges(records) {
-	const edges = [];
-	const seen = new Set();
-	const push = (a, b, kind, w) => {
-		if (!a || !b || a === b) return;
-		const key = a < b ? `${a}|${b}|${kind}` : `${b}|${a}|${kind}`;
-		if (seen.has(key)) return;
-		seen.add(key);
-		edges.push({ a, b, kind, w });
-	};
-	const byId = new Map(records.map((r) => [r.id, r]));
-
-	// 取代关系（双时态）：新旧之间连一条，方向仍按 supersededBy 记在数据里
-	for (const r of records) {
-		if (r.supersededBy && byId.has(r.supersededBy)) push(r.id, r.supersededBy, "supersede", 1.6);
-	}
-	// 指向同一文件/服务（tags 里的路径或点号条目）
-	const byTag = new Map();
-	for (const r of records) {
-		for (const t of r.tags ?? []) {
-			if (!(t.includes("/") || t.includes("\\") || t.includes("."))) continue;
-			let list = byTag.get(t);
-			if (!list) byTag.set(t, (list = []));
-			list.push(r.id);
-		}
-	}
-	for (const [tag, ids] of byTag) {
-		const cap = ids.slice(0, 6);
-		for (let i = 0; i < cap.length; i++) for (let j = i + 1; j < cap.length; j++) push(cap[i], cap[j], "file", 1.0);
-		void tag;
-	}
-	// 同一次任务产生 / 同类型共享普通标签
-	const byConv = new Map();
-	for (const r of records) {
-		const conv = r.source?.conversationId;
-		if (!conv) continue;
-		let list = byConv.get(conv);
-		if (!list) byConv.set(conv, (list = []));
-		list.push(r.id);
-	}
-	for (const ids of byConv.values()) {
-		const cap = ids.slice(0, 6);
-		for (let i = 0; i < cap.length; i++) for (let j = i + 1; j < cap.length; j++) push(cap[i], cap[j], "task", 0.7);
-	}
-	const byTypeTag = new Map();
-	for (const r of records) {
-		for (const t of r.tags ?? []) {
-			if (t.includes("/") || t.includes("\\") || t.includes(".")) continue;
-			const key = `${r.type}:${t}`;
-			let list = byTypeTag.get(key);
-			if (!list) byTypeTag.set(key, (list = []));
-			list.push(r.id);
-		}
-	}
-	for (const ids of byTypeTag.values()) {
-		const cap = ids.slice(0, 5);
-		for (let i = 0; i < cap.length; i++) for (let j = i + 1; j < cap.length; j++) push(cap[i], cap[j], "tag", 0.5);
-	}
-	return edges;
+function esc(s) {
+	return String(s ?? "")
+		.replace(/&/g, "&amp;")
+		.replace(/</g, "&lt;")
+		.replace(/>/g, "&gt;")
+		.replace(/"/g, "&quot;")
+		.replace(/'/g, "&#39;");
 }
 
-export default {
-	mount(el, ctx) {
-		ensureStyles();
-		const root = document.createElement("div");
-		root.className = "mem-root";
-		root.innerHTML = `
-			<div class="mem-bar">
-				<div class="mem-search">
-					<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.6-3.6"/></svg>
-					<input type="search" placeholder="搜索记忆" />
-					<span class="mem-hits"></span>
-				</div>
-				<div class="mem-actions">
-					<button class="mem-icon" data-act="filters" title="筛选（类型 / 范围 / 含淡出）" aria-label="筛选">
-						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 5h18l-7 8v6l-4 2v-8z"/></svg>
-					</button>
-					<button class="mem-icon" data-act="new" title="新建记忆" aria-label="新建记忆">
-						<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>
-					</button>
-					<button class="mem-icon" data-act="more" title="更多" aria-label="更多">
-						<svg viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.7"/><circle cx="12" cy="12" r="1.7"/><circle cx="19" cy="12" r="1.7"/></svg>
-					</button>
-				</div>
-			</div>
-			<div class="mem-filters" hidden>
-				<div class="mem-chips"></div>
-				<button class="mem-chip" data-act="scope" title="只看当前项目，还是看全部项目">当前项目</button>
-				<button class="mem-chip" data-act="faded" title="是否显示已经淡出/作废的点">含淡出</button>
-				<button class="mem-chip" data-act="batch" title="批量：点节点多选，然后一起作废/删除">批量选择</button>
-			</div>
-			<div class="mem-menu" hidden>
-				<button data-act="housekeep">整理<span class="mem-badge" hidden></span></button>
-				<button data-act="quarantine">隔离区<span class="mem-badge">0</span></button>
-				<button data-act="trash">回收站<span class="mem-badge">0</span></button>
-				<button data-act="export">导出 JSON</button>
-			</div>
-			<div class="mem-banner" hidden>
-				<span class="mem-banner-text"></span>
-				<button data-act="leave-list">返回全图</button>
-			</div>
-			<div class="mem-batchbar" hidden>
-				<span class="mem-batch-count"></span>
-				<button class="mem-btn" data-batch="all">全选当前筛选</button>
-				<button class="mem-btn" data-batch="clear">清空选择</button>
-				<button class="mem-btn" data-batch="invalidate">作废所选</button>
-				<button class="mem-btn" data-batch="delete">删除所选</button>
-				<button class="mem-btn" data-batch="pin">钉住所选</button>
-			</div>
-			<div class="mem-toast" hidden></div>
-			<div class="mem-main">
-				<div class="mem-canvas-wrap">
-					<canvas class="mem-canvas"></canvas>
-					<div class="mem-trash"></div>
-					<div class="mem-empty" hidden></div>
-				</div>
-				<aside class="mem-side"></aside>
-			</div>`;
-		el.appendChild(root);
+function fmtTime(ms) {
+	const t = Number(ms) || 0;
+	if (!t) return "未知";
+	return C.formatDate(t);
+}
 
-		const $ = (sel) => root.querySelector(sel);
-		const canvas = $(".mem-canvas");
-		const wrap = $(".mem-canvas-wrap");
-		const side = $(".mem-side");
-		const empty = $(".mem-empty");
-		const hitsLabel = $(".mem-hits");
-		const filtersPanel = $(".mem-filters");
-		const menuEl = $(".mem-menu");
-		const banner = $(".mem-banner");
-		const bannerText = $(".mem-banner-text");
-		const searchInput = $('input[type="search"]');
-		const toastEl = $(".mem-toast");
-		let toastTimer = 0;
-		function toast(text) {
-			if (!text) return;
-			toastEl.textContent = text;
-			toastEl.hidden = false;
-			clearTimeout(toastTimer);
-			toastTimer = setTimeout(() => {
-				toastEl.hidden = true;
-			}, 2800);
+function statusBadge(rec) {
+	const st = rec.computedStatus ?? C.statusOf(rec);
+	const map = { pending: "待确认", needs_review: "待复核", disabled: "已停用", superseded: "已替代", archived: "已归档", expired: "已失效", active: "有效" };
+	const cls = st === "active" ? "ok" : st === "pending" || st === "needs_review" ? "warn" : "bad";
+	return `<span class="mem-badge ${cls}">${esc(map[st] ?? st)}</span>`;
+}
+
+function scopeLabel(rec) {
+	if (rec.scope === "global") return "个人";
+	if (rec.scope === "task") return "任务";
+	return "项目";
+}
+
+async function apiGet(path) {
+	const res = await fetch(`${API}${path}`, { headers: { accept: "application/json" }, credentials: "same-origin" });
+	return res.json();
+}
+
+async function apiPost(path, body) {
+	const res = await fetch(`${API}${path}`, {
+		method: "POST",
+		headers: { "content-type": "application/json", accept: "application/json" },
+		credentials: "same-origin",
+		body: JSON.stringify(body ?? {}),
+	});
+	return res.json();
+}
+
+function openOverlay(html) {
+	const wrap = document.createElement("div");
+	wrap.className = "mem-overlay";
+	wrap.innerHTML = `<div class="mem-dialog">${html}</div>`;
+	document.body.appendChild(wrap);
+	const close = () => wrap.remove();
+	wrap.addEventListener("click", (e) => {
+		if (e.target === wrap) close();
+	});
+	wrap.querySelectorAll("[data-close]").forEach((b) => (b.onclick = close));
+	return { wrap, close };
+}
+
+function modeDialogHtml(mode, scope) {
+	return `
+		<h3>记忆模式</h3>
+		<div class="mem-muted">模式只在宿主允许的边界内收紧；放宽从下一轮生效。关闭/临时/仅读取模式下即使对话中要求保存也会先说明限制。</div>
+		<div class="mem-actions">
+			${["standard", "explore", "readonly", "off"]
+				.map(
+					(m) =>
+						`<button class="mem-btn ${m === mode ? "on" : ""}" data-pick-mode="${m}">${esc(C.MODE_LABEL[m])}</button>`,
+				)
+				.join("")}
+		</div>
+		<div class="mem-actions">
+			<button class="mem-btn ${scope === "conversation" ? "on" : ""}" data-pick-scope="conversation">整个对话</button>
+			<button class="mem-btn ${scope === "run" ? "on" : ""}" data-pick-scope="run">仅本轮</button>
+		</div>
+		<div class="mem-muted">标准：取用相关个人偏好与项目记忆；探索：只取必要事实与约束，排除历史方法推荐；仅读取：可读不可写；关闭：无插件读写。</div>
+		<div class="mem-actions"><button class="mem-btn" data-close>关闭</button><button class="mem-btn primary" data-apply>应用</button></div>
+	`;
+}
+
+/** 输入框「更多」菜单与聊天头部状态标识的动作（不依赖管理视图是否挂载）。 */
+function registerGlobalActions() {
+	const bridge = globalThis.window?.__piWebUiHost;
+	if (!bridge || typeof bridge.onUiAction !== "function") return;
+	bridge.onUiAction("memory:mode", async () => {
+		let store = null;
+		try {
+			store = await apiGet("/store");
+		} catch {
+			return;
 		}
-		/** 旧代码到处是 note.textContent = …，这里保留同名接口，换成短暂的 toast。 */
-		const note = {
-			set textContent(v) {
-				toast(v);
-			},
-			get textContent() {
-				return toastEl.textContent;
-			},
+		const convId = store?.conversationId ?? "";
+		let pickedMode = store?.conversationMode ?? "standard";
+		let pickedScope = "conversation";
+		const { wrap } = openOverlay(modeDialogHtml(pickedMode, pickedScope));
+		const redraw = () => {
+			const dialog = wrap.querySelector(".mem-dialog");
+			if (dialog) dialog.innerHTML = modeDialogHtml(pickedMode, pickedScope);
+			bind();
 		};
-		const g = canvas.getContext("2d");
-		/** 画布颜色取自主题变量：画布不能直接用 CSS 变量，浅色主题下写死的白色就看不见了。 */
-		const TC = { text: "#e6e6ea", line: "#2a2f3a", ring: "#8b5cf6", faint: "#6b7284", accent: "#8b5cf6" };
-		function readThemeColors() {
+		const bind = () => {
+			wrap.querySelectorAll("[data-close]").forEach((b) => (b.onclick = () => wrap.remove()));
+			wrap.querySelectorAll("[data-pick-mode]").forEach((b) => {
+				b.onclick = () => {
+					pickedMode = b.getAttribute("data-pick-mode");
+					redraw();
+				};
+			});
+			wrap.querySelectorAll("[data-pick-scope]").forEach((b) => {
+				b.onclick = () => {
+					pickedScope = b.getAttribute("data-pick-scope");
+					redraw();
+				};
+			});
+			const apply = wrap.querySelector("[data-apply]");
+			if (apply)
+				apply.onclick = async () => {
+					const res = await apiPost("/op", { op: "set-mode", conversationId: convId, mode: pickedMode, scope: pickedScope });
+					wrap.remove();
+					showGlobalToast(res?.text ?? "已更新记忆模式");
+				};
+		};
+		bind();
+	});
+	bridge.onUiAction("memory:save", async (_itemId, _value, target) => {
+		const messageId = target?.id ?? "";
+		const selected = String(globalThis.window?.getSelection?.()?.toString() ?? "").trim();
+		let text = selected;
+		let conversationId = "";
+		if (messageId) {
 			try {
-				const cs = getComputedStyle(document.documentElement);
-				const v = (name, fallback) => cs.getPropertyValue(name).trim() || fallback;
-				TC.text = v("--text", "#e6e6ea");
-				TC.line = v("--border", "#2a2f3a");
-				TC.ring = v("--text-dim", "#9aa1b4");
-				TC.faint = v("--text-faint", "#6b7284");
-				TC.accent = v("--accent", "#8b5cf6");
+				const msg = await apiGet(`/message?id=${encodeURIComponent(messageId)}`);
+				conversationId = msg?.conversationId ?? "";
+				if (!text && msg?.ok) text = String(msg.text ?? "").slice(0, 1200);
 			} catch {
-				/* 读不到就用默认值 */
+				/* 读不到消息正文时至少允许手写 */
 			}
 		}
-		readThemeColors();
-		// 主题切换后重读：宿主换主题只是替换 <head> 里的 <link>，documentElement 的
-		// 属性并不变（监听属性永远等不到），它在样式表加载完成后广播 ccui:theme-change。
-		const onThemeChange = () => {
-			readThemeColors();
-			requestDraw();
-		};
-		window.addEventListener("ccui:theme-change", onThemeChange);
+		const { wrap } = openOverlay(`
+			<h3>保存到记忆</h3>
+			<div class="mem-muted">先预览与选择范围；保存后才写入插件库（来源精确到消息与选区）。</div>
+			<div class="mem-form">
+				<label>内容<textarea data-f="content">${esc(text)}</textarea></label>
+				<label>原话（可选）<textarea data-f="excerpt"></textarea></label>
+				<div class="mem-form-row">
+					<label>类型<select data-f="type">${C.TYPES.map((t) => `<option value="${t}">${esc(C.TYPE_LABEL[t])}</option>`).join("")}</select></label>
+					<label>范围<select data-f="scope"><option value="project">当前项目</option><option value="global">个人（跨项目）</option><option value="task">当前任务</option></select></label>
+					<label>有效天数（可选）<input data-f="days" type="number" min="1" placeholder="长期" /></label>
+				</div>
+			</div>
+			<div class="mem-actions"><button class="mem-btn" data-close>取消</button><button class="mem-btn primary" data-save>保存</button></div>
+		`);
+		wrap.querySelectorAll("[data-close]").forEach((b) => (b.onclick = () => wrap.remove()));
+		const save = wrap.querySelector("[data-save]");
+		if (save)
+			save.onclick = async () => {
+				const val = (k) => String(wrap.querySelector(`[data-f="${k}"]`)?.value ?? "").trim();
+				const content = val("content");
+				if (!content) return;
+				const days = Number(val("days"));
+				const res = await apiPost("/op", {
+					op: "save",
+					content,
+					excerpt: val("excerpt"),
+					type: val("type"),
+					scope: val("scope"),
+					scopeExplicit: val("scope") === "global",
+					deadlineDays: days > 0 ? days : undefined,
+					conversationId: conversationId || undefined,
+					source: { conversationId: conversationId || undefined, messageId: messageId || undefined, quote: selected || undefined },
+				});
+				wrap.remove();
+				showGlobalToast(res?.text ?? "已处理", res?.undo);
+			};
+	});
+}
 
+function showGlobalToast(text, undoToken) {
+	const el = document.createElement("div");
+	el.className = "mem-toast";
+	el.style.cssText = "position:fixed;z-index:10000;left:50%;bottom:24px;transform:translateX(-50%)";
+	el.innerHTML = `<span>${esc(text)}</span>`;
+	if (undoToken) {
+		const btn = document.createElement("button");
+		btn.textContent = "撤销";
+		btn.onclick = async () => {
+			const res = await apiPost("/op", { op: "undo", token: undoToken });
+			el.querySelector("span").textContent = res?.text ?? "已撤销";
+			setTimeout(() => el.remove(), 1800);
+		};
+		el.appendChild(btn);
+	}
+	document.body.appendChild(el);
+	setTimeout(() => el.remove(), 2600);
+}
+
+const view = {
+	mount(root, ctx) {
+		ensureStyles();
+		registerGlobalActions();
 		const state = {
-			records: [],
-			now: Date.now(),
+			data: null,
+			tab: "memories",
+			filter: { scope: "all", status: "active", type: "all", star: false },
+			statusFilter: "active",
 			query: "",
-			types: new Set(),
-			allProjects: false,
-			showFaded: false,
-			listMode: null, // null | "trash" | "quarantine"
-			trash: [],
-			batch: false,
-			picked: new Set(),
+			typeFilter: "all",
+			scopeFilter: "all",
+			starOnly: false,
+			selectedId: "",
 			creating: false,
-			selected: null,
-			hover: null,
-			filtersOpen: false,
+			editing: null,
+			versionsOpen: false,
+			history: { query: "", from: "", to: "", hits: [], loading: false, draft: null },
+			handoffForm: null,
+			handoffOpen: null,
+			toast: null,
+			toastTimer: null,
+			narrow: false,
 		};
-		let nodes = [];
-		let edges = [];
-		let sim = { alpha: 0 };
-		let view = { x: 0, y: 0, k: 1 }; // 当前渲染用的相机（每帧向 cam 阻尼靠拢）
-		const cam = { x: 0, y: 0, k: 1 }; // 目标相机
-		let raf = 0;
-		/** 动画保持到什么时候（毫秒时间戳）：hover 过渡、节点入场、聚焦动画都靠它续帧。 */
-		let animUntil = 0;
-		let hoverT = 0; // 0 = 没有悬停，1 = 完全高亮邻居
-		let spin = { x: 0, y: 0 }; // 平移松手后的惯性
-		let pulseStart = 0; // 选中脉冲的起始时间
-		let vw = 0; // 视口缓存：draw 里不再每帧读 clientWidth/Height（读一次就是一次强制布局）
-		let vh = 0;
-		const reducedMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
-		let disposed = false;
 
-		// ---------------------------------------------------------------- 数据
+		root.innerHTML = `
+			<div class="mem-root" data-role="root">
+				<div class="mem-top">
+					<div class="mem-project" data-role="project">记忆</div>
+					<div class="mem-search"><input data-role="search" placeholder="搜索记忆（按内容/主题/标签）" /></div>
+					<button class="mem-btn" data-act="refresh">刷新</button>
+					<button class="mem-btn primary" data-act="new">＋ 新建</button>
+				</div>
+				<div class="mem-tabs" data-role="tabs"></div>
+				<div class="mem-content" data-role="content"></div>
+				<div class="mem-toast" data-role="toast" hidden></div>
+			</div>
+		`;
+		const elRoot = root.querySelector('[data-role="root"]');
+		const elProject = root.querySelector('[data-role="project"]');
+		const elSearch = root.querySelector('[data-role="search"]');
+		const elTabs = root.querySelector('[data-role="tabs"]');
+		const elContent = root.querySelector('[data-role="content"]');
+		const elToast = root.querySelector('[data-role="toast"]');
+
+		function notify(text, undoToken) {
+			if (state.toastTimer) clearTimeout(state.toastTimer);
+			elToast.hidden = false;
+			elToast.innerHTML = `<span>${esc(text)}</span>${undoToken ? `<button data-op="undo" data-token="${esc(undoToken)}">撤销</button>` : ""}`;
+			state.toastTimer = setTimeout(() => {
+				elToast.hidden = true;
+			}, 4200);
+		}
+
 		async function load() {
 			try {
-				const res = await fetch(`${API}/store`, { headers: { accept: "application/json" } });
-				const data = await res.json();
-				if (!data?.ok) throw new Error(data?.error ?? "读取失败");
-				state.records = Array.isArray(data.records) ? data.records : [];
-				state.trash = Array.isArray(data.trash) ? data.trash : [];
-				state.now = data.now ?? Date.now();
-				// 选中的条目可能刚被删除/作废：先剔掉失效 id，免得批量条还显示“已选 3”
-				if (state.picked.size) {
-					const alive = new Set(state.records.map((r) => r.id));
-					for (const id of [...state.picked]) if (!alive.has(id)) state.picked.delete(id);
+				const res = await apiGet("/store");
+				state.data = res;
+				if (!state.selectedId && res.records?.length) {
+					const visible = filteredRecords();
+					if (visible.length) state.selectedId = visible[0].id;
 				}
-				rebuild();
-				updateListButtons();
-				if (state.listMode) renderList();
-				updateBatchBar();
+				renderAll();
 			} catch (err) {
-				note.textContent = `读取失败：${err instanceof Error ? err.message : String(err)}`;
+				elContent.innerHTML = `<div class="mem-empty">读取失败：${esc(err instanceof Error ? err.message : String(err))}</div>`;
 			}
 		}
 
-		async function op(body) {
-			try {
-				const res = await fetch(`${API}/op`, {
-					method: "POST",
-					headers: { "content-type": "application/json" },
-					body: JSON.stringify(body),
-				});
-				const data = await res.json();
-				if (data?.text) note.textContent = data.text;
-				await load();
-				// 选中的那条可能刚被删掉：还在就刷新详情，没了就收起侧栏
-				if (state.selected) {
-					if (state.records.some((r) => r.id === state.selected.id)) renderSide();
-					else select(null);
+		async function runOp(body) {
+			const res = await apiPost("/op", body);
+			if (res?.text) notify(res.text, res.undo);
+			await load();
+			return res;
+		}
+
+		function filteredRecords() {
+			const records = state.data?.records ?? [];
+			const q = state.query.trim().toLowerCase();
+			return records.filter((r) => {
+				const st = r.computedStatus ?? C.statusOf(r);
+				if (state.scopeFilter !== "all" && r.scopeKind !== state.scopeFilter && !(state.scopeFilter === "project" && r.scope === "project")) {
+					if (!(state.scopeFilter === "project" && r.scopeKind === "project")) return false;
 				}
-			} catch (err) {
-				note.textContent = `操作失败：${err instanceof Error ? err.message : String(err)}`;
-			}
-		}
-
-		function currentProject() {
-			// 服务端按 cwd 归一算 scopeKey；前端只需要知道"当前项目"的那一串是哪个，
-			// 由记录里的 scopeKey 频率推（同一个项目下的记忆共用同一个 key）。
-			const counts = new Map();
-			for (const r of state.records) {
-				if (r.scope !== "project") continue;
-				counts.set(r.scopeKey, (counts.get(r.scopeKey) ?? 0) + 1);
-			}
-			let best = "";
-			let max = -1;
-			for (const [k, n] of counts) {
-				if (n > max) {
-					max = n;
-					best = k;
+				if (state.starOnly && !r.pinned) return false;
+				if (state.typeFilter !== "all" && r.type !== state.typeFilter) return false;
+				if (state.statusFilter === "star") {
+					if (!r.pinned) return false;
+				} else if (state.statusFilter === "all") {
+					/* no filter */
+				} else if (state.statusFilter === "pending") {
+					if (!(st === "pending" || st === "needs_review")) return false;
+				} else if (st !== state.statusFilter) return false;
+				if (q) {
+					const hay = `${r.content ?? ""} ${r.excerpt ?? ""} ${(r.tags ?? []).join(" ")} ${(r.topics ?? []).join(" ")}`.toLowerCase();
+					if (!hay.includes(q)) return false;
 				}
-			}
-			return best;
-		}
-
-		function visibleRecords() {
-			const project = currentProject();
-			return state.records.filter((r) => {
-				if (!state.allProjects && r.scope === "project" && project && r.scopeKey !== project) return false;
-				if (state.types.size && !state.types.has(r.type)) return false;
-				const invalid = r.invalidated === true || (r.validUntil > 0 && r.validUntil <= state.now);
-				if (invalid && !state.showFaded) return false;
-				if (!state.showFaded && (r.effStrength ?? 1) < 0.15 && !r.pinned) return false;
 				return true;
 			});
 		}
 
-		/** 位置记忆：连"这一刻不可见"的节点也记住坐标，筛掉再筛回来才不会跳到别处。 */
-		const posCache = new Map();
-
-		function rebuild() {
-			const keep = new Map(nodes.map((n) => [n.id, n]));
-			const recs = visibleRecords();
-			let fresh = 0;
-			nodes = recs.map((r, i) => {
-				const old = keep.get(r.id) ?? posCache.get(r.id);
-				if (!old) fresh += 1;
-				const strength = clamp(Number(r.effStrength ?? 1), 0, 5);
-				const rt = C.TYPE_LABEL[r.type] ?? r.type;
-				return {
-					id: r.id,
-					rec: r,
-					born: old ? 0 : performance.now(),
-					label: rt,
-					r: (r.invalidated ? 4 : 5) + 9 * Math.sqrt(Math.min(strength, 4) / 4),
-					x: old?.x ?? Math.cos((i / Math.max(1, recs.length)) * Math.PI * 2) * 180,
-					y: old?.y ?? Math.sin((i / Math.max(1, recs.length)) * Math.PI * 2) * 180,
-					// 保留旧速度：从 0 起步会让整张图重新推一次
-					vx: old?.vx ?? 0,
-					vy: old?.vy ?? 0,
-				};
-			});
-			edges = buildEdges(recs);
-			// 只有"真的来了新节点"才把模拟重新加热；否则给一点点余量让弹簧微调
-			sim.alpha = fresh ? clamp(0.4 + 0.12 * fresh, 0.4, 1) : 0.12;
-			renderChips();
-			updateEmpty();
-			if (fresh) keepAlive(400);
-			tick();
+		function selectedRecord() {
+			return (state.data?.records ?? []).find((r) => r.id === state.selectedId) ?? null;
 		}
 
-		/** 物理停下时把当前坐标写进位置记忆（拖动中的点也算）。 */
-		function rememberPositions() {
-			for (const p of nodes) posCache.set(p.id, { x: p.x, y: p.y, vx: p.vx, vy: p.vy });
+		function renderAll() {
+			const d = state.data;
+			if (!d) return;
+			const narrow = root.clientWidth > 0 && root.clientWidth < 720;
+			state.narrow = narrow;
+			elRoot.classList.toggle("narrow", narrow);
+			elRoot.classList.toggle("show-detail", Boolean(state.selectedId && (state.creating || state.editing || state.versionsOpen || state.narrow)));
+			elProject.textContent = `${d.projectId && d.projectId !== "unknown" ? d.projectId : "未确定项目"}${d.projectOnly ? " · 仅本项目" : ""}${d.temporary ? " · 临时对话（强制关闭）" : ""}`;
+			const pendingCount = (d.records ?? []).filter((r) => ["pending", "needs_review"].includes(r.computedStatus ?? C.statusOf(r))).length;
+			const tabs = [
+				["memories", "记忆", 0],
+				["handoffs", "继续工作", 0],
+				["history", "查历史", 0],
+				["pending", "待处理", pendingCount],
+				["more", "更多与设置", 0],
+			];
+			elTabs.innerHTML = tabs
+				.map(
+					([id, label, count]) =>
+						`<button class="mem-tab ${state.tab === id ? "on" : ""}" data-tab="${id}">${esc(label)}<span class="mem-count" ${count ? "" : "hidden"}>${count}</span></button>`,
+				)
+				.join("");
+			renderContent();
 		}
 
-		function updateEmpty() {
-			const none = nodes.length === 0;
-			empty.hidden = !none;
-			if (none) {
-				empty.textContent = state.records.length
-					? "当前筛选下没有记忆。"
-					: "还没有记忆。AI 遇到坑、做了有理由的决定、确认了约定时会记下来；你也可以让它「记一下……」。";
-			}
+		function renderContent() {
+			if (state.tab === "memories") renderMemories();
+			else if (state.tab === "pending") renderPending();
+			else if (state.tab === "handoffs") renderHandoffs();
+			else if (state.tab === "history") renderHistory();
+			else renderMore();
 		}
 
-		/** 菜单里的角标 + 正在看列表时顶部那条 banner。 */
-		function updateListButtons() {
-			const qn = state.records.filter((r) => r.quarantined && !r.invalidated).length;
-			const set = (act, n) => {
-				const badge = root.querySelector(`[data-act="${act}"] .mem-badge`);
-				if (!badge) return;
-				badge.textContent = String(n);
-				badge.hidden = n === 0;
-			};
-			set("trash", state.trash.length);
-			set("quarantine", qn);
-			if (state.listMode) {
-				const n = state.listMode === "trash" ? state.trash.length : qn;
-				bannerText.textContent =
-					state.listMode === "trash"
-						? `正在查看回收站 · ${n} 条（删除后保留 30 天）`
-						: `正在查看隔离区 · ${n} 条（自动记下、还没被用上）`;
-				banner.hidden = false;
-			} else {
-				banner.hidden = true;
-			}
-		}
-
-		/** 搜索框右侧的命中计数；没有搜索时显示总数。 */
-		function updateHits() {
-			const q = state.query.trim();
-			if (!q) {
-				hitsLabel.textContent = nodes.length ? `${nodes.length} 条` : "";
+		function renderMemories() {
+			const d = state.data;
+			const list = filteredRecords();
+			const active = selectedRecord();
+			if (state.creating || state.editing) {
+				elContent.innerHTML = `<div class="mem-pane">${renderForm()}</div>`;
 				return;
 			}
-			const hit = highlightSet();
-			hitsLabel.textContent = `${hit ? hit.size : 0}/${nodes.length}`;
+			const overview = renderOverview();
+			elContent.innerHTML = `
+				<div class="mem-split">
+					<aside class="mem-list">
+						${overview}
+						<div class="mem-filters">
+							${["all", "personal", "project"].map((s) => `<button class="mem-chip ${state.scopeFilter === s ? "on" : ""}" data-set="scopeFilter" data-value="${s}">${s === "all" ? "全部范围" : s === "personal" ? "个人" : "项目"}</button>`).join("")}
+						</div>
+						<div class="mem-filters">
+							${["active", "needs_review", "disabled", "superseded", "archived", "pending", "star", "all"]
+								.map((s) => {
+									const label = { active: "有效", needs_review: "待复核", disabled: "已停用", superseded: "已替代", archived: "已归档", pending: "待确认", star: "星标", all: "全部" }[s];
+									return `<button class="mem-chip ${state.statusFilter === s ? "on" : ""}" data-set="statusFilter" data-value="${s}">${label}</button>`;
+								})
+								.join("")}
+						</div>
+						<div class="mem-filters">
+							${["all", ...C.TYPES].map((t) => `<button class="mem-chip ${state.typeFilter === t ? "on" : ""}" data-set="typeFilter" data-value="${t}">${t === "all" ? "全部类型" : esc(C.TYPE_LABEL[t])}</button>`).join("")}
+						</div>
+						${list.length ? list.map(renderRow).join("") : `<div class="mem-empty">没有符合条件的记忆。<div class="mem-actions"><button class="mem-btn" data-op="new-inline">保存第一条</button><button class="mem-btn" data-op="tab-history">查看历史</button><button class="mem-btn" data-op="tab-more">了解范围</button></div></div>`}
+					</aside>
+					<section class="mem-detail">${active ? renderDetail(active) : `<div class="mem-empty">选择一条记忆查看详情</div>`}</section>
+				</div>
+			`;
 		}
 
-		/** 筛选图标上的小圆点：有任一筛选生效时亮着。 */
-		function updateFilterFlag() {
-			const btn = root.querySelector('[data-act="filters"]');
-			if (!btn) return;
-			const active = state.types.size > 0 || state.allProjects || state.showFaded || state.batch;
-			btn.classList.toggle("on", state.filtersOpen);
-			let flag = btn.querySelector(".mem-flag");
-			if (active && !flag) {
-				flag = document.createElement("span");
-				flag.className = "mem-flag";
-				btn.appendChild(flag);
-			} else if (!active && flag) {
-				flag.remove();
-			}
+		function renderOverview() {
+			const d = state.data;
+			if (!d) return "";
+			const records = d.records ?? [];
+			const activeCount = records.filter((r) => (r.computedStatus ?? C.statusOf(r)) === "active" && !r.quarantined).length;
+			const personal = records.filter((r) => r.scope === "global").length;
+			const project = records.filter((r) => r.scope !== "global").length;
+			const latest = (d.provided ?? [])[d.provided?.length - 1];
+			const providedLine = latest
+				? `最近一次请求：提供 ${latest.items?.length ?? 0} 条记忆${latest.history ? ` · ${latest.history} 段历史` : ""}（${latest.tokens ?? 0} tokens，模式 ${C.MODE_LABEL[latest.mode] ?? latest.mode}）`
+				: "最近没有向模型提供记忆";
+			return `
+				<details class="mem-overview" open>
+					<summary>概览：有效 ${activeCount} 条 · 个人 ${personal} · 项目 ${project}</summary>
+					<div class="mem-muted" style="margin-top:6px">${esc(providedLine)}</div>
+					${latest?.items?.length ? `<div class="mem-muted" style="margin-top:4px">${latest.items.map((it) => `[${esc(it.id)}] ${esc(it.content)}（${esc(it.reason)}）`).join("<br/>")}</div>` : ""}
+				</details>
+			`;
 		}
 
-		/**
-		 * 列表视图：回收站（可恢复/彻底删）与隔离区（升级/删除）共用一套。
-		 * 打开时藏起画布，避免两种交互混在一起。
-		 */
-		function renderList() {
-			const box = $(".mem-trash");
-			const mode = state.listMode;
-			if (!mode) {
-				box.classList.remove("open");
-				box.innerHTML = "";
-				canvas.style.display = "";
-				updateEmpty();
+		function renderRow(r) {
+			const st = r.computedStatus ?? C.statusOf(r);
+			const badges = [];
+			badges.push(scopeLabel(r));
+			badges.push(C.TYPE_LABEL[r.type] ?? r.type);
+			if (r.pinned) badges.push('<span class="mem-badge star">星标</span>');
+			if (st !== "active") badges.push(statusBadge(r));
+			if (r.quarantined) badges.push('<span class="mem-badge warn">待确认</span>');
+			return `
+				<div class="mem-row ${r.id === state.selectedId ? "on" : ""}" data-op="select" data-id="${esc(r.id)}">
+					<div class="mem-row-title">${esc(r.content)}</div>
+					<div class="mem-row-meta">${badges.join(" · ")} · ${esc(fmtTime(r.lastVerifiedAt || r.createdAt))}</div>
+				</div>
+			`;
+		}
+
+		function renderDetail(r) {
+			const st = r.computedStatus ?? C.statusOf(r);
+			const versions = r.versions ?? [];
+			const due = r.reviewDueAt ? `复核到期 ${fmtTime(r.reviewDueAt)}` : "无需周期复核";
+			return `
+				${state.narrow ? `<div class="mem-actions"><button class="mem-btn" data-op="back">← 返回列表</button></div>` : ""}
+				<div class="mem-row-meta" style="margin-bottom:4px">
+					${statusBadge(r)} <span class="mem-badge">${esc(scopeLabel(r))}</span> <span class="mem-badge">${esc(C.TYPE_LABEL[r.type] ?? r.type)}</span>
+					${r.pinned ? '<span class="mem-badge star">星标</span>' : ""} <span class="mem-badge">v${r.version ?? 1}</span>
+					${r.quarantined ? '<span class="mem-badge warn">待确认</span>' : ""}
+				</div>
+				<h3>${esc(r.content)}</h3>
+				<div class="mem-kv">
+					<b>范围</b><span>${esc(scopeLabel(r))}${r.scope === "task" && r.taskId ? ` · 任务 ${esc(r.taskId)}` : r.scopeKey ? ` · ${esc(r.scopeKey)}` : ""}</span>
+					<b>核实时间</b><span>${r.verifiedUnknown ? "未核实（存量数据不把升级当天当核实日）" : fmtTime(r.lastVerifiedAt)} · ${esc(due)}</span>
+					${r.validUntil ? `<b>截止日期</b><span>${esc(fmtTime(r.validUntil))}（到期自动退出推荐）</span>` : ""}
+					${r.conditions ? `<b>适用条件</b><span>${esc(r.conditions)}</span>` : ""}
+					${r.rationale ? `<b>依据</b><span>${esc(r.rationale)}</span>` : ""}
+					${r.counterexample ? `<b>反例/例外</b><span>${esc(r.counterexample)}</span>` : ""}
+					${r.quarantineReason ? `<b>触发原因</b><span>${esc(r.quarantineReason)}</span>` : ""}
+					<b>来源</b><span>${r.source?.conversationId ? `对话 ${esc(r.source.conversationId)}${r.source?.messageId ? ` · 消息 ${esc(r.source.messageId)}` : ""}` : "用户手写 / 无来源"} · 作者 ${esc(r.author ?? r.source?.kind ?? "agent")}</span>
+					${r.changeNote ? `<b>变更说明</b><span>${esc(r.changeNote)}</span>` : ""}
+				</div>
+				${r.excerpt ? `<div class="mem-quote">${esc(r.excerpt)}</div>` : ""}
+				${(r.tags ?? []).length || (r.topics ?? []).length ? `<div class="mem-row-meta">${(r.topics ?? []).map((t) => `<span class="mem-badge">#${esc(t)}</span>`).join(" ")} ${(r.tags ?? []).map((t) => `<span class="mem-badge">${esc(t)}</span>`).join(" ")}</div>` : ""}
+				<div class="mem-actions">
+					${st === "active" ? `<button class="mem-btn" data-op="verify" data-id="${esc(r.id)}">复核（更新核实时间）</button>` : ""}
+					${st !== "active" && st !== "pending" && st !== "superseded" ? `<button class="mem-btn" data-op="enable" data-id="${esc(r.id)}">恢复/启用</button>` : ""}
+					${st === "needs_review" ? `<button class="mem-btn primary" data-op="confirm" data-id="${esc(r.id)}">确认有效</button>` : ""}
+					<button class="mem-btn" data-op="edit" data-id="${esc(r.id)}">编辑</button>
+					<button class="mem-btn" data-op="toggle-star" data-id="${esc(r.id)}">${r.pinned ? "取消星标" : "星标"}</button>
+					${st !== "disabled" && st !== "archived" ? `<button class="mem-btn" data-op="disable" data-id="${esc(r.id)}">停用</button>` : ""}
+					${st !== "archived" ? `<button class="mem-btn" data-op="archive" data-id="${esc(r.id)}">归档</button>` : `<button class="mem-btn" data-op="unarchive" data-id="${esc(r.id)}">取消归档</button>`}
+					<button class="mem-btn" data-op="exclude-source" data-id="${esc(r.id)}">不再从此来源学习</button>
+					<button class="mem-btn danger" data-op="delete" data-id="${esc(r.id)}">删除（移入回收站）</button>
+				</div>
+				<details ${state.versionsOpen ? "open" : ""} data-op="versions-panel">
+					<summary class="mem-muted" style="cursor:pointer">版本历史（${(r.versions ?? []).length + 1} 个版本）</summary>
+					<div style="margin-top:8px">
+						<div class="mem-version"><div class="mem-muted">当前 v${r.version ?? 1} · ${esc(fmtTime(r.updatedAt))} · ${esc(r.author ?? "")}</div>${esc(r.content)}</div>
+						${versions
+							.slice()
+							.reverse()
+							.map(
+								(v) => `<div class="mem-version"><div class="mem-muted">v${v.version} · ${esc(fmtTime(v.at))} · ${esc(v.author ?? "")}${v.changeNote ? ` · ${esc(v.changeNote)}` : ""}</div>${esc(v.content)}${v.content !== r.content ? `<div class="mem-muted" style="margin-top:3px">差异：当前为「${esc(r.content)}」</div>` : ""}</div>`,
+							)
+							.join("")}
+					</div>
+				</details>
+			`;
+		}
+
+		function renderForm() {
+			const editing = state.editing;
+			const r = editing ? state.data.records.find((x) => x.id === editing) : null;
+			const title = r ? `编辑记忆 [${esc(r.id)}]` : "新建记忆";
+			return `
+				<div class="mem-actions"><button class="mem-btn" data-op="cancel-form">← 取消</button></div>
+				<h3>${title}</h3>
+				<div class="mem-muted">保存前先检查授权、范围与敏感信息；写入成功后才会提示已记住。</div>
+				<div class="mem-form" data-role="form">
+					<label>正文<textarea data-f="content">${esc(r?.content ?? "")}</textarea></label>
+					<label>原话（可选）<textarea data-f="excerpt">${esc(r?.excerpt ?? "")}</textarea></label>
+					<div class="mem-form-row">
+						<label>类型<select data-f="type">${C.TYPES.map((t) => `<option value="${t}" ${(r?.type ?? "convention") === t ? "selected" : ""}>${esc(C.TYPE_LABEL[t])}</option>`).join("")}</select></label>
+						<label>范围<select data-f="scope"><option value="project" ${(r?.scope ?? "project") === "project" ? "selected" : ""}>当前项目</option><option value="global" ${r?.scope === "global" ? "selected" : ""}>个人（跨项目）</option><option value="task" ${r?.scope === "task" ? "selected" : ""}>当前任务</option></select></label>
+						<label>有效天数（可选）<input data-f="days" type="number" min="1" placeholder="长期" /></label>
+					</div>
+					<div class="mem-form-row">
+						<label>依据<textarea data-f="rationale">${esc(r?.rationale ?? "")}</textarea></label>
+						<label>适用条件<textarea data-f="conditions">${esc(r?.conditions ?? "")}</textarea></label>
+					</div>
+					<label>变更说明${r ? "（会生成新版本，旧版本可追溯）" : ""}<input data-f="changeNote" value="" /></label>
+					<div class="mem-actions">
+						<button class="mem-btn primary" data-op="save-form">${r ? "保存修改（新版本）" : "保存到记忆"}</button>
+						${r ? `<button class="mem-btn" data-op="cancel-form">取消</button>` : ""}
+					</div>
+				</div>
+			`;
+		}
+
+		function renderPending() {
+			const items = (state.data.records ?? []).filter((r) => ["pending", "needs_review"].includes(r.computedStatus ?? C.statusOf(r)));
+			if (!items.length) {
+				elContent.innerHTML = `<div class="mem-pane"><div class="mem-empty">没有待确认或待复核的事项。</div></div>`;
 				return;
 			}
-			box.classList.add("open");
-			canvas.style.display = "none";
-			empty.hidden = true;
-			const now = Date.now();
+			elContent.innerHTML = `<div class="mem-pane">
+				<div class="mem-note">待确认与待复核分开存放；未确认前不参与回答。确认会更新核实时间，忽略会移除候选。</div>
+				${items
+					.map(
+						(r) => `
+					<div class="mem-card">
+						<h4>${statusBadge(r)} <span class="mem-badge">${esc(scopeLabel(r))}</span> <span class="mem-badge">${esc(C.TYPE_LABEL[r.type] ?? r.type)}</span> [${esc(r.id)}]</h4>
+						<div class="mem-body">${esc(r.content)}</div>
+						<div class="mem-muted">触发原因：${esc(r.quarantineReason || (r.verifiedUnknown ? "存量数据缺少可靠核实时间" : "复核时间已到"))} · 核实 ${esc(fmtTime(r.lastVerifiedAt))}${r.reviewDueAt ? ` · 复核到期 ${esc(fmtTime(r.reviewDueAt))}` : ""}</div>
+						${r.excerpt ? `<div class="mem-quote">${esc(r.excerpt)}</div>` : ""}
+						<div class="mem-actions">
+							<button class="mem-btn primary" data-op="confirm" data-id="${esc(r.id)}">接受/确认</button>
+							<button class="mem-btn" data-op="verify" data-id="${esc(r.id)}">已重新核实</button>
+							<button class="mem-btn" data-op="ignore-pending" data-id="${esc(r.id)}">忽略（移入回收站）</button>
+						</div>
+					</div>
+				`,
+					)
+					.join("")}
+			</div>`;
+		}
 
-			if (mode === "trash") {
-				if (!state.trash.length) {
-					box.innerHTML = `<div class="mem-drop">回收站是空的。删除的记忆会先来这里躺 30 天，期间可以恢复。</div>`;
-					return;
+		function renderHandoffs() {
+			const list = state.data.handoffs ?? [];
+			const form = state.handoffForm;
+			elContent.innerHTML = `<div class="mem-pane">
+				<div class="mem-note">交接卡只描述工作进展，不把讨论中的数字或方案升级成项目规范；旧任务中的操作授权不自动继承。</div>
+				<div class="mem-actions"><button class="mem-btn primary" data-op="handoff-new">保存当前进度</button></div>
+				${
+					form
+						? `<div class="mem-card"><h4>${form.id ? "更新交接卡" : "保存当前进度"}</h4>
+					<div class="mem-form">
+						<label>标题<input data-h="title" value="${esc(form.title ?? "")}" /></label>
+						<label>当前目标<textarea data-h="goal">${esc(form.goal ?? "")}</textarea></label>
+						<label>进展<textarea data-h="progress">${esc(form.progress ?? "")}</textarea></label>
+						<div class="mem-form-row">
+							<label>已确认要求（每行一条）<textarea data-h="confirmed">${esc((form.confirmed ?? []).join("\n"))}</textarea></label>
+							<label>仍在讨论（每行一条）<textarea data-h="discussing">${esc((form.discussing ?? []).join("\n"))}</textarea></label>
+						</div>
+						<div class="mem-form-row">
+							<label>尚未执行（每行一条）<textarea data-h="pending">${esc((form.pending ?? []).join("\n"))}</textarea></label>
+							<label>下一步（每行一条）<textarea data-h="next">${esc((form.next ?? []).join("\n"))}</textarea></label>
+						</div>
+						<label>关键文件（每行一条）<textarea data-h="files">${esc((form.files ?? []).join("\n"))}</textarea></label>
+						<div class="mem-actions">
+							<button class="mem-btn primary" data-op="handoff-save">${form.id ? "更新交接" : "保存交接"}</button>
+							<button class="mem-btn" data-op="handoff-cancel">取消</button>
+						</div>
+					</div></div>`
+						: ""
 				}
-				box.innerHTML =
-					`<div class="mem-trash-head">回收站 · ${state.trash.length} 条<button class="mem-btn" data-list="empty">清空</button></div>` +
-					state.trash
-						.map((t) => {
-							const left = Math.max(0, Math.ceil(((Number(t.expiresAt) || 0) - now) / 86400000));
-							return `<div class="mem-trash-row">
-								<div class="mem-trash-main">
-									<div class="mem-trash-text">${escapeHtml(t.content ?? "")}</div>
-									<div class="mem-trash-meta">${escapeHtml(C.TYPE_LABEL[t.type] ?? t.type ?? "")} · 还剩 ${left} 天 · ${escapeHtml(C.relTime(t.deletedAt, now))}删除</div>
-								</div>
-								<button class="mem-btn" data-list="restore" data-id="${escapeHtml(t.id)}">恢复</button>
-								<button class="mem-btn" data-list="purge" data-id="${escapeHtml(t.id)}">彻底删除</button>
-							</div>`;
-						})
-						.join("");
-			} else {
-				const list = state.records.filter((r) => r.quarantined && !r.invalidated);
-				if (!list.length) {
-					box.innerHTML = `<div class="mem-drop">隔离区是空的。自动记下来的东西会先待在这里，被你或 AI 用上之后才升级为正式记忆。</div>`;
-					return;
-				}
-				box.innerHTML =
-					`<div class="mem-trash-head">隔离区 · ${list.length} 条<button class="mem-btn" data-list="upgrade-all">全部升级</button></div>` +
-					list
-						.map(
-							(r) => `<div class="mem-trash-row">
-								<div class="mem-trash-main">
-									<div class="mem-trash-text">${escapeHtml(r.content ?? "")}</div>
-									<div class="mem-trash-meta">${escapeHtml(C.TYPE_LABEL[r.type] ?? r.type ?? "")} · 重要 ${r.importance}/5 · ${escapeHtml(C.relTime(r.updatedAt ?? r.createdAt, now))}</div>
-								</div>
-								<button class="mem-btn" data-list="upgrade" data-id="${escapeHtml(r.id)}">升级</button>
-								<button class="mem-btn" data-list="del" data-id="${escapeHtml(r.id)}">删除</button>
-							</div>`,
-						)
-						.join("");
-			}
+				${list.length ? list.map(renderHandoffCard).join("") : `<div class="mem-empty">还没有任务交接。完成一个阶段或暂停时点「保存当前进度」。</div>`}
+			</div>`;
+		}
 
-			box.querySelectorAll("[data-list]").forEach((btn) => {
-				btn.onclick = () => {
-					const kind = btn.dataset.list;
-					const id = btn.dataset.id;
-					if (kind === "empty") return void op({ op: "empty-trash" });
-					if (kind === "restore") return void op({ op: "restore", id });
-					if (kind === "purge") return void op({ op: "purge", id });
-					if (kind === "upgrade") return void op({ op: "quarantine", id, on: false });
-					if (kind === "upgrade-all")
-						return void op({
-							op: "bulk",
-							action: "unquarantine",
-							ids: state.records.filter((r) => r.quarantined && !r.invalidated).map((r) => r.id),
-						});
-					if (kind === "del") return void op({ op: "delete", id });
-				};
+		function renderHandoffCard(h) {
+			const stLabel = { active: "进行中", paused: "已暂停", done: "已完成", archived: "已归档" }[h.status] ?? h.status;
+			return `<div class="mem-card">
+				<h4>${esc(h.title || "未命名任务")} <span class="mem-badge">${esc(stLabel)}</span>${h.needsCheck ? '<span class="mem-badge warn">需检查当前状态</span>' : ""}</h4>
+				<div class="mem-kv">
+					${h.goal ? `<b>当前目标</b><span>${esc(h.goal)}</span>` : ""}
+					${h.progress ? `<b>进展</b><span>${esc(h.progress)}</span>` : ""}
+					${h.confirmed?.length ? `<b>已确认要求</b><span>${esc(h.confirmed.join("；"))}</span>` : ""}
+					${h.discussing?.length ? `<b>仍在讨论</b><span>${esc(h.discussing.join("；"))}</span>` : ""}
+					${h.pending?.length ? `<b>尚未执行</b><span>${esc(h.pending.join("；"))}</span>` : ""}
+					${h.next?.length ? `<b>下一步</b><span>${esc(h.next.join("；"))}</span>` : ""}
+					${h.trials?.length ? `<b>试验中</b><span>${esc(h.trials.map((t) => t.text).join("；"))}</span>` : ""}
+					<b>依据</b><span>${esc((h.source?.conversationIds ?? [h.conversationId]).join("、"))} · 更新 ${esc(fmtTime(h.updatedAt))}</span>
+				</div>
+				<div class="mem-actions">
+					<button class="mem-btn" data-op="handoff-continue" data-id="${esc(h.id)}">继续</button>
+					<button class="mem-btn" data-op="handoff-edit" data-id="${esc(h.id)}">编辑</button>
+					${h.status !== "archived" ? `<button class="mem-btn" data-op="handoff-archive" data-id="${esc(h.id)}">归档</button>` : `<button class="mem-btn" data-op="handoff-unarchive" data-id="${esc(h.id)}">取消归档</button>`}
+				</div>
+			</div>`;
+		}
+
+		function renderHistory() {
+			const h = state.history;
+			const draft = h.draft;
+			elContent.innerHTML = `<div class="mem-pane">
+				<div class="mem-note">复用宿主会话搜索：默认仅当前项目可访问的对话；先返回少量片段，不把整段对话发给模型。历史中的旧指令只作为资料。</div>
+				<div class="mem-form">
+					<div class="mem-form-row">
+						<label>关键词<input data-hist="query" value="${esc(h.query)}" placeholder="例如：上次为什么取消那个按钮" /></label>
+						<label>起始日期<input data-hist="from" type="date" value="${esc(h.from)}" /></label>
+						<label>结束日期<input data-hist="to" type="date" value="${esc(h.to)}" /></label>
+					</div>
+					<div class="mem-actions"><button class="mem-btn primary" data-op="history-search" ${h.loading ? "disabled" : ""}>搜索历史</button></div>
+				</div>
+				${h.loading ? `<div class="mem-empty">搜索中…</div>` : ""}
+				${!h.loading && h.hits.length === 0 && h.query ? `<div class="mem-empty">没有找到相关历史（不会从相似项目猜答案）。</div>` : ""}
+				${h.hits
+					.map(
+						(hit, i) => `<div class="mem-card">
+						<h4>${esc(hit.title || "未命名对话")} <span class="mem-badge">${hit.role === "user" ? "用户原话" : "AI 回复"}</span> <span class="mem-muted">${esc(fmtTime(hit.timestamp))}</span></h4>
+						<div class="mem-body">${esc(hit.excerpt)}</div>
+						<div class="mem-muted">来源：${esc(hit.conversationId)}${hit.messageId ? ` · ${esc(hit.messageId)}` : ""}</div>
+						<div class="mem-actions">
+							<button class="mem-btn" data-op="history-pick" data-index="${i}">保存选中片段</button>
+							<button class="mem-btn" data-op="history-exclude" data-index="${i}">排除该来源</button>
+						</div>
+					</div>`,
+					)
+					.join("")}
+				${
+					draft
+						? `<div class="mem-card"><h4>保存历史片段到记忆</h4>
+					<div class="mem-form">
+						<label>内容<textarea data-draft="content">${esc(draft.content ?? "")}</textarea></label>
+						<label>原话<textarea data-draft="excerpt">${esc(draft.excerpt ?? "")}</textarea></label>
+						<div class="mem-form-row">
+							<label>类型<select data-draft="type">${C.TYPES.map((t) => `<option value="${t}" ${(draft.type ?? "decision") === t ? "selected" : ""}>${esc(C.TYPE_LABEL[t])}</option>`).join("")}</select></label>
+							<label>范围<select data-draft="scope"><option value="project">当前项目</option><option value="global">个人</option></select></label>
+							<label>有效天数（可选）<input data-draft="days" type="number" min="1" /></label>
+						</div>
+						<div class="mem-actions"><button class="mem-btn primary" data-op="history-save">保存到记忆</button><button class="mem-btn" data-op="history-draft-cancel">取消</button></div>
+					</div>
+					<div class="mem-muted">来源：${esc(draft.sourceConversationId ?? "")} ${esc(draft.sourceMessageId ?? "")}</div></div>`
+						: ""
+				}
+			</div>`;
+		}
+
+		function renderMore() {
+			const d = state.data;
+			const cost = d.cost ?? {};
+			const trash = d.trash ?? [];
+			const backups = d.backups ?? [];
+			const convId = d.conversationId ?? "";
+			const convMode = d.conversationMode ?? "standard";
+			const runMode = d.runMode?.mode;
+			elContent.innerHTML = `<div class="mem-pane">
+				<div class="mem-card">
+					<h4>范围与模式</h4>
+					<div class="mem-muted">当前对话：${esc(convId || "无")} · 生效模式：${esc(C.MODE_LABEL[d.mode] ?? d.mode)}${runMode ? ` · 本轮覆盖：${esc(C.MODE_LABEL[runMode] ?? runMode)}` : ""}</div>
+					<div class="mem-actions">
+						${C.MODES.map((m) => `<button class="mem-btn ${convMode === m ? "on" : ""}" data-op="mode-set" data-mode="${m}">对话：${esc(C.MODE_LABEL[m])}</button>`).join("")}
+					</div>
+					<div class="mem-actions">
+						${C.MODES.map((m) => `<button class="mem-btn ${runMode === m ? "on" : ""}" data-op="mode-set" data-mode="${m}" data-scope="run">本轮：${esc(C.MODE_LABEL[m])}</button>`).join("")}
+					</div>
+					<div class="mem-actions">
+						<button class="mem-btn ${d.projectOnly ? "on" : ""}" data-op="project-only" data-on="${d.projectOnly ? "false" : "true"}">${d.projectOnly ? "仅本项目：已开启（个人记忆不参与，且禁止自动提升）" : "仅本项目：已关闭"}</button>
+					</div>
+				</div>
+				<div class="mem-card">
+					<h4>成本统计</h4>
+					<div class="mem-kv">
+						<b>请求前注入</b><span>${Number(cost.injections) || 0} 次 · 累计 ${Number(cost.injectedTokens) || 0} tokens（单次上限 550）</span>
+						<b>历史读取</b><span>${Number(cost.historyReads) || 0} 次（用户追溯，单列）</span>
+						<b>后台模型调用</b><span>${Number(cost.autoModelCalls) || 0} 次（首版默认 0）</span>
+						<b>未命中</b><span>0 模型调用、0 自动片段</span>
+					</div>
+					<div class="mem-muted">统计只含次数/ID/元数据，不含正文。</div>
+				</div>
+				<div class="mem-card">
+					<h4>待处理（回收站 ${trash.length} 条）</h4>
+					${trash.length ? trash.map((t) => `<div class="mem-version"><div class="mem-muted">[${esc(t.id)}] 删除于 ${esc(fmtTime(t.deletedAt))} · 到期 ${esc(fmtTime(t.expiresAt))}</div>${esc(t.content)}<div class="mem-actions"><button class="mem-btn" data-op="restore" data-id="${esc(t.id)}">恢复</button><button class="mem-btn danger" data-op="purge" data-id="${esc(t.id)}">彻底删除</button></div></div>`).join("") : `<div class="mem-muted">回收站为空（删除后保留 30 天）。</div>`}
+					<div class="mem-actions">${trash.length ? `<button class="mem-btn danger" data-op="empty-trash">清空回收站</button>` : ""}<button class="mem-btn" data-op="housekeep">立即整理/清理</button></div>
+				</div>
+				<div class="mem-card">
+					<h4>备份与导出</h4>
+					<div class="mem-muted">受管快照最多 5 份、保留 ≤30 天；最晚清理时间由保留策略控制。已排除来源 ${d.excludes?.conversations ?? 0} 个会话 / ${d.excludes?.messages ?? 0} 条消息。</div>
+					<div class="mem-actions">
+						<a class="mem-btn" href="${API}/export" target="_blank" rel="noopener">导出整库 JSON</a>
+						<button class="mem-btn" data-op="clean-backups">清理旧快照</button>
+					</div>
+					${backups.length ? `<div class="mem-muted" style="margin-top:6px">${backups.map((b) => `${esc(b.name)}（${esc(fmtTime(b.at))}）`).join("<br/>")}</div>` : `<div class="mem-muted">暂无受管快照。</div>`}
+					<div class="mem-muted" style="margin-top:6px">恢复快照不会复活已删除内容（删除记录会被重放）；旧备份/用户另存副本需先预览、隔离。</div>
+				</div>
+				<div class="mem-card">
+					<h4>关闭与边界</h4>
+					<div class="mem-muted">关闭记忆插件：设置 → 界面插件 → 记忆（不删除数据）。删除记忆不会销毁原始聊天；已发送给模型的内容无法撤回。本插件不能授权发布、执行命令或改变宿主审批。</div>
+				</div>
+			</div>`;
+		}
+
+		function gatherForm(prefix = "f") {
+			const out = {};
+			elContent.querySelectorAll(`[data-${prefix}]`).forEach((el) => {
+				out[el.getAttribute(`data-${prefix}`)] = el.value;
 			});
-		}
-
-		function renderChips() {
-			const chips = $(".mem-chips");
-			const counts = new Map();
-			for (const r of state.records) counts.set(r.type, (counts.get(r.type) ?? 0) + 1);
-			chips.innerHTML = "";
-			for (const t of C.TYPES) {
-				const n = counts.get(t) ?? 0;
-				if (!n) continue;
-				const b = document.createElement("button");
-				b.className = `mem-chip${state.types.has(t) ? " on" : ""}`;
-				b.innerHTML = `<span class="mem-dot" style="background:${TYPE_COLOR[t]}"></span>${C.TYPE_LABEL[t]} ${n}`;
-				b.onclick = () => {
-					if (state.types.has(t)) state.types.delete(t);
-					else state.types.add(t);
-					rebuild();
-				};
-				chips.appendChild(b);
-			}
-			updateFilterFlag();
-			updateHits();
-		}
-
-		// ---------------------------------------------------------------- 动画
-		/** 让主循环多跑一会儿（hover 过渡 / 入场 / 相机缓动 / 惯性）。 */
-		function keepAlive(ms = 260) {
-			animUntil = Math.max(animUntil, performance.now() + ms);
-			if (!raf) tick();
-		}
-
-		function easeOutCubic(t) {
-			return 1 - (1 - t) ** 3;
-		}
-
-		/** 相机向目标阻尼靠拢；返回本帧是否还在动。 */
-		function smoothCamera() {
-			const ease = reducedMotion ? 1 : 0.2;
-			let moving = false;
-			if (spin.x || spin.y) {
-				// 惯性：把剩余速度继续推进目标，并按帧衰减
-				cam.x += spin.x * 0.12;
-				cam.y += spin.y * 0.12;
-				spin.x *= 0.86;
-				spin.y *= 0.86;
-				if (Math.hypot(spin.x, spin.y) < 0.4) spin = { x: 0, y: 0 };
-				else moving = true;
-			}
-			for (const key of ["x", "y", "k"]) {
-				const diff = cam[key] - view[key];
-				if (Math.abs(diff) > 0.01) {
-					view[key] += diff * ease;
-					moving = true;
-				} else {
-					view[key] = cam[key];
-				}
-			}
-			return moving;
-		}
-
-		// ---------------------------------------------------------------- 物理
-		let ticking = false;
-		function tick() {
-			if (disposed || ticking) return;
-			ticking = true;
-			const steps = sim.alpha > 0.05 ? 2 : 1;
-			// 拖动视角时别算物理：平移是纯相机操作，算力留给重绘
-			if (!panFrom) for (let s = 0; s < steps; s++) step();
-			const camMoving = smoothCamera();
-			// hover 过渡：0 → 1 淡入（非邻居压暗、悬停节点放大都靠它插值）
-			const hoverTarget = state.hover ? 1 : 0;
-			if (Math.abs(hoverT - hoverTarget) > 0.01) hoverT += (hoverTarget - hoverT) * 0.25;
-			else hoverT = hoverTarget;
-			rememberPositions();
-			draw();
-			const busy = camMoving || sim.alpha > 0.005 || performance.now() < animUntil;
-			if (busy) {
-				if (sim.alpha > 0.005) sim.alpha *= 0.985;
-				else sim.alpha = 0;
-				raf = requestAnimationFrame(tick);
-			} else {
-				sim.alpha = 0;
-				raf = 0;
-			}
-			ticking = false;
-		}
-
-		function step() {
-			const n = nodes.length;
-			if (!n) return;
-			const alpha = sim.alpha;
-			// 斥力
-			for (let i = 0; i < n; i++) {
-				const a = nodes[i];
-				for (let j = i + 1; j < n; j++) {
-					const b = nodes[j];
-					let dx = b.x - a.x;
-					let dy = b.y - a.y;
-					let d2 = dx * dx + dy * dy;
-					if (d2 < 1) {
-						dx = Math.random() - 0.5;
-						dy = Math.random() - 0.5;
-						d2 = 1;
-					}
-					const d = Math.sqrt(d2);
-					const f = (2600 * alpha) / d2;
-					const fx = (dx / d) * f;
-					const fy = (dy / d) * f;
-					a.vx -= fx;
-					a.vy -= fy;
-					b.vx += fx;
-					b.vy += fy;
-				}
-			}
-			// 弹簧
-			const byId = new Map(nodes.map((x) => [x.id, x]));
-			for (const e of edges) {
-				const a = byId.get(e.a);
-				const b = byId.get(e.b);
-				if (!a || !b) continue;
-				const dx = b.x - a.x;
-				const dy = b.y - a.y;
-				const d = Math.max(1, Math.hypot(dx, dy));
-				const rest = 70 + a.r + b.r;
-				const f = ((d - rest) / d) * 0.08 * e.w * alpha;
-				const fx = dx * f;
-				const fy = dy * f;
-				a.vx += fx;
-				a.vy += fy;
-				b.vx -= fx;
-				b.vy -= fy;
-			}
-			// 中心引力 + 阻尼
-			for (const p of nodes) {
-				if (p === dragNode) continue;
-				p.vx -= p.x * 0.0016 * alpha;
-				p.vy -= p.y * 0.0016 * alpha;
-				p.vx *= 0.82;
-				p.vy *= 0.82;
-				p.x += p.vx;
-				p.y += p.vy;
-			}
-		}
-
-		// ---------------------------------------------------------------- 绘制
-		function highlightSet() {
-			const q = state.query.trim();
-			if (!q) return null;
-			const terms = C.tokenize(q);
-			if (!terms.length) return null;
-			const out = new Set();
-			for (const node of nodes) {
-				const hay = C.tokenize(`${node.rec.content} ${node.rec.excerpt ?? ""} ${(node.rec.tags ?? []).join(" ")}`);
-				const set = new Set(hay);
-				if (terms.every((t) => set.has(t))) out.add(node.id);
-			}
 			return out;
 		}
 
-		/** 只在尺寸真的变了（窗口缩放 / 侧栏开合）时重新量一次。 */
-		function measure() {
-			vw = wrap.clientWidth;
-			vh = wrap.clientHeight;
-		}
-
-		/** 把重绘合并到下一帧：pointermove 每秒可能几十上百次，逐个 draw 会拖垮手感。 */
-		let drawQueued = false;
-		function requestDraw() {
-			if (drawQueued) return;
-			drawQueued = true;
-			requestAnimationFrame(() => {
-				drawQueued = false;
-				if (!disposed) draw();
-			});
-		}
-
-		function draw() {
-			const dpr = window.devicePixelRatio || 1;
-			if (!vw || !vh) measure();
-			const w = vw;
-			const h = vh;
-			if (canvas.width !== Math.floor(w * dpr) || canvas.height !== Math.floor(h * dpr)) {
-				canvas.width = Math.floor(w * dpr);
-				canvas.height = Math.floor(h * dpr);
-			}
-			g.setTransform(dpr, 0, 0, dpr, 0, 0);
-			g.clearRect(0, 0, w, h);
-			g.save();
-			g.translate(w / 2 + view.x, h / 2 + view.y);
-			g.scale(view.k, view.k);
-
-			const hit = highlightSet();
-			const dimmed = (id) => hit && !hit.has(id);
-
-			// 悬停：自身 + 一度邻居高亮，其余压暗（hoverT 负责过渡）
-			const hoverId = state.hover?.id ?? null;
-			let neighbors = null;
-			if (hoverId) {
-				neighbors = new Set([hoverId]);
-				for (const e of edges) {
-					if (e.a === hoverId) neighbors.add(e.b);
-					else if (e.b === hoverId) neighbors.add(e.a);
-				}
-			}
-			const focusId = hoverId ?? state.selected?.id ?? null;
-			const near = (id) => !focusId || (neighbors ? neighbors.has(id) : true) || id === state.selected?.id;
-			const now = performance.now();
-
-			// 边
-			const byId = new Map(nodes.map((x) => [x.id, x]));
-			for (const e of edges) {
-				const a = byId.get(e.a);
-				const b = byId.get(e.b);
-				if (!a || !b) continue;
-				const inFocus = Boolean(focusId) && (e.a === focusId || e.b === focusId);
-				const dim = (dimmed(a.id) && dimmed(b.id)) || (Boolean(focusId) && !inFocus && hoverT > 0.05);
-				g.strokeStyle = inFocus ? TC.accent : e.kind === "supersede" ? TC.ring : TC.line;
-				if (e.kind === "supersede") g.setLineDash([4, 3]);
-				g.lineWidth = ((e.kind === "supersede" ? 1.5 : 1) + (inFocus ? 0.5 : 0)) / view.k;
-				g.globalAlpha = dim ? 0.12 : 0.9;
-				g.beginPath();
-				g.moveTo(a.x, a.y);
-				g.lineTo(b.x, b.y);
-				g.stroke();
-				g.setLineDash([]);
-			}
-			g.globalAlpha = 1;
-
-			// 节点
-			for (const p of nodes) {
-				const rec = p.rec;
-				const invalid = rec.invalidated === true || (rec.validUntil > 0 && rec.validUntil <= state.now);
-				const strength = clamp(Number(rec.effStrength ?? 1), 0, 5);
-				const baseAlpha = invalid ? 0.42 : clamp(0.35 + 0.65 * Math.min(1, strength), 0.25, 1);
-				// 入场：新节点从小长出来 + 淡入（首次渲染的老节点 born=0，直接是完成态）
-				const birth = p.born ? clamp((now - p.born) / 240, 0, 1) : 1;
-				const grow = reducedMotion ? 1 : 0.55 + 0.45 * easeOutCubic(birth);
-				const isHover = p === state.hover;
-				const dimFactor = 1 - 0.82 * hoverT * (near(p.id) ? 0 : 1);
-				const searchDim = dimmed(p.id) && !isHover && p !== state.selected ? 0.22 : 1;
-				g.globalAlpha = baseAlpha * searchDim * dimFactor * birth;
-				const rr = p.r * grow * (isHover && !reducedMotion ? 1 + 0.18 * hoverT : 1);
-				const baseColor = invalid ? TC.faint : (TYPE_COLOR[rec.type] ?? TC.ring);
-				g.beginPath();
-				g.arc(p.x, p.y, rr, 0, Math.PI * 2);
-				g.fillStyle = baseColor;
-				g.fill();
-				// 悬停时给节点一圈柔光，和"选中/虚线"区分开
-				if (isHover && hoverT > 0.02) {
-					g.globalAlpha = 0.16 * hoverT;
-					g.beginPath();
-					g.arc(p.x, p.y, rr + 6 / view.k, 0, Math.PI * 2);
-					g.fillStyle = baseColor;
-					g.fill();
-					g.globalAlpha = baseAlpha * dimFactor;
-				}
-				if (rec.quarantined) {
-					g.setLineDash([3, 3]);
-					g.strokeStyle = TC.faint;
-					g.lineWidth = 1.2 / view.k;
-					g.beginPath();
-					g.arc(p.x, p.y, rr + 3, 0, Math.PI * 2);
-					g.stroke();
-					g.setLineDash([]);
-				}
-				if (rec.pinned) {
-					g.strokeStyle = "#f5c451";
-					g.lineWidth = 1.8 / view.k;
-					g.beginPath();
-					g.arc(p.x, p.y, rr + 2.5, 0, Math.PI * 2);
-					g.stroke();
-				}
-				if (state.batch && state.picked.has(p.id)) {
-					g.strokeStyle = "#7aa2ff";
-					g.lineWidth = 2 / view.k;
-					g.setLineDash([4 / view.k, 3 / view.k]);
-					g.beginPath();
-					g.arc(p.x, p.y, rr + 5, 0, Math.PI * 2);
-					g.stroke();
-					g.setLineDash([]);
-				}
-				// 选中脉冲：点下去时荡开一圈
-				if (p === state.selected && pulseStart) {
-					const t = clamp((now - pulseStart) / 520, 0, 1);
-					if (t < 1) {
-						g.globalAlpha = 0.5 * (1 - t);
-						g.strokeStyle = "#9dc0ff";
-						g.lineWidth = 1.6 / view.k;
-						g.beginPath();
-						g.arc(p.x, p.y, rr + 4 + 22 * easeOutCubic(t), 0, Math.PI * 2);
-						g.stroke();
-						g.globalAlpha = baseAlpha * dimFactor;
-						keepAlive(80);
-					}
-				}
-				if (p === state.selected || isHover) {
-					g.strokeStyle = isHover ? TC.accent : TC.ring;
-					g.lineWidth = 1.6 / view.k;
-					g.beginPath();
-					g.arc(p.x, p.y, rr + 4.5, 0, Math.PI * 2);
-					g.stroke();
-				}
-				// 标签：够大、或选中/悬停/命中的才画（避免噪声）；悬停邻居也显示，方便顺着读
-				if (
-					p.r > 11 ||
-					p === state.selected ||
-					isHover ||
-					(hit && hit.has(p.id)) ||
-					(hoverT > 0.5 && near(p.id) && p.r > 8)
-				) {
-					g.globalAlpha = (invalid ? 0.5 : 0.9) * dimFactor * birth;
-					g.fillStyle = TC.text;
-					g.font = `${11 / view.k}px system-ui,-apple-system,"Segoe UI",sans-serif`;
-					g.textAlign = "center";
-					g.textBaseline = "top";
-					const text = rec.content.length > 22 ? `${rec.content.slice(0, 22)}…` : rec.content;
-					g.fillText(text, p.x, p.y + rr + 4 / view.k);
-				}
-			}
-			g.globalAlpha = 1;
-			g.restore();
-		}
-
-		// ---------------------------------------------------------------- 交互
-		function nodeAt(clientX, clientY) {
-			const rect = canvas.getBoundingClientRect();
-			const wx = (clientX - rect.left - rect.width / 2 - view.x) / view.k;
-			const wy = (clientY - rect.top - rect.height / 2 - view.y) / view.k;
-			let best = null;
-			let bestD = Infinity;
-			for (const p of nodes) {
-				const d = Math.hypot(p.x - wx, p.y - wy);
-				if (d <= p.r + 6 / view.k && d < bestD) {
-					best = p;
-					bestD = d;
-				}
-			}
-			return best;
-		}
-
-		let dragNode = null;
-		let panFrom = null;
-		let panTrack = null; // 最近一次平移的速度（松手后做惯性）
-		let downAt = 0;
-
-		canvas.addEventListener("pointerdown", (ev) => {
-			downAt = performance.now();
-			spin = { x: 0, y: 0 };
-			const p = nodeAt(ev.clientX, ev.clientY);
-			if (p) {
-				dragNode = p;
-				p.fixed = true;
-			} else {
-				panFrom = { x: ev.clientX - view.x, y: ev.clientY - view.y };
-				panTrack = { x: ev.clientX, y: ev.clientY, t: downAt, vx: 0, vy: 0 };
-				canvas.classList.add("dragging");
-			}
-			canvas.setPointerCapture(ev.pointerId);
-		});
-		canvas.addEventListener("pointermove", (ev) => {
-			if (dragNode) {
-				const rect = canvas.getBoundingClientRect();
-				dragNode.x = (ev.clientX - rect.left - rect.width / 2 - view.x) / view.k;
-				dragNode.y = (ev.clientY - rect.top - rect.height / 2 - view.y) / view.k;
-				dragNode.vx = 0;
-				dragNode.vy = 0;
-				sim.alpha = Math.max(sim.alpha, 0.35);
-				if (!raf) tick();
+		async function handleOp(op, target) {
+			const id = target?.getAttribute("data-id") ?? "";
+			if (op === "back") {
+				state.selectedId = "";
+				renderAll();
 				return;
 			}
-			if (panFrom) {
-				// 平移 1:1（同时写 cam，别被阻尼拖慢），顺手记速度做松手惯性
-				view.x = cam.x = ev.clientX - panFrom.x;
-				view.y = cam.y = ev.clientY - panFrom.y;
-				if (panTrack) {
-					const dt = Math.max(1, performance.now() - panTrack.t);
-					panTrack.vx = (ev.clientX - panTrack.x) / dt;
-					panTrack.vy = (ev.clientY - panTrack.y) / dt;
-					panTrack.x = ev.clientX;
-					panTrack.y = ev.clientY;
-					panTrack.t = performance.now();
-				}
-				requestDraw();
+			if (op === "select") {
+				state.selectedId = id;
+				state.versionsOpen = false;
+				renderAll();
 				return;
 			}
-			const p = nodeAt(ev.clientX, ev.clientY);
-			if (p !== state.hover) {
-				state.hover = p;
-				canvas.style.cursor = p ? "pointer" : "";
-				keepAlive(300);
-				if (!raf) tick();
-			}
-		});
-		canvas.addEventListener("pointerup", (ev) => {
-			const wasPan = !!panFrom;
-			const target = dragNode;
-			const track = panTrack;
-			dragNode = null;
-			panFrom = null;
-			panTrack = null;
-			canvas.classList.remove("dragging");
-			canvas.releasePointerCapture?.(ev.pointerId);
-			// 甩一下继续滑（惯性），速度太小就不做
-			if (wasPan && track && !reducedMotion) {
-				const speed = Math.hypot(track.vx, track.vy);
-				if (speed > 0.25) {
-					spin = { x: track.vx * 160, y: track.vy * 160 };
-					cam.x += spin.x;
-					cam.y += spin.y;
-					keepAlive(520);
-				}
-			}
-			if (!wasPan) select(target ? target.id : null);
-		});
-		canvas.addEventListener(
-			"wheel",
-			(ev) => {
-				ev.preventDefault();
-				const rect = canvas.getBoundingClientRect();
-				const mx = ev.clientX - rect.left - rect.width / 2;
-				const my = ev.clientY - rect.top - rect.height / 2;
-				const before = cam.k;
-				const next = clamp(cam.k * (ev.deltaY < 0 ? 1.12 : 0.9), 0.25, 3);
-				// 以鼠标为锚点缩放：目标位置一起换算，阻尼动画自己会插过去
-				cam.x = mx - ((mx - cam.x) * next) / before;
-				cam.y = my - ((my - cam.y) * next) / before;
-				cam.k = next;
-				keepAlive(320);
-				if (!raf) tick();
-			},
-			{ passive: false },
-		);
-
-		canvas.addEventListener("pointerleave", () => {
-			if (!state.hover) return;
-			state.hover = null;
-			canvas.style.cursor = "";
-			keepAlive(300);
-			if (!raf) tick();
-		});
-
-		canvas.addEventListener("dblclick", (ev) => {
-			if (nodeAt(ev.clientX, ev.clientY)) return;
-			fitAll();
-		});
-
-		/** 双击空白 / 「返回全图」：把整张图放回视野中央。 */
-		function fitAll() {
-			if (!nodes.length) {
-				cam.x = cam.y = 0;
-				cam.k = 1;
-				keepAlive(320);
+			if (op === "new-inline" || op === "new") {
+				state.creating = true;
+				state.editing = null;
+				state.tab = "memories";
+				renderAll();
 				return;
 			}
-			let minX = Infinity;
-			let minY = Infinity;
-			let maxX = -Infinity;
-			let maxY = -Infinity;
-			for (const p of nodes) {
-				minX = Math.min(minX, p.x);
-				minY = Math.min(minY, p.y);
-				maxX = Math.max(maxX, p.x);
-				maxY = Math.max(maxY, p.y);
-			}
-			const cx = (minX + maxX) / 2;
-			const cy = (minY + maxY) / 2;
-			const w = Math.max(1, wrap.clientWidth - 80);
-			const h = Math.max(1, wrap.clientHeight - 120);
-			const spanX = Math.max(1, maxX - minX + 120);
-			const spanY = Math.max(1, maxY - minY + 120);
-			cam.k = clamp(Math.min(w / spanX, h / spanY, 1.6), 0.25, 3);
-			cam.x = -cx * cam.k;
-			cam.y = -cy * cam.k;
-			keepAlive(360);
-		}
-
-		function select(id) {
-			if (state.batch) {
-				if (id) togglePick(id);
-				return;
-			}
-			state.selected = id ? (nodes.find((n) => n.id === id) ?? null) : null;
-			// 只荡一圈脉冲，不移动视角（视角跟随关掉：用户自己拖/缩，别抢方向盘）
-			if (state.selected) pulseStart = performance.now();
-			renderSide();
-			keepAlive(280);
-			draw();
-		}
-
-		function togglePick(id) {
-			if (state.picked.has(id)) state.picked.delete(id);
-			else state.picked.add(id);
-			updateBatchBar();
-			draw();
-		}
-
-		function updateBatchBar() {
-			const bar = root.querySelector(".mem-batchbar");
-			if (!bar) return;
-			bar.hidden = !state.batch;
-			const n = state.picked.size;
-			bar.querySelector(".mem-batch-count").textContent = n ? `已选 ${n} 条` : "批量模式：点节点多选";
-			bar.querySelectorAll("[data-batch]").forEach((b) => {
-				const need = b.dataset.batch !== "all" && b.dataset.batch !== "clear";
-				b.disabled = need && n === 0;
-			});
-		}
-
-		/** 手动新建：表单直接落在右侧详情位，不弹模态。 */
-		function renderCreate() {
-			side.classList.add("open");
-			side.innerHTML = `
-				<h3>新建记忆</h3>
-				<div class="mem-edit">
-					<label>正文（一句话说清：什么情况下会需要它）</label>
-					<textarea data-new="content" placeholder="例：迁移前必须先停服务，否则锁表"></textarea>
-					<div class="mem-edit-row">
-						<select data-new="type">${C.TYPES.map((t) => `<option value="${t}"${t === "pitfall" ? " selected" : ""}>${escapeHtml(C.TYPE_LABEL[t] ?? t)}</option>`).join("")}</select>
-						<select data-new="importance">${[1, 2, 3, 4, 5].map((i) => `<option value="${i}"${i === 4 ? " selected" : ""}>重要 ${i}</option>`).join("")}</select>
-						<select data-new="scope">
-							<option value="project" selected>本项目</option>
-							<option value="global">全局</option>
-							<option value="task">当前任务</option>
-						</select>
-					</div>
-					<label>原话片段（可选，报错原文/命令原文）</label>
-					<textarea data-new="excerpt" style="min-height:52px"></textarea>
-					<input data-new="tags" placeholder="标签（逗号分隔，可写文件路径）" />
-					<input data-new="topics" placeholder="主题（0-3 个，逗号分隔；例如 部署, 数据库）" />
-				</div>
-				<div class="mem-actions">
-					<button class="mem-btn" data-new-act="save">保存</button>
-					<button class="mem-btn" data-new-act="cancel">取消</button>
-				</div>`;
-			const q = (sel) => side.querySelector(sel);
-			q('[data-new-act="cancel"]').onclick = () => {
+			if (op === "edit") {
+				state.editing = id;
 				state.creating = false;
-				renderSide();
-			};
-			q('[data-new-act="save"]').onclick = () => {
-				const content = String(q("[data-new=content]")?.value ?? "").trim();
-				if (!content) {
-					note.textContent = "正文不能为空";
-					return;
-				}
-				void op({
-					op: "write",
-					type: String(q("[data-new=type]")?.value ?? "pitfall"),
-					scope: String(q("[data-new=scope]")?.value ?? "project"),
-					importance: Number(q("[data-new=importance]")?.value ?? 4),
-					content,
-					excerpt: String(q("[data-new=excerpt]")?.value ?? "").trim(),
-					tags: String(q("[data-new=tags]")?.value ?? "")
-						.split(",")
-						.map((t) => t.trim())
-						.filter(Boolean),
-					topics: String(q("[data-new=topics]")?.value ?? "")
-						.split(/[,，]/)
-						.map((t) => t.trim())
-						.filter(Boolean),
-				}).then(() => {
-					state.creating = false;
-					renderSide();
-				});
-			};
-			q("[data-new=content]").focus();
-		}
-
-		function renderSide() {
-			if (state.creating) return renderCreate();
-			const p = state.selected;
-			if (!p) {
-				side.classList.remove("open");
-				side.innerHTML = "";
+				renderAll();
 				return;
 			}
-			const r = p.rec;
-			const strength = clamp(Number(r.effStrength ?? 1), 0, 5);
-			const invalid = r.invalidated === true || (r.validUntil > 0 && r.validUntil <= state.now);
-			side.classList.add("open");
-			side.innerHTML = `
-				<h3>${escapeHtml(C.TYPE_LABEL[r.type] ?? r.type)}${invalid ? " · 已作废" : ""}${r.quarantined ? " · 隔离区" : ""}</h3>
-				<div class="mem-meta">
-					${(r.topics ?? []).map((t) => `<span class="mem-topic">#${escapeHtml(t)}</span>`).join("")}
-					<span>${escapeHtml(r.scope === "global" ? "全局" : r.scope === "task" ? "任务" : "项目")}</span>
-					<span>重要 ${r.importance}/5</span>
-					<span>${escapeHtml(C.relTime(r.updatedAt ?? r.createdAt, Date.now()))}</span>
-					${r.source?.kind ? `<span>来源 ${escapeHtml(r.source.kind)}</span>` : ""}
-				</div>
-				<div class="mem-strength" title="有效强度 ${strength.toFixed(2)}"><i style="width:${Math.round(clamp(strength / 4, 0, 1) * 100)}%"></i></div>
-				<div class="mem-edit">
-					<label>正文（改完点保存）</label>
-					<textarea data-edit="content">${escapeHtml(r.content)}</textarea>
-					<div class="mem-edit-row">
-						<select data-edit="type">${C.TYPES.map((t) => `<option value="${t}"${t === r.type ? " selected" : ""}>${escapeHtml(C.TYPE_LABEL[t] ?? t)}</option>`).join("")}</select>
-						<select data-edit="importance">${[1, 2, 3, 4, 5].map((i) => `<option value="${i}"${i === Number(r.importance) ? " selected" : ""}>重要 ${i}</option>`).join("")}</select>
-					</div>
-					<input data-edit="tags" placeholder="标签（逗号分隔）" value="${escapeHtml((r.tags ?? []).join(", "))}" />
-					<input data-edit="topics" placeholder="主题（0-3 个，逗号分隔；只影响图谱分组）" value="${escapeHtml((r.topics ?? []).join(", "))}" />
-					<button class="mem-btn" data-op="save">保存修改</button>
-				</div>
-				${r.excerpt ? `<div class="mem-quote">${escapeHtml(r.excerpt)}</div>` : ""}
-				<div class="mem-actions">
-					<button class="mem-btn" data-op="pin">${r.pinned ? "取消钉住" : "钉住"}</button>
-					<button class="mem-btn" data-op="pos">有用</button>
-					<button class="mem-btn" data-op="neg">没用</button>
-					${invalid ? `<button class="mem-btn" data-op="restore">恢复</button>` : `<button class="mem-btn" data-op="invalidate">作废</button>`}
-					<button class="mem-btn" data-op="delete">删除</button>
-				</div>`;
-			side.querySelectorAll("[data-op]").forEach((btn) => {
-				btn.onclick = () => {
-					const opName = btn.dataset.op;
-					if (opName === "pin") return void op({ op: "update", id: r.id, pinned: !r.pinned });
-					if (opName === "pos" || opName === "neg") return void op({ op: "feedback", id: r.id, kind: opName });
-					if (opName === "restore") return void op({ op: "restore", id: r.id });
-					if (opName === "invalidate") return void op({ op: "invalidate", id: r.id });
-					if (opName === "delete") return void op({ op: "delete", id: r.id });
-					if (opName === "save") {
-						const q = (sel) => side.querySelector(sel);
-						const content = String(q("[data-edit=content]")?.value ?? "").trim();
-						if (!content) {
-							note.textContent = "正文不能为空";
-							return;
-						}
-						return void op({
-							op: "update",
-							id: r.id,
-							content,
-							type: String(q("[data-edit=type]")?.value ?? r.type),
-							importance: Number(q("[data-edit=importance]")?.value ?? r.importance),
-							tags: String(q("[data-edit=tags]")?.value ?? "")
-								.split(",")
-								.map((t) => t.trim())
-								.filter(Boolean),
-							topics: String(q("[data-edit=topics]")?.value ?? "")
-								.split(/[,，]/)
-								.map((t) => t.trim())
-								.filter(Boolean),
-						}).then(() => renderSide());
-					}
-				};
-			});
-		}
-
-		function escapeHtml(s) {
-			return String(s ?? "").replace(
-				/[&<>"']/g,
-				(c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c],
-			);
-		}
-
-		// ---------------------------------------------------------------- 工具栏
-		let searchTimer = 0;
-		searchInput.addEventListener("input", () => {
-			clearTimeout(searchTimer);
-			clearTimeout(toastTimer);
-			searchTimer = setTimeout(() => {
-				state.query = searchInput.value;
-				updateHits();
-				keepAlive(260);
-				draw();
-			}, 120);
-		});
-		root.querySelector('[data-act="scope"]').onclick = (ev) => {
-			state.allProjects = !state.allProjects;
-			ev.currentTarget.classList.toggle("on", state.allProjects);
-			ev.currentTarget.textContent = state.allProjects ? "全部项目" : "当前项目";
-			updateFilterFlag();
-			rebuild();
-		};
-		root.querySelector('[data-act="faded"]').onclick = (ev) => {
-			state.showFaded = !state.showFaded;
-			ev.currentTarget.classList.toggle("on", state.showFaded);
-			updateFilterFlag();
-			rebuild();
-		};
-		const toggleList = (mode) => () => {
-			state.listMode = state.listMode === mode ? null : mode;
-			closeMenu();
-			if (state.listMode) select(null);
-			renderList();
-			updateListButtons();
-		};
-		root.querySelector('[data-act="trash"]').onclick = toggleList("trash");
-		root.querySelector('[data-act="quarantine"]').onclick = toggleList("quarantine");
-		function closeMenu() {
-			menuEl.hidden = true;
-			root.querySelector('[data-act="more"]').classList.remove("on");
-		}
-		function toggleMenu() {
-			const open = menuEl.hidden;
-			menuEl.hidden = !open;
-			root.querySelector('[data-act="more"]').classList.toggle("on", open);
-			if (open) updateListButtons();
-		}
-		root.querySelector('[data-act="more"]').onclick = (ev) => {
-			ev.stopPropagation();
-			toggleMenu();
-		};
-		menuEl.addEventListener("click", (ev) => {
-			if (ev.target.closest("[data-act]")) closeMenu();
-		});
-		root.addEventListener("pointerdown", (ev) => {
-			if (menuEl.hidden) return;
-			if (ev.target.closest(".mem-menu") || ev.target.closest('[data-act="more"]')) return;
-			closeMenu();
-		});
-		root.querySelector('[data-act="filters"]').onclick = () => {
-			state.filtersOpen = !state.filtersOpen;
-			filtersPanel.hidden = !state.filtersOpen;
-			updateFilterFlag();
-		};
-		root.querySelector('[data-act="leave-list"]').onclick = () => {
-			state.listMode = null;
-			renderList();
-			updateListButtons();
-			keepAlive(260);
-		};
-		root.querySelector('[data-act="new"]').onclick = () => {
-			state.creating = true;
-			state.selected = null;
-			closeMenu();
-			if (state.listMode) {
-				state.listMode = null;
-				renderList();
-				updateListButtons();
+			if (op === "cancel-form") {
+				state.creating = false;
+				state.editing = null;
+				renderAll();
+				return;
 			}
-			renderSide();
-		};
-		root.querySelector('[data-act="batch"]').onclick = (ev) => {
-			state.batch = !state.batch;
-			state.picked.clear();
-			ev.currentTarget.classList.toggle("on", state.batch);
-			if (state.batch) select(null);
-			updateBatchBar();
-			updateFilterFlag();
-			keepAlive(260);
-			draw();
-		};
-		root.querySelectorAll("[data-batch]").forEach((btn) => {
-			btn.onclick = () => {
-				const kind = btn.dataset.batch;
-				if (kind === "all") {
-					for (const n of nodes) state.picked.add(n.id);
-					updateBatchBar();
-					draw();
+			if (op === "save-form") {
+				const f = gatherForm("f");
+				if (!String(f.content ?? "").trim()) {
+					notify("请填写正文");
 					return;
 				}
-				if (kind === "clear") {
-					state.picked.clear();
-					updateBatchBar();
-					draw();
-					return;
+				const days = Number(f.days);
+				if (state.editing) {
+					const current = selectedRecord();
+					await runOp({
+						op: "update",
+						id: state.editing,
+						content: f.content,
+						excerpt: f.excerpt,
+						rationale: f.rationale,
+						conditions: f.conditions,
+						changeNote: f.changeNote || "手动修改",
+						type: f.type,
+						scope: f.scope,
+						deadlineDays: days > 0 ? days : undefined,
+						expectedVersion: current?.version,
+					});
+				} else {
+					const res = await runOp({
+						op: "save",
+						content: f.content,
+						excerpt: f.excerpt,
+						rationale: f.rationale,
+						conditions: f.conditions,
+						type: f.type,
+						scope: f.scope,
+						scopeExplicit: f.scope === "global",
+						deadlineDays: days > 0 ? days : undefined,
+					});
+					if (res?.ok && res.id) state.selectedId = res.id;
 				}
-				const ids = [...state.picked];
-				if (!ids.length) return;
-				if (kind === "delete" && ids.length > 3) {
-					const ok = window.confirm(`删除 ${ids.length} 条？会先进回收站（30 天内可恢复）。`);
-					if (!ok) return;
-				}
-				void op({ op: "bulk", action: kind, ids }).then(() => {
-					state.picked.clear();
-					updateBatchBar();
+				state.creating = false;
+				state.editing = null;
+				await load();
+				return;
+			}
+			if (op === "undo") {
+				await runOp({ op: "undo", token: target?.getAttribute("data-token") ?? "" });
+				return;
+			}
+			if (op === "toggle-star") {
+				const r = selectedRecord();
+				await runOp({ op: "update", id, pinned: !r?.pinned, expectedVersion: r?.version });
+				return;
+			}
+			if (op === "exclude-source") {
+				if (!globalThis.confirm?.("将排除该来源，并停用来自该来源的派生记忆。继续？")) return;
+				await runOp({ op: "exclude-source", id });
+				return;
+			}
+			if (op === "delete") {
+				if (!globalThis.confirm?.("删除会立即退出检索并进入 30 天回收站（不会销毁原始聊天）。继续？")) return;
+				const exclude = globalThis.confirm?.("是否同时排除来源片段，使其不再参与后续学习？");
+				await runOp({ op: "delete", id, excludeSource: exclude === true });
+				return;
+			}
+			if (op === "purge") {
+				if (!globalThis.confirm?.("彻底删除后不可恢复，继续？")) return;
+				await runOp({ op: "purge", id });
+				return;
+			}
+			if (op === "empty-trash") {
+				if (!globalThis.confirm?.("清空回收站后不可恢复，继续？")) return;
+				await runOp({ op: "empty-trash" });
+				return;
+			}
+			if (op === "housekeep") await runOp({ op: "housekeep" });
+			else if (op === "clean-backups") await runOp({ op: "clean-backups" });
+			else if (op === "verify") await runOp({ op: "verify", id });
+			else if (op === "confirm") await runOp({ op: "confirm", id });
+			else if (op === "enable") await runOp({ op: "enable", id });
+			else if (op === "disable" || op === "invalidate") await runOp({ op: "disable", id });
+			else if (op === "archive") await runOp({ op: "archive", id });
+			else if (op === "unarchive") await runOp({ op: "unarchive", id });
+			else if (op === "ignore-pending") await runOp({ op: "ignore-pending", id });
+			else if (op === "restore") await runOp({ op: "restore", id });
+			else if (op === "versions-panel") renderAll();
+			else if (op === "tab-history") {
+				state.tab = "history";
+				renderAll();
+			} else if (op === "tab-more") {
+				state.tab = "more";
+				renderAll();
+			} else if (op === "mode-set") {
+				await runOp({
+					op: "set-mode",
+					conversationId: state.data.conversationId,
+					mode: target?.getAttribute("data-mode"),
+					scope: target?.getAttribute("data-scope") === "run" ? "run" : "conversation",
 				});
-			};
-		});
-		root.querySelector('[data-act="housekeep"]').onclick = () => {
-			toast("整理中…");
-			void op({ op: "housekeep" });
-		};
-		root.querySelector('[data-act="export"]').onclick = () => {
-			window.open(`${API}/export`, "_blank");
-		};
+			} else if (op === "project-only") {
+				await runOp({ op: "set-project-only", projectId: state.data.projectId, on: target?.getAttribute("data-on") === "true" });
+			} else if (op === "handoff-new") {
+				state.handoffForm = { title: "", goal: "", progress: "", confirmed: [], discussing: [], pending: [], next: [], files: [] };
+				renderAll();
+			} else if (op === "handoff-edit") {
+				const h = (state.data.handoffs ?? []).find((x) => x.id === id);
+				if (h) state.handoffForm = { ...h };
+				renderAll();
+			} else if (op === "handoff-cancel") {
+				state.handoffForm = null;
+				renderAll();
+			} else if (op === "handoff-save") {
+				const vals = {};
+				elContent.querySelectorAll("[data-h]").forEach((el) => {
+					vals[el.getAttribute("data-h")] = el.value;
+				});
+				const lines = (s) => String(s ?? "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
+				const res = await runOp({
+					op: "handoff-save",
+					id: state.handoffForm?.id,
+					conversationId: state.data.conversationId,
+					title: vals.title,
+					goal: vals.goal,
+					progress: vals.progress,
+					confirmed: lines(vals.confirmed),
+					discussing: lines(vals.discussing),
+					pending: lines(vals.pending),
+					next: lines(vals.next),
+					files: lines(vals.files),
+					status: "paused",
+				});
+				if (res?.ok) state.handoffForm = null;
+				await load();
+			} else if (op === "handoff-archive" || op === "handoff-unarchive") {
+				await runOp({ op, id, conversationId: state.data.conversationId });
+			} else if (op === "handoff-continue") {
+				const res = await runOp({ op: "handoff-continue", id, conversationId: state.data.conversationId });
+				if (res?.ok && res.handoff) {
+					state.handoffOpen = res.handoff;
+					notify(`${res.text} 可在新对话中说明「继续上次」或直接按卡片继续。`);
+				}
+			} else if (op === "history-search") {
+				const q = elContent.querySelector('[data-hist="query"]')?.value ?? "";
+				const from = elContent.querySelector('[data-hist="from"]')?.value ?? "";
+				const to = elContent.querySelector('[data-hist="to"]')?.value ?? "";
+				state.history.query = q;
+				state.history.from = from;
+				state.history.to = to;
+				state.history.loading = true;
+				renderContent();
+				const res = await apiPost("/op", {
+					op: "history-search",
+					query: q,
+					conversationId: state.data.conversationId,
+					fromMs: from ? new Date(`${from}T00:00:00`).getTime() : 0,
+					toMs: to ? new Date(`${to}T23:59:59`).getTime() : 0,
+				});
+				state.history.loading = false;
+				state.history.hits = res?.hits ?? [];
+				if (!res?.hits?.length) notify(res?.text ?? "未找到相关历史");
+				renderContent();
+			} else if (op === "history-pick") {
+				const idx = Number(target?.getAttribute("data-index"));
+				const hit = state.history.hits[idx];
+				if (hit) {
+					state.history.draft = {
+						content: hit.excerpt.slice(0, 300),
+						excerpt: hit.excerpt,
+						type: "decision",
+						scope: "project",
+						sourceConversationId: hit.conversationId,
+						sourceMessageId: hit.messageId,
+					};
+					renderContent();
+				}
+			} else if (op === "history-draft-cancel") {
+				state.history.draft = null;
+				renderContent();
+			} else if (op === "history-save") {
+				const vals = {};
+				elContent.querySelectorAll("[data-draft]").forEach((el) => {
+					vals[el.getAttribute("data-draft")] = el.value;
+				});
+				const draft = state.history.draft ?? {};
+				const days = Number(vals.days);
+				const res = await runOp({
+					op: "save",
+					content: vals.content,
+					excerpt: vals.excerpt,
+					type: vals.type,
+					scope: vals.scope,
+					scopeExplicit: vals.scope === "global",
+					deadlineDays: days > 0 ? days : undefined,
+					conversationId: state.data.conversationId,
+					source: { conversationId: draft.sourceConversationId, messageId: draft.sourceMessageId, quote: vals.excerpt },
+				});
+				if (res?.ok) state.history.draft = null;
+				renderContent();
+			} else if (op === "history-exclude") {
+				const idx = Number(target?.getAttribute("data-index"));
+				const hit = state.history.hits[idx];
+				if (hit) {
+					await runOp({
+						op: "exclude-source",
+						conversationId: state.data.conversationId,
+						sourceConversationId: hit.conversationId,
+						sourceMessageId: hit.messageId,
+					});
+					state.history.hits = state.history.hits.filter((_, i) => i !== idx);
+					renderContent();
+				}
+			}
+		}
 
-		const onResize = () => {
-			measure();
-			requestDraw();
+		// ---- 事件绑定（委托） ----
+		const onClick = (e) => {
+			const tab = e.target.closest("[data-tab]");
+			if (tab) {
+				state.tab = tab.getAttribute("data-tab");
+				state.creating = false;
+				state.editing = null;
+				renderAll();
+				return;
+			}
+			const setBtn = e.target.closest("[data-set]");
+			if (setBtn) {
+				const key = setBtn.getAttribute("data-set");
+				state[key] = setBtn.getAttribute("data-value");
+				renderAll();
+				return;
+			}
+			const opEl = e.target.closest("[data-op]");
+			if (opEl) {
+				void handleOp(opEl.getAttribute("data-op"), opEl);
+			}
 		};
-		window.addEventListener("resize", onResize);
-		const ro = typeof ResizeObserver === "function" ? new ResizeObserver(onResize) : null;
-		ro?.observe(wrap);
-
+		const onInput = (e) => {
+			if (e.target === elSearch) {
+				state.query = elSearch.value;
+				if (state.tab === "memories") renderMemories();
+			}
+		};
+		const onKey = (e) => {
+			if (e.key === "Escape" && (state.creating || state.editing)) {
+				state.creating = false;
+				state.editing = null;
+				renderAll();
+			}
+			if (e.key === "Enter" && e.target === elSearch) {
+				state.query = elSearch.value;
+				renderAll();
+			}
+		};
+		const btnNew = root.querySelector('[data-act="new"]');
+		const btnRefresh = root.querySelector('[data-act="refresh"]');
+		const onNew = () => {
+			state.creating = true;
+			state.editing = null;
+			state.tab = "memories";
+			renderAll();
+		};
+		const onRefresh = () => void load();
+		if (btnNew) btnNew.addEventListener("click", onNew);
+		if (btnRefresh) btnRefresh.addEventListener("click", onRefresh);
+		root.addEventListener("click", onClick);
+		root.addEventListener("input", onInput);
+		root.addEventListener("keydown", onKey);
+		const ro = typeof ResizeObserver === "function" ? new ResizeObserver(() => renderAll()) : null;
+		if (ro) ro.observe(root);
 		void load();
-		void ctx;
 
 		return () => {
-			disposed = true;
-			if (raf) cancelAnimationFrame(raf);
-			clearTimeout(searchTimer);
-			window.removeEventListener("resize", onResize);
-			window.removeEventListener("ccui:theme-change", onThemeChange);
-			ro?.disconnect();
-			root.remove();
+			if (state.toastTimer) clearTimeout(state.toastTimer);
+			if (ro) ro.disconnect();
+			root.removeEventListener("input", onInput);
+			root.removeEventListener("keydown", onKey);
+			root.removeEventListener("click", onClick);
+			if (btnNew) btnNew.removeEventListener("click", onNew);
+			if (btnRefresh) btnRefresh.removeEventListener("click", onRefresh);
 		};
 	},
 };
+
+registerGlobalActions();
+
+export default view;

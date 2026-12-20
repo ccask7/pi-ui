@@ -48,6 +48,7 @@ import {
 	resolvePluginClientFile,
 	type PluginChatRequest,
 	type PluginConversationSnapshot,
+	type PluginRequestSnapshot,
 	type PluginRunEvent,
 } from "./plugins.js";
 import { McpBridge } from "./mcp-bridge.js";
@@ -1182,6 +1183,10 @@ export interface EngineService {
 		| undefined;
 	/** 运行轨迹事件转发（pi 引擎发射；dsh 引擎暂不发射，插件收不到即无轨迹）。 */
 	onRunEvent?: ((ev: PluginRunEvent) => void) | undefined;
+	/** 请求前插件低信任上下文（pi 引擎；dsh 引擎暂无时插件返回空）。 */
+	requestContextCollector?:
+		| ((snapshot: PluginRequestSnapshot) => { text: string; pluginIds?: string[]; ids?: string[] } | null)
+		| undefined;
 	/** 对话切换通知（切历史会话/切 running 对话/新对话/切项目，pi 引擎）。 */
 	onConversationChanged?: (() => void) | undefined;
 	/** 当前打开对话的快照（pi 引擎；dsh 引擎无此方法，插件回退空态）。 */
@@ -1572,6 +1577,14 @@ service.toolGuard = {
 	post: (req, lang) => pluginMgr.evaluateToolPost(req, lang),
 };
 service.onRunEvent = (ev) => pluginMgr.emitRunEvent(ev);
+// 插件扩展点 V3：请求前低信任上下文 + 工具/会话绑定 + 受限历史片段检索。
+service.requestContextCollector = (snapshot) => pluginMgr.collectRequestContext(snapshot);
+pluginMgr.toolBindingProvider = (toolCallId) =>
+	service instanceof AgentService ? service.getToolBindingForPlugins(toolCallId) : null;
+pluginMgr.conversationBindingProvider = (conversationId) =>
+	service instanceof AgentService ? service.getConversationBindingForPlugins(conversationId) : null;
+pluginMgr.messageSearcher = async (query, opts) =>
+	service instanceof AgentService ? service.searchMessagesForPlugins(query, opts) : [];
 // 插件扩展点：对话切换通知（轨迹视图切会话后即重拉；dsh 引擎暂无）。
 service.onConversationChanged = () => pluginMgr.emitConversationChanged();
 // 插件扩展点：当前打开对话的快照（轨迹视图直接显示打开对话的时间线；

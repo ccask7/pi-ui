@@ -38,14 +38,25 @@ describe("memory 插件真机激活", () => {
 			expect(nav?.iconSvg).toContain('fill="none"');
 			// 不声明 __view：顶栏不会多出第二个入口（宿主合成的默认就是隐藏）
 			expect(items.some((i) => i.id === "__view")).toBe(false);
-			// 设置项：index.mjs 读 injectHint / autoRemember，manifest 必须两者都声明，否则面板里改不到
-			expect((info?.settingsSchema ?? []).map((s) => s.key)).toEqual(["injectHint", "autoRemember"]);
+			// 设置项：V3 读 autoRemember / autoLearn，manifest 必须声明，否则面板里改不到
+			expect((info?.settingsSchema ?? []).map((s) => s.key)).toEqual(["autoRemember", "autoLearn"]);
+			// 工具绑定（真实宿主由 agent-service/index.ts 注入；单测直接给 PluginManager 一个确定项目）
+			const binding = {
+				conversationId: "c1",
+				runId: "r1",
+				cwd: dir,
+				projectId: dir.replace(/\\/g, "/").toLowerCase(),
+				temporary: false,
+				subagent: false,
+			};
+			(mgr as unknown as { conversationBindingProvider: () => typeof binding }).conversationBindingProvider = () => binding;
+			(mgr as unknown as { toolBindingProvider: () => typeof binding }).toolBindingProvider = () => binding;
 			// 工具能真跑（写一条 → 查得到）
 			const write = mgr.getAgentTools().find((t) => t.name === "memory_write");
 			const search = mgr.getAgentTools().find((t) => t.name === "memory_search");
-			const text = await write?.execute("c1", { type: "fact", content: "这个仓库用 pnpm 而不是 npm" });
+			const text = await write?.execute("c1", { type: "fact", content: "这个仓库用 pnpm 而不是 npm" }, undefined, undefined, binding);
 			expect(String(text)).toContain("已记住");
-			const found = await search?.execute("c2", { query: "pnpm" });
+			const found = await search?.execute("c2", { query: "pnpm" }, undefined, undefined, binding);
 			expect(String(found)).toContain("pnpm");
 			// P0 可观测性：/metrics 真的挂上了，且检索计数落在 stats 里（不靠 events 重算）。
 			let body: any = null;

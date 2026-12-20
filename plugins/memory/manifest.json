@@ -2,10 +2,10 @@
 	"id": "memory",
 	"name": "记忆",
 	"nameEn": "Memory",
-	"version": "0.2.3",
+	"version": "0.3.0",
 	"icon": "🧠",
-	"description": "长期记忆：AI 记下踩过的坑、有理由的决定、项目约定、环境事实和术语，用到就亮、长期不用就淡下去、被推翻就变灰。点「记忆」看一张会变模糊的图：节点大小是强度，颜色是类型，灰点是作废；可搜索、可钉住、可作废、可删除（删掉的不会再被自动记回来）。不往对话里塞任何常驻内容——记忆只在 AI 主动查、或它正要读某个文件/跑某条命令时靠过来。",
-	"descriptionEn": "Long-term memory: the agent records pitfalls, reasoned decisions, conventions, environment facts and project jargon. Used memories brighten, unused ones fade, refuted ones turn grey. Open Memory to see a graph that blurs over time — node size is strength, colour is type, grey dot means invalidated. Search, pin, invalidate or delete; deleted entries are not re-captured automatically. Nothing is injected permanently into the conversation.",
+	"description": "长期记忆（V3）：明确保存可追溯，请求前按需取用（本地筛选、预算内注入，不为召回调用模型），临时意见不自动转正，可纠正、停用、追溯旧版本；旧方法到期退出默认推荐。管理界面分记忆、继续工作、查历史、待处理与设置。",
+	"descriptionEn": "Long-term memory (V3): explicit saves are traceable, relevant memories are injected per request within a token budget (local filtering, no model calls), temporary ideas never become rules automatically, and users can correct, disable and trace old versions. Review windows retire stale methods from default recommendations.",
 	"apiVersion": 2,
 	"view": true,
 	"permissions": ["tools", "http", "ui"],
@@ -20,28 +20,61 @@
 				"iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"5\" r=\"2.5\"/><circle cx=\"5\" cy=\"17.5\" r=\"2.5\"/><circle cx=\"19\" cy=\"17.5\" r=\"2.5\"/><path d=\"M10.9 7.2 6.4 15.2\"/><path d=\"m13.1 7.2 4.5 8\"/><path d=\"M7.5 17.5h9\"/></svg>",
 				"kind": "action",
 				"action": "memory:open",
-				"hint": "在对话区打开记忆图谱（左右栏不动；再点一次收起）",
-				"hintEn": "Open the memory graph inside the conversation area (panels stay; click again to close)"
+				"hint": "打开记忆管理（左右栏不动；再点一次收起）",
+				"hintEn": "Open memory management inside the conversation area (click again to close)"
+			},
+			{
+				"id": "mode",
+				"slot": "composer.actions",
+				"label": "记忆",
+				"labelEn": "Memory",
+				"icon": "🧠",
+				"kind": "action",
+				"action": "memory:mode",
+				"hint": "记忆模式：标准 / 探索 / 仅读取 / 关闭",
+				"hintEn": "Memory mode: standard / explore / read-only / off"
+			},
+			{
+				"id": "mode-badge",
+				"slot": "chat.header",
+				"label": "记忆：标准",
+				"labelEn": "Memory: standard",
+				"kind": "action",
+				"action": "memory:mode",
+				"hint": "当前对话的记忆模式；点击切换或查看本轮已提供的记忆",
+				"hintEn": "Memory mode for this conversation; click to change or view provided memories"
+			},
+			{
+				"id": "save-message",
+				"slot": "message.actions",
+				"label": "保存到记忆",
+				"labelEn": "Save to memory",
+				"icon": "🧠",
+				"kind": "action",
+				"action": "memory:save",
+				"hint": "把选中片段或整条消息保存到记忆（先预览并选择范围）",
+				"hintEn": "Save the selection or message to memory (preview and choose scope first)"
 			}
 		]
 	},
 	"settings": [
 		{
-			"key": "injectHint",
-			"type": "boolean",
-			"label": "操作点提醒",
-			"labelEn": "Inline hints",
-			"default": true,
-			"hint": "AI 要读某个文件、或跑某条命令时，若库里有相关记忆，就把它们附在这次工具结果后面（一小段，标明是历史数据而非指令）。关掉就只剩 AI 主动查这一条路。"
-		},
-		{
 			"key": "autoRemember",
 			"type": "boolean",
-			"label": "漏记时自动补一条",
-			"labelEn": "Backfill missed “remember this”",
+			"label": "漏记时自动补记明确要求",
+			"labelEn": "Backfill explicit “remember this”",
 			"default": true,
-			"hint": "你说「记住……」之后，如果模型没调用记忆工具，就在这一轮结束时自动把这句话记下来（进隔离区，用得上才升级），并弹一条提示。关掉就完全按模型自己的判断。",
-			"hintEn": "If the model answers “got it” without calling the memory tool, record your request at the end of the run (quarantined) and show a notice."
+			"hint": "用户明确说「记住……」而模型没有调用记忆工具时，在轮次结束时按原话保存（否定、引用、临时/只读/关闭模式不写）。",
+			"hintEn": "If the user explicitly asks to remember something and the model did not call the memory tool, save it at run end (never for negated, quoted, temporary, read-only or off modes)."
+		},
+		{
+			"key": "autoLearn",
+			"type": "boolean",
+			"label": "发现重复偏好（首版默认关闭）",
+			"labelEn": "Discover repeated preferences (off by default)",
+			"default": false,
+			"hint": "首版不启用跨任务观察与后台模型整理；开启后也只形成待确认建议，不直接生效。",
+			"hintEn": "Cross-task observation and background model processing are off in v3; when enabled they only create pending suggestions."
 		}
 	],
 	"iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><circle cx=\"12\" cy=\"5\" r=\"2.5\"/><circle cx=\"5\" cy=\"17.5\" r=\"2.5\"/><circle cx=\"19\" cy=\"17.5\" r=\"2.5\"/><path d=\"M10.9 7.2 6.4 15.2\"/><path d=\"m13.1 7.2 4.5 8\"/><path d=\"M7.5 17.5h9\"/></svg>"
