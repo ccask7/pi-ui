@@ -118,7 +118,7 @@ export interface PromptComposerInputs {
 	/** 项目上下文文件（AGENTS.md 等，path + content）。 */
 	contextFiles: { path: string; content: string }[];
 	/** 可见技能（已按禁用集过滤、disableModelInvocation=false）。
-	 * content 缺省 = 只渲染名录（模型用 skill 工具按名自取全文）；skillsFullText 开时
+	 * content 缺省 = 只渲染名录（模型按 location 用 read 读取）；skillsFullText 开时
 	 * agent-service 会把 SKILL.md 正文填进来，{{skills}} 展开为全文注入。 */
 	skills: { name: string; description: string; filePath: string; content?: string }[];
 	/** skill 全文注入名单（默认空 = 名录模式）。名单里的技能有 content 则按
@@ -220,6 +220,15 @@ function escapeXml(s: string): string {
 		.replace(/'/g, "&apos;");
 }
 
+/** 仅允许手动调用的技能不进模型名录，也不参与全文注入；/skill:name 仍由 SDK 处理。 */
+export function skillsForPrompt(
+	skills: readonly { name: string; description?: string; filePath?: string; disableModelInvocation?: boolean }[],
+) {
+	return skills
+		.filter((s) => !s.disableModelInvocation)
+		.map((s) => ({ name: s.name, description: s.description ?? "", filePath: s.filePath ?? "" }));
+}
+
 /** 技能段文本（不含前导空行）。与 SDK formatSkillsForPrompt 一致。
  * fullText = true 全员全文注入（oh-my-pi 式：标题 + 引用描述 + body 全文）；
  * 传技能名数组 = 只注入名单里的；content 缺失的条目回落列表行，不中断渲染。 */
@@ -239,9 +248,9 @@ export function buildSkillsText(
 		),
 		pick(
 			lang,
-			"当任务与某技能的描述相符时，用 skill 工具按名称加载该技能全文。",
-			"Use the skill tool to load a skill's full text by name when the task matches its description.",
-			"prompt.skills.intro.use.skill",
+			"当任务与某技能的描述相符且正文未提供时，用 read 工具读取其 location 指向的技能文件。",
+			"When a skill matches the task and its instructions are not included, use the read tool on its location.",
+			"prompt.skills.intro.use.read",
 		),
 		pick(
 			lang,

@@ -27,6 +27,8 @@ export const PATCH_TOOL_NAME = "patch";
 export interface PatchToolOptions {
 	cwd: string;
 	ownerId?: string;
+	/** 实时判断所属运行实例当前是否允许 LSP（活跃工具集包含 lsp）；返回 false 时跳过诊断读取与文档同步。 */
+	diagnosticsEnabled?: () => boolean;
 }
 
 export function makePatchTool(options: PatchToolOptions) {
@@ -95,10 +97,13 @@ After successful patch, the tool returns the next anchor tag and live LSP diagno
 					const targetPath = r.newPath || r.filePath;
 					textOutput.push(`\nNext edit anchor for ${targetPath}: \`${formatHashlineHeader(targetPath, r.newHash)}\``);
 					try {
-						const fullPath = resolve(cwd, targetPath);
-						const diags = await getLiveLspDiagnostics(fullPath, cwd);
-						if (diags) {
-							textOutput.push(`\nLive LSP diagnostics for ${targetPath}:\n${diags}`);
+						// 关闭 LSP 或预设禁止时直接跳过：不向同项目已有共享实例同步文件。
+						if (!options.diagnosticsEnabled || options.diagnosticsEnabled()) {
+							const fullPath = resolve(cwd, targetPath);
+							const diags = await getLiveLspDiagnostics(fullPath, cwd);
+							if (diags) {
+								textOutput.push(`\nLive LSP diagnostics for ${targetPath}:\n${diags}`);
+							}
 						}
 					} catch {}
 				}

@@ -7,11 +7,10 @@
 //
 // Runs against the compiled server on a dedicated port (8931). With an
 // isolated fake agent dir (PI_CODING_AGENT_DIR → temp) it exercises the
-// protocol only; point it at a real agent dir to also exercise the
-// skill/extension toggle round-trip (see settings-live flow in git history).
+// skill toggle round-trip with a local fixture and no model calls.
 // Usage: npm run build && node settings-test.mjs [port]
 import WebSocket from "ws";
-import { mkdtempSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
@@ -19,6 +18,13 @@ import { spawn } from "node:child_process";
 const PORT = Number(process.argv[2] || 8931);
 const DATA_DIR = mkdtempSync(join(tmpdir(), "pi-web-set-test-"));
 console.log("data-dir:", DATA_DIR);
+const skillName = "settings-smoke-skill";
+const skillDir = join(DATA_DIR, "agent", "skills", skillName);
+mkdirSync(skillDir, { recursive: true });
+writeFileSync(
+	join(skillDir, "SKILL.md"),
+	`---\nname: ${skillName}\ndescription: Check skill loading\n---\nLocal test.`,
+);
 
 const server = spawn(process.execPath, ["dist/server/index.js"], {
 	env: {
@@ -205,8 +211,11 @@ try {
 	await c.waitFor("settings_state", 8000, (m) => m.settings.thinkingWrap === true);
 
 	// skill toggle
-	const skillName = st0.settings.skills[0]?.name;
-	if (skillName) {
+	check(
+		"native skill discovered",
+		st0.settings.skills.some((s) => s.name === skillName && s.enabled),
+	);
+	{
 		c.send({ type: "set_settings", disabledSkills: [skillName] });
 		const st3 = await c.waitFor("settings_state", 8000, (m) => m.settings.disabledSkills.includes(skillName));
 		check("skill disabled", st3.settings.disabledSkills.includes(skillName));
@@ -215,8 +224,6 @@ try {
 		c.send({ type: "set_settings", disabledSkills: [] });
 		const st4 = await c.waitFor("settings_state", 8000, (m) => m.settings.disabledSkills.length === 0);
 		check("skill re-enabled", st4.settings.skills.find((x) => x.name === skillName)?.enabled === true);
-	} else {
-		console.log("  (no skills loaded — skipping)");
 	}
 
 	// extension toggle
@@ -252,6 +259,14 @@ try {
 	const st8 = await c.waitFor("settings_state", 8000, (m) => !m.settings.presets.some((p) => p.name === "测试预设"));
 	check("preset deleted", !st8.settings.presets.some((p) => p.name === "测试预设"));
 
+	// 显式关闭 LSP：只写入 lsp，重启/重连后仍为关
+	c.send({ type: "set_settings", disabledAgentTools: ["lsp"] });
+	const stLspOff = await c.waitFor("settings_state", 8000, (m) => m.settings.disabledAgentTools.includes("lsp"));
+	check(
+		"lsp disabled persisted (only lsp changed)",
+		stLspOff.settings.disabledAgentTools.filter((n) => n === "lsp").length === 1,
+	);
+
 	// persistence across reconnect：重新关掉终端工具再断线，重连后应记住
 	c.send({ type: "set_settings", terminalToolsEnabled: false });
 	await c.waitFor("settings_state", 8000, (m) => m.settings.terminalToolsEnabled === false);
@@ -262,12 +277,40 @@ try {
 	await c.waitFor("ready");
 	await c.waitFor(["snapshot", "snapshot_delta"]);
 	const st9 = await c.waitFor("settings_state");
+	check("reconnect does not replay old lsp_availability", !c.received.some((m) => m.type === "lsp_availability"));
 	check("compose template survives reconnect", st9.settings.promptTemplate === SAVED_TEMPLATE);
 	check("override survives reconnect", st9.settings.promptOverrides?.soul === SAVED_SOUL);
 	check("terminalToolsEnabled survives reconnect (off)", st9.settings.terminalToolsEnabled === false);
+	check("lsp disabled survives reconnect", (st9.settings.disabledAgentTools ?? []).includes("lsp"));
 	// 恢复默认关，避免影响后续断言
-	c.send({ type: "set_settings", terminalToolsEnabled: false });
-	await c.waitFor("settings_state", 8000, (m) => m.settings.terminalToolsEnabled === false);
+	c.send({ type: "set_settings", disabledAgentTools: [] });
+	await c.waitFor("settings_state", 8000, (m) => m.settings.disabledAgentTools.length === 0);
+
+	// LSP 按需依赖检查：协议字段、仅请求方接收、重连不回放
+	check("settings_state no longer carries lspAvailable", !("lspAvailable" in st0.settings));
+	const other = await connect();
+	other.send({ type: "hello", clientId: "settings-test-other" });
+	await other.waitFor("ready");
+	await other.waitFor(["snapshot", "snapshot_delta"]);
+	await other.waitFor("settings_state");
+	c.send({ type: "check_lsp_availability", reqId: 4242 });
+	const lspMsg = await c.waitFor("lsp_availability", 8000, (m) => m.reqId === 4242);
+	check(
+		"lsp_availability echoes reqId + current cwd + valid status",
+		lspMsg.reqId === 4242 &&
+			typeof lspMsg.cwd === "string" &&
+			lspMsg.cwd.length > 0 &&
+			["available", "missing", "error"].includes(lspMsg.status),
+		JSON.stringify(lspMsg),
+	);
+	check(
+		"lsp_availability exposes only reqId/cwd/status",
+		Object.keys(lspMsg).sort().join(",") === "cwd,reqId,status,type",
+		Object.keys(lspMsg).join(","),
+	);
+	await sleep(300);
+	check("lsp_availability sent only to requester", !other.received.some((m) => m.type === "lsp_availability"));
+	other.ws.close();
 
 	// extensions_reload：外部变更（如终端里 pi remove 完成）后重发现扩展
 	c.send({ type: "extensions_reload" });

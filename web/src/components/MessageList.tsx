@@ -137,8 +137,12 @@ interface MessageListProps {
 	uiContextToolCall?: import("../ui-slots").UiSlotEntry[];
 	/** 空对话占位区条目（chat.empty 槽位：纯插件新增位，无条目时不渲染）。 */
 	uiChatEmpty?: import("../ui-slots").UiSlotEntry[];
-	/** 条目的动作分发（view 切视图 / action 交给插件）。 */
-	onUiAction?: (item: import("../ui-slots").UiSlotEntry) => void;
+	/** 条目的动作分发（view 切视图 / action 交给插件）；第三参数是触发动作的消息目标。 */
+	onUiAction?: (
+		item: import("../ui-slots").UiSlotEntry,
+		value?: string,
+		target?: { id: string; kind?: string; label?: string },
+	) => void;
 	state: UiState;
 	liveOutputs: ReadonlyMap<string, LiveOutput>;
 	toolStatuses: ReadonlyMap<string, ToolStatus>;
@@ -864,6 +868,7 @@ export function MessageList({
 									uiContextToolCall={uiContextToolCall}
 									onUiAction={onUiAction}
 									message={m}
+									conversationId={state.conversationId}
 									turnActivity={turn}
 									qnIndex={qIdx}
 									qnActive={qIdx !== undefined ? qIdx === activeIdx : undefined}
@@ -871,7 +876,8 @@ export function MessageList({
 									toolResults={toolResults}
 									liveOutputs={hasLive ? liveOutputs : EMPTY_LIVE}
 									toolStatuses={toolStatuses}
-									streaming={state.isStreaming || isLive}
+									isConversationStreaming={latestStreaming}
+									isMessageStreaming={isLive}
 									onKillBash={onKillBash}
 									onRetry={m.id === lastId && m.errorMessage ? onRetry : undefined}
 									toolsWrap={toolsWrap}

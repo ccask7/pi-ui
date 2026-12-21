@@ -435,7 +435,11 @@ export function App() {
 	 *  （按需加载它的客户端 bundle；没人接管就提示一句，不让按钮看起来"点了没用"）。
 	 *  kind="select" 的渲染层把选中的 value 经第二个参数传进来，转给插件 handler。 */
 	const onUiAction = useCallback(
-		(item: UiSlotEntry, value?: string, target?: { id: string; kind?: string; label?: string }) => {
+		(
+			item: UiSlotEntry,
+			value?: string,
+			target?: { id: string; kind?: string; label?: string; conversationId?: string },
+		) => {
 			if (item.id === "host:msg-fork") {
 				if (target?.id) {
 					send({ type: "fork_session", messageId: target.id, position: "before" });

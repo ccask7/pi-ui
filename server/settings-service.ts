@@ -67,9 +67,11 @@ export interface SettingsHost {
 	 *  （无需 reload；reload/建会话/换模型后由调用方重放，见
 	 *  agent-service applyCompactionOverrides，issue #229）。 */
 	applyCompactionOverrides: () => void;
-	/** 把统一工具开关即时应用到活动会话的 ActiveSet（无需 reload；
+	/** 把统一工具开关即时应用到所有存活会话（各自按自身预设过滤；
 	 *  reload/创建后由调用方重放，见 agent-service applyToolGating）。 */
 	applyToolGating: () => void;
+	/** 设置成功保存后通知宿主（用于跨窗口把同一份全局配置同步到其它连接）。 */
+	onSettingsChanged?: () => void;
 	/** 当前会话提示词快照（设置面板预览用；会话未就绪时 full="" 且 texts={}）。
 	 *  full = 实际生效的完整系统提示词（组合模式 = 模板 + 各来源自动/覆盖内容渲染结果）；
 	 *  texts = 各来源 token 当前的默认（自动）内容（未覆盖时 {{token}} 展开值）；
@@ -108,6 +110,12 @@ export class SettingsService {
 
 	get current(): ClientSettings {
 		return this.settings;
+	}
+
+	/** 从共享存储重新加载设置/预设（另一窗口保存后同步到本连接；不触发保存/广播）。 */
+	reloadFromStore(): void {
+		this.settings = this.host.stateStore.getSettings(this.host.clientId);
+		this.presets = this.host.stateStore.getPresets(this.host.clientId);
 	}
 
 	/** Effective dev-no-cache: explicit setting wins, else source-tree default
@@ -217,7 +225,7 @@ export class SettingsService {
 		}
 		return false;
 	}
-	push(): void {
+	push(previouslyDisabledSkills: readonly string[] = []): void {
 		const disabledSkills = new Set(this.settings.disabledSkills);
 		const reviewDisabledSkills = new Set(this.settings.reviewDisabledSkills);
 		const disabledExts = new Set(this.settings.disabledExtensions);
@@ -231,7 +239,8 @@ export class SettingsService {
 			// Prune entries that no longer exist on disk AND aren't disabled
 			// (e.g. a skill/extension file was deleted). Disabled entries are
 			// kept so they can be re-enabled even when filtered out of the loader.
-			const keepSkills = new Set<string>([...loadedSkills.map((s) => s.name), ...this.settings.disabledSkills]);
+			// 修改设置时先推送，再重载。旧 loader 看不到刚重新启用的技能，等重载后再清理。
+			const keepSkills = new Set([...loadedSkillNames, ...this.settings.disabledSkills, ...previouslyDisabledSkills]);
 			const keepExts = new Set<string>([
 				...loadedExts.map((e) => extensionKey(e)),
 				...this.settings.disabledExtensions,
@@ -352,6 +361,7 @@ export class SettingsService {
 				terminalBashMaxForegroundMs: this.settings.terminalBashMaxForegroundMs,
 				toolWatchdogTimeoutMs: this.settings.toolWatchdogTimeoutMs,
 				readDirEnabled: this.settings.readDirEnabled !== false,
+				titleSource: this.settings.titleSource === "ai" ? "ai" : "first",
 				toolApprovalEnabled: this.settings.toolApprovalEnabled !== false,
 				approvalPolicy: this.host.getApprovalPolicy?.() ?? { allowAll: false, categories: [] },
 				approvalRules: this.approvalRules?.list() ?? [],
@@ -465,6 +475,8 @@ export class SettingsService {
 		disabledExtensions?: string[];
 		/** 统一工具禁用名单（单源；遗留三开关与之双向同步）。 */
 		disabledAgentTools?: string[];
+		/** 会话标题生成方式：first = 首条消息（默认）；ai = 首次回复允许 AI 自动命名一次。 */
+		titleSource?: "first" | "ai";
 		/** 插件 AI 工具禁用名单（live 生效，无需 reload）。 */
 		disabledPluginTools?: string[];
 		terminalToolsEnabled?: boolean;
@@ -479,8 +491,8 @@ export class SettingsService {
 		toolApprovalEnabled?: boolean;
 		editSoftEnabled?: boolean;
 		questionnaireEnabled?: boolean;
-		/** 同项目并行提醒开关（默认开；纯运行开关，下一轮即生效，无需 reload）。 */
 		tokenPolicy?: ClientSettings["tokenPolicy"];
+		/** 同项目并行时给 AI 提供文件冲突提示（默认开，下一轮生效）。 */
 		parallelReminderEnabled?: boolean;
 		goalModeEnabled?: boolean;
 		thinkingWrap?: boolean;
@@ -509,6 +521,12 @@ export class SettingsService {
 		quickPhrases?: string[];
 		quickPhrasesEnabled?: boolean;
 	}): Promise<void> {
+		let previousSettings: ClientSettings | undefined;
+		try {
+			previousSettings = structuredClone(this.settings);
+		} catch {
+			previousSettings = { ...this.settings };
+		}
 		const needsReload =
 			partial.promptMode !== undefined ||
 			partial.customSystemPrompt !== undefined ||
@@ -540,6 +558,7 @@ export class SettingsService {
 			}
 			this.settings.promptOverrides = next;
 		}
+		const previouslyDisabledSkills = this.settings.disabledSkills;
 		if (partial.disabledSkills !== undefined) {
 			this.settings.disabledSkills = partial.disabledSkills;
 		}
@@ -601,6 +620,9 @@ export class SettingsService {
 		if (partial.readDirEnabled !== undefined) {
 			this.settings.readDirEnabled = partial.readDirEnabled;
 		}
+		if (partial.titleSource !== undefined) {
+			this.settings.titleSource = partial.titleSource === "ai" ? "ai" : "first";
+		}
 		// 工具执行审批总开关：审批入口每次实时读取（askApproval 顶部门禁），无需 reload。
 		if (partial.toolApprovalEnabled !== undefined) {
 			this.settings.toolApprovalEnabled = partial.toolApprovalEnabled;
@@ -609,7 +631,6 @@ export class SettingsService {
 		if (partial.goalModeEnabled !== undefined) {
 			this.settings.goalModeEnabled = partial.goalModeEnabled;
 		}
-		// 同项目并行提醒开关：同上，发送入口逐轮实时读取，无需 reload。
 		if (partial.tokenPolicy && typeof partial.tokenPolicy === "object") {
 			const patch = partial.tokenPolicy;
 			const policy = { ...this.settings.tokenPolicy };
@@ -701,11 +722,25 @@ export class SettingsService {
 		if (partial.quickPhrasesEnabled !== undefined) {
 			this.settings.quickPhrasesEnabled = partial.quickPhrasesEnabled;
 		}
-		this.host.stateStore.saveSettings(this.host.clientId, this.settings);
-		this.push();
+		const saved = this.host.stateStore.saveSettings(this.host.clientId, this.settings);
+		if (saved === false && previousSettings) {
+			// 持久化失败：恢复原配置、回推真实状态并明确通知用户，不应用本次变更。
+			this.settings = previousSettings;
+			this.push(previouslyDisabledSkills);
+			this.host.emit({
+				type: "notice",
+				level: "error",
+				text: "设置保存失败，已恢复原配置",
+				textEn: "Failed to save settings; reverted to the previous configuration",
+			});
+			return;
+		}
+		this.push(previouslyDisabledSkills);
 		// 统一工具开关 live 生效（ActiveSet 加减；失败静默，下次创建/reload 重放）。
 		if (toolGatingChanged) this.host.applyToolGating();
 		if (pluginsDisabledChanged) this.host.setPluginsDisabled?.([...(this.settings.disabledPlugins ?? [])]);
+		// 跨窗口同步：全局设置共享，其它连接需要重读并重放各自会话门控。
+		this.host.onSettingsChanged?.();
 		if (needsReload) await this.applyRuntime();
 	}
 
@@ -762,6 +797,12 @@ export class SettingsService {
 			});
 			return;
 		}
+		let previousSettings: ClientSettings | undefined;
+		try {
+			previousSettings = structuredClone(this.settings);
+		} catch {
+			previousSettings = { ...this.settings };
+		}
 		// 统一工具开关随预设走；旧预设缺新字段时按遗留两开关折算（问卷不进预设，
 		// 从当前禁用名单继承，即保留当前问卷状态）。
 		const presetDisabled = normalizeDisabledAgentTools(
@@ -772,6 +813,7 @@ export class SettingsService {
 				}),
 		);
 		const presetLegacy = deriveLegacy(presetDisabled);
+		const previouslyDisabledSkills = this.settings.disabledSkills;
 		this.settings = {
 			promptMode: p.promptMode,
 			customSystemPrompt: p.customSystemPrompt,
@@ -790,6 +832,7 @@ export class SettingsService {
 			terminalBashMaxForegroundMs: p.terminalBashMaxForegroundMs ?? this.settings.terminalBashMaxForegroundMs,
 			// read 读目录是纯运行行为开关，不进预设——保留当前值。
 			readDirEnabled: this.settings.readDirEnabled !== false,
+			titleSource: this.settings.titleSource === "ai" ? "ai" : "first",
 			// 工具审批总开关同样是纯运行开关，不进预设——保留当前值。
 			toolApprovalEnabled: this.settings.toolApprovalEnabled !== false,
 			// toolWatchdogTimeoutMs 是纯运行行为参数，不进预设——保留当前值。
@@ -806,8 +849,8 @@ export class SettingsService {
 			),
 			// 问卷开关不进预设——保留当前值。
 			questionnaireEnabled: this.settings.questionnaireEnabled,
-			// 同项目并行提醒开关不进预设——保留当前值。
 			tokenPolicy: this.settings.tokenPolicy,
+			// AI 并行冲突提示开关不进预设，保留当前值。
 			parallelReminderEnabled: this.settings.parallelReminderEnabled ?? true,
 			// 目标模式总开关不进预设——保留当前值。
 			goalModeEnabled: this.settings.goalModeEnabled,
@@ -837,12 +880,24 @@ export class SettingsService {
 			quickPhrases: [...this.settings.quickPhrases],
 			quickPhrasesEnabled: this.settings.quickPhrasesEnabled,
 		};
-		this.host.stateStore.saveSettings(this.host.clientId, this.settings);
+		const savedPreset = this.host.stateStore.saveSettings(this.host.clientId, this.settings);
+		if (savedPreset === false && previousSettings) {
+			this.settings = previousSettings;
+			this.push(previouslyDisabledSkills);
+			this.host.emit({
+				type: "notice",
+				level: "error",
+				text: "设置保存失败，已恢复原配置",
+				textEn: "Failed to save settings; reverted to the previous configuration",
+			});
+			return;
+		}
 		// 预设可能改了重试次数：即时注入（流式中延迟的 reload 之后还会由调用方重放）。
 		this.host.applyRetryOverrides();
-		this.push();
+		this.push(previouslyDisabledSkills);
 		// 预设带了工具开关：live 应用（reload 路径会重放，流式中延迟到 agent_end）。
 		this.host.applyToolGating();
+		this.host.onSettingsChanged?.();
 		await this.applyRuntime();
 	}
 

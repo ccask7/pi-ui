@@ -47,6 +47,7 @@ import {
 	looksLikeChainCorruption,
 	makeCompactionMarkerId,
 	repairSessionFile,
+	repairSessionFileWithScan,
 	type SessionFileRepair,
 } from "./compaction-markers.js";
 import {
@@ -54,6 +55,7 @@ import {
 	DANGLING_TOOL_RESULT_TEXT_EN,
 	findTrailingDanglingToolCalls,
 	healDanglingToolCallFile,
+	healDanglingToolCallsFromScan,
 } from "./dangling-tools.js";
 import { removeQueuedByIndexOrText } from "./queue-utils.js";
 import type {
@@ -61,6 +63,7 @@ import type {
 	PluginChatRequest,
 	PluginChatResult,
 	PluginCommandDef,
+	PluginConversationMessage,
 	PluginConversationSnapshot,
 	PluginMessageHit,
 	PluginRequestContextResult,
@@ -132,6 +135,7 @@ import {
 	presetAllowsPluginTools,
 	presetHasQuestionnaire,
 	presetShowsSkillCatalog,
+	LSP_TOOL_NAME,
 } from "./tool-manager.js";
 import { WebUIContext } from "./webui-context.js";
 import { DEFAULT_COMPACTION_RESERVE_TOKENS, effectiveSoftCap, softCapToReserve } from "./soft-cap.js";
@@ -176,10 +180,10 @@ import { ClaimStore, matchClaims, mergeTouchSidecar, readTouchSidecar, removeTou
 import { SessionArchiveStore } from "./session-archive-store.js";
 import { SessionPinStore } from "./session-pin-store.js";
 import { makeClaimFilesTool, type ClaimFilesHost } from "./claim-files-tool.js";
-import { makeSkillTool, type SkillToolHost } from "./skill-tool.js";
 import { makeScheduleTools, type ScheduleToolHost } from "./schedule-agent-tool.js";
 import { makePatchTool } from "./patch-tool.js";
 import { makeLspTool } from "./lsp-tool.js";
+import { canAiAutoRename, readTitleSourceMeta, writeTitleSourceMeta } from "./title-protection.js";
 import { sameSessionFile, type SchedulerStore } from "./scheduler-tasks.js";
 import { buildAttachmentMessages, parseModelSpec } from "./attachments.js";
 import { buildVisionBridgePrompt, findVisionModels, transcribeImages } from "./vision-bridge.js";
@@ -191,6 +195,7 @@ import {
 	buildToolsSchemaText,
 	renderPromptTemplate,
 	resolveSectionTexts,
+	skillsForPrompt,
 	type PromptComposerInputs,
 } from "./prompt-composer.js";
 import type {
@@ -1930,6 +1935,33 @@ function sessionSummary(s: SessionInfo): SessionSummary {
 	};
 }
 
+/**
+ * 从持久化会话准备一个独立的分支 SessionManager。
+ *
+ * SDK 的 createBranchedSession() 在分支尚无 assistant 消息时会延迟落盘：
+ * 新路径已分配，但文件还不存在，上下文只保留在返回的 Manager 内存里。
+ * 因此必须直接复用这个 Manager，不能按 forkedSessionPath 再次 open()
+ * （否则会打开成一个空会话，丢掉分支起点之前的上下文）。
+ */
+export function createPersistedForkedSessionManager(
+	cwd: string,
+	sessionDir: string,
+	currentSessionFile: string,
+	targetLeafId: string | null | undefined,
+): SessionManager {
+	if (!targetLeafId) {
+		const sm = SessionManager.create(cwd, sessionDir);
+		sm.newSession({ parentSession: currentSessionFile });
+		return sm;
+	}
+	const sm = SessionManager.open(currentSessionFile, sessionDir);
+	const forkedPath = sm.createBranchedSession(targetLeafId);
+	if (!forkedPath) {
+		throw new Error("Failed to create forked session file");
+	}
+	return sm;
+}
+
 /** Guardrail: only transcripts under a sessions root may be opened/deleted/renamed
  *  — never arbitrary files. Two roots count as “a sessions root”, and they must stay
  *  the **same two** the history list reads from (`loadSessionInfos` →
@@ -2066,6 +2098,8 @@ export function sameCwd(a: string, b: string): boolean {
 
 export class ClientSession {
 	readonly clientId: string;
+	/** 由 AgentService 接线：本连接保存设置成功后通知其它连接的 ClientSession 重新读取全局设置。 */
+	onClientSettingsChanged?: () => void;
 	/** Set by AgentService.attach: reflects the SERVICE-wide quiesce flag
 	 *  (server draining — new work rejected). Default false for direct use. */
 	isQuiesced: () => boolean = () => false;
@@ -2705,11 +2739,7 @@ export class ClientSession {
 					toolSnippets: snippets,
 					toolGuidelines: guidelines,
 					contextFiles: loader.getAgentsFiles().agentsFiles,
-					skills: loader.getSkills().skills.map((s) => ({
-						name: s.name,
-						description: s.description ?? "",
-						filePath: (s as { filePath?: string }).filePath ?? "",
-					})),
+					skills: skillsForPrompt(loader.getSkills().skills),
 				}),
 			);
 			// 模板/覆盖渲染（无则保持 SDK 默认拼装，与 renderMainCompose 同规则）。
@@ -2978,7 +3008,7 @@ export class ClientSession {
 		};
 	}
 
-	/** claim_files 工具的数据宿主：owner 口径同 subagent/skill（本 runtime 所属会话）。
+	/** claim_files 工具的数据宿主：owner 口径同 subagent（本 runtime 所属会话）。
 	 *  常驻注册、不进 AGENT_TOOL_CATALOG（例外：目录工具必须有设置页行，见
 	 *  settings-tool-rows.test.ts，而 web/src 正被并行任务占用；advisory 工具常驻
 	 *  默认开可接受，目录项 + 设置行等 web/src 空出来后补）。 */
@@ -3001,7 +3031,7 @@ export class ClientSession {
 	}
 
 	/** compact_context 工具的数据宿主：提供消息统计用于预检，以及注册 pending 压缩请求。
-	 *  ownerId 语义同 skill / claimFiles（本 runtime 所属会话，不是派发瞬间 active）。 */
+	 *  ownerId 语义同 claimFiles（本 runtime 所属会话，不是派发瞬间 active）。 */
 	private compactContextHost(ownerId?: string): CompactContextHost {
 		const target = (): Conversation | undefined => {
 			try {
@@ -3112,31 +3142,6 @@ export class ClientSession {
 			this.applyCompactionOverrides();
 			this.flushSnapshot();
 		}
-	}
-
-	/** skill 工具的数据宿主：读所属会话 loader 的实时技能表 + 主会话禁用集过滤
-	 * （与 skillsOverride 主会话语义一致）。ownerId 语义同 browser_page（本
-	 * runtime 所属会话，不是派发瞬间的 active）。失败回空目录，不抛错。 */
-	private skillToolHost(ownerId?: string): SkillToolHost {
-		return {
-			listSkills: () => {
-				try {
-					const target =
-						(ownerId ?? "").trim() !== "" ? this.convs.get(ownerId!.trim()) : this.convs.get(this.activeId);
-					const all = target?.session.resourceLoader.getSkills().skills ?? [];
-					const disabled = new Set(this.settingsSvc.current.disabledSkills);
-					return all
-						.filter((s) => !disabled.has(s.name))
-						.map((s) => ({
-							name: s.name,
-							description: s.description ?? "",
-							filePath: (s as { filePath?: string }).filePath ?? "",
-						}));
-				} catch {
-					return [];
-				}
-			},
-		};
 	}
 
 	/** 技能名录指纹（sha256 over name+description，非正文）：变化才打一行日志，
@@ -3279,9 +3284,10 @@ export class ClientSession {
 					: undefined;
 			},
 			renameConversation: (convId, title) => {
-				// 复用现有重命名路径（内存标题 + 磁盘 session_info）
-				void this.renameConversation(convId, title);
+				// 内联 conv:rename 标记走「AI 自动命名」路径：服务端校验模式/首次回复/手动命名保护。
+				void this.renameConversation(convId, title, "ai");
 			},
+			titleSource: () => (this.settingsSvc.current.titleSource === "ai" ? "ai" : "first"),
 			// 标记 widget 合并进扩展 widget 里，跟随当前活动会话渲染（切换会话即刷新）。
 			refreshMarkers: () => this.webUi.refresh(),
 			// issue #91：标记引导/错误按客户端 UI 语言出中英（英文默认）。
@@ -3314,7 +3320,8 @@ export class ClientSession {
 				},
 				applyRetryOverrides: () => this.applyRetryOverrides(),
 				applyCompactionOverrides: () => this.applyCompactionOverrides(),
-				applyToolGating: () => this.applyToolGating(this.session),
+				applyToolGating: () => this.applyToolGatingToAll(),
+				onSettingsChanged: () => this.onClientSettingsChanged?.(),
 				promptSnapshot: () => this.promptSnapshot(),
 				getMarkerState: () => ({
 					markersEnabled: this.markerSvc.current.markersEnabled,
@@ -3533,8 +3540,7 @@ export class ClientSession {
 						return out;
 					},
 					// 技能：模板非空白名单时只启用白名单里的（显式配置优先于预设）；
-					// 否则按主会话禁用集过滤。预设拿掉 skill 加载器时（minimal/code/ask）
-					// 名录同步隐藏——列出来但调不动只是噪音（见 tool-manager.ts 语义总表）。
+					// 否则按预设的名录可见性和主会话禁用集过滤。
 					skillsOverride: (res) => {
 						if (apply && apply.enabledSkills.length > 0) {
 							const set = new Set(apply.enabledSkills);
@@ -3647,7 +3653,7 @@ export class ClientSession {
 												toolSnippets?: Record<string, string>;
 												promptGuidelines?: string[];
 												contextFiles?: { path: string; content: string }[];
-												skills?: { name: string; description?: string; filePath?: string }[];
+												skills?: Parameters<typeof skillsForPrompt>[0];
 										  }
 										| undefined;
 									const rendered = this.renderMainCompose({
@@ -3656,11 +3662,7 @@ export class ClientSession {
 										toolSnippets: opts?.toolSnippets ?? {},
 										toolGuidelines: opts?.promptGuidelines ?? [],
 										contextFiles: opts?.contextFiles ?? [],
-										skills: (opts?.skills ?? []).map((s) => ({
-											name: s.name,
-											description: s.description ?? "",
-											filePath: s.filePath ?? "",
-										})),
+										skills: skillsForPrompt(opts?.skills ?? []),
 									});
 									return rendered ? { systemPrompt: rendered } : undefined;
 								});
@@ -3903,7 +3905,7 @@ export class ClientSession {
 							})),
 					}),
 					// 文件认领（claim_files）：开关走统一工具 tab（ActiveSet 门控）。
-					// ownerId 语义同 subagent/skill（本 runtime 所属会话）。
+					// ownerId 语义同 subagent（本 runtime 所属会话）。
 					// DSH 引擎无 customTool 注册面，不接（提醒里照样能看到认领）。
 					makeClaimFilesTool(this.claimToolHost(ownerId), () => this.getLang()),
 					// 展示文件给用户（present_files，issue #231）：模型给路径清单，服务端
@@ -3918,10 +3920,6 @@ export class ClientSession {
 							isAgentToolEnabled(PRESENT_FILES_TOOL_NAME, effectiveDisabledAgentTools(this.settingsSvc.current)),
 						getLang: () => this.getLang(),
 					}),
-					// 技能全文按名加载（名录在 {{skills}} 段）：模型不再拼路径调 read。
-					// 子代理会话同样注册（owner 即真正派发的父对话，读该会话 loader）。
-					// DSH 引擎无 customTool 注册面，不接。开关走统一工具 tab。
-					makeSkillTool(this.skillToolHost(ownerId), () => this.getLang()),
 					// 主动压缩上下文工具（compact_context）：AI 主动根据当前问题精简上下文。
 					// 开关走统一工具 tab（ActiveSet 门控）。DSH 引擎无 customTool 注册面，不接。
 					makeCompactContextTool(this.compactContextHost(ownerId), () => this.getLang()),
@@ -3938,7 +3936,18 @@ export class ClientSession {
 						lang: () => this.getLang(),
 					}),
 					// 高可靠行补丁工具（patch，基于内容哈希与语法块级替换）。
-					makePatchTool({ cwd: effectiveCwd, ownerId }),
+					makePatchTool({
+						cwd: effectiveCwd,
+						ownerId,
+						// 按所属运行实例的实际活跃工具集判断（含开关与预设），不用前台会话配置替后台会话决定。
+						diagnosticsEnabled: () => {
+							try {
+								return !!bridgeAnchor.session?.getActiveToolNames().includes(LSP_TOOL_NAME);
+							} catch {
+								return false;
+							}
+						},
+					}),
 					// 原生语言服务器工具（lsp，定义跳转/引用/悬停/诊断）。
 					makeLspTool({ cwd: effectiveCwd, ownerId }),
 				],
@@ -4526,6 +4535,34 @@ export class ClientSession {
 			this.onConversationChanged();
 		} catch (err) {
 			console.error("[agent-service] onConversationChanged failed:", err);
+		}
+	}
+
+	/** 插件用：按 conversationId + messageId 精确读取本客户端内一条已定稿消息。
+	 *  临时会话 / 不存在返回 null；不回退到本客户端或全局的最近活跃对话。 */
+	getConversationMessageForPlugins(conversationId: string, messageId: string): PluginConversationMessage | null {
+		try {
+			const convId = String(conversationId ?? "").trim();
+			const msgId = String(messageId ?? "").trim();
+			if (!convId || !msgId) return null;
+			const conv = this.convs.get(convId);
+			if (!conv || conv.isEphemeral) return null;
+			const target = this.messagesOf(conv).find((m) => String(m.id) === msgId);
+			if (!target) return null;
+			const parts: string[] = [];
+			for (const b of target.content ?? []) {
+				if (b && typeof b === "object" && typeof (b as { text?: unknown }).text === "string") {
+					parts.push((b as { text: string }).text);
+				}
+			}
+			return {
+				conversationId: conv.id,
+				messageId: msgId,
+				role: target.role,
+				text: parts.join("\n").slice(0, 4000),
+			};
+		} catch {
+			return null;
 		}
 	}
 
@@ -5343,6 +5380,8 @@ export class ClientSession {
 			this.sessionsTimer = null;
 			if (this.disposed) return;
 			this.emitConversations();
+			// 新会话首条助手回复落盘 / 延迟落盘的分支首次写文件，都要避开旧的 3s 列表缓存。
+			this.invalidateSessionInfos();
 			void this.pushSessions();
 		}, 800);
 		// pushSessions no-ops unless the client opted in via list_sessions.
@@ -6293,7 +6332,6 @@ export class ClientSession {
 	 *  - findSessionOwner：别处是否已持有同一 session 文件（查重建第二个 writer 用）；
 	 *  - listProjectRunners：别处在同一 cwd 下正在跑的对话（同项目并行感知用）；
 	 *  - listExternalRunning：别处所有正在跑的对话（左栏「另一处正在运行」用）；
-	 *  - notifyExternalClients：向其他客户端广播一条 notice（并行打开时互相通告）；
 	 *  - onRunningChanged：本实例流式集合变化时触发，AgentService 借此让其他
 	 *    客户端重推 conversations（elsewhere 列表近实时）。 */
 	findSessionOwner: ((targetPath: string) => SessionOwnerInfo | null) | undefined = undefined;
@@ -6307,9 +6345,6 @@ export class ClientSession {
 	/** issue #145 同款接线：全局认领表（AgentService 级单例，attach 时由 AgentService 接线）。 */
 	getClaimStore: (() => ClaimStore) | undefined = undefined;
 	listExternalRunning: (() => ElsewhereRunning[]) | undefined = undefined;
-	notifyExternalClients:
-		| ((msg: { type: "notice"; level: "info" | "warning" | "error"; text: string; textEn?: string }) => void)
-		| undefined = undefined;
 	onRunningChanged: (() => void) | undefined = undefined;
 
 	async installPiAgent(): Promise<void> {
@@ -6412,6 +6447,11 @@ export class ClientSession {
 		setThinking: (level) => this.setThinking(level),
 		renameSession: async (name) => {
 			this.session.setSessionName(name);
+			writeTitleSourceMeta(
+				this.conv.session.sessionManager as unknown as Parameters<typeof writeTitleSourceMeta>[0],
+				"user",
+				name,
+			);
 			this.conv.title = name;
 			this.invalidateSessionInfos();
 			this.emitConversations();
@@ -6917,9 +6957,28 @@ export class ClientSession {
 	 *  reload）。支持按当前会话预设（preset）进行工具过滤。
 	 *  session.reload() 与新会话创建都会把 custom 工具加回活跃集，
 	 *  所以这两条路径之后都要重放本方法（见 reloadSession/创建处）。 */
+	/** 全局工具配置变更：同步应用到本连接的所有存活会话，各自按自身 Agent 预设过滤。 */
+	private applyToolGatingToAll(): void {
+		for (const conv of this.convs.values()) {
+			this.applyToolGating(conv.session, conv.agentPreset);
+		}
+	}
+
+	/** 另一窗口保存全局设置后：重读共享存储并重放本连接全部存活会话的门控/设置。 */
+	syncSettingsFromStore(): void {
+		try {
+			this.settingsSvc.reloadFromStore();
+			this.applyToolGatingToAll();
+			this.pushSettings();
+		} catch {
+			// best effort：同步失败不打断其它客户端
+		}
+	}
+
 	private applyToolGating(session: AgentSession, preset?: string): void {
 		const targetPreset =
 			preset ?? this.presetOfSession(session) ?? this.settingsSvc.current.defaultAgentPreset ?? "standard";
+		// 会话只按配置与预设门控，不做任何 LSP 探测（依赖检测只在工具设置页按需异步进行）。
 		applyAgentToolsGating(session, effectiveDisabledAgentTools(this.settingsSvc.current), targetPreset);
 		this.syncPluginTools(session, targetPreset);
 		// SDK 的 setActiveToolsByName 只改 agent.state.tools，不派发任何事件——门控后
@@ -7350,7 +7409,7 @@ export class ClientSession {
 		this.emitConversations();
 	}
 
-	/** issue #145：AgentService 代其他客户端向本客户端广播 notice（并行通告用）。 */
+	/** AgentService 向本客户端发送会话过户等通知。 */
 	sendNotice(msg: { type: "notice"; level: "info" | "warning" | "error"; text: string; textEn?: string }): void {
 		this.emit(msg);
 	}
@@ -7505,10 +7564,7 @@ export class ClientSession {
 					return;
 				}
 			}
-			// issue #145：同项目并行感知 —— 同一 cwd 下别处（或其他对话）正在跑时，
-			// 允许并行（可以同时改不同部分），但用户与 AI 都必须知道。只在新一轮启动时
-			// 通告一次（steer/排队等流式中发送不重复打扰）。
-			// parallelReminderEnabled=false 时整段跳过（不发 notice、不注 AI、不通知对端）。
+			// 同项目的不同会话可以并行。只在新一轮给 AI 提供冲突信息，不向任一窗口发送并行通知。
 			if (!conv.isSubagent && !s.isStreaming && this.settingsSvc.current.parallelReminderEnabled !== false) {
 				// 认领心跳：本对话发 prompt = 还活着，自己名下的认领续期（同步内存操作）。
 				try {
@@ -7545,7 +7601,7 @@ export class ClientSession {
 				// 「外部运行的文件触碰未知」，不编造。
 				// 每条 ≤60 字符（以前整串 slice(0, 600)，经常从半截路径处拦腰截断）。
 				const capItem = (st: string): string => (st.length <= 60 ? st : `${st.slice(0, 59)}…`);
-				const noticeTitles = [
+				const runnerTitles = [
 					...localRunners.map((r) => r.label),
 					...externalRunners.map((r) => `另一处「${r.title}」`),
 				].map(capItem);
@@ -7553,19 +7609,9 @@ export class ClientSession {
 					...localRunners.map((r) => `${r.label}·${r.touches.length} files`),
 					...externalRunners.map((r) => `另一处「${r.title}」·touches unknown`),
 				].map(capItem);
-				if (noticeTitles.length > 0) {
-					const shown = noticeTitles.slice(0, 3).join("、");
-					const more = noticeTitles.length > 3 ? `等 ${noticeTitles.length} 处` : "";
-					this.emit({
-						type: "notice",
-						level: "info",
-						text: `同项目并行提醒：${shown}${more}正在同一项目运行。你可以继续（适合改不同文件），改动同一文件前请先确认；拿不准就等它跑完。`,
-						textEn: `Parallel-work notice: ${shown}${more ? " and more" : ""} running in the same project. You may continue (fine for different files); confirm before touching the same files, or wait for it to finish when unsure.`,
-					});
-					// 给 AI 的上下文：交集由服务端算好写明“⚠ 双方都动过 X”，AI 不用自己
-					// 算；拿不准就 ask_user_question 让用户选（并行 / 等它跑完 / 只读围观）。
-					// display:false —— 用户界面只看上面的 notice。分两档：无交集只给一行
-					// （省 token），有交集才展开细节。
+				if (runnerTitles.length > 0) {
+					const shown = runnerTitles.slice(0, 3).join("、");
+					const more = runnerTitles.length > 3 ? `等 ${runnerTitles.length} 处` : "";
 					const mine = extractTouches(this.convTranscript(conv));
 					// 认领升级（advisory，但比触碰更强：这是对方的事前意图）：
 					// 我动过 + 对方认领 → 最强信号单独点名；其他认领只给一行汇总。
@@ -7663,15 +7709,6 @@ export class ClientSession {
 						);
 					} catch {
 						// best effort —— 注入失败不影响发送本身
-					}
-					// 让对端也知道：有人在同项目开了并行工作（只通知其他客户端，不打扰自己）。
-					if (externalRunners.length > 0) {
-						this.notifyExternalClients?.({
-							type: "notice",
-							level: "info",
-							text: `同项目并行提醒：另一处在「${conv.cwd}」开始了对话（「${conv.title}」），可能与你正在跑的任务并行改动同一项目。`,
-							textEn: `Parallel-work notice: another window started a conversation ("${conv.title}") in "${conv.cwd}", possibly editing the same project in parallel with your running task.`,
-						});
 					}
 				}
 			}
@@ -8548,31 +8585,39 @@ export class ClientSession {
 	 */
 	private repairTranscriptFileBeforeOpen(filePath: string): SessionFileRepair | null {
 		let repair: SessionFileRepair | null = null;
+		let scan: { raw: string; entries: unknown[]; lastId: string | null } | undefined;
 		try {
-			repair = repairSessionFile(filePath);
+			const scanned = repairSessionFileWithScan(filePath);
+			repair = scanned.repair;
+			scan = scanned.healthy;
 		} catch {
 			return null;
 		}
-		if (!repair?.changed) {
-			// #280：压缩链健康时仍要查悬空 toolCall（崩溃/强制重置残留）。
-			let healed = 0;
-			try {
-				const n = healDanglingToolCallFile(filePath);
-				if (n > 0) healed = n;
-			} catch {
-				// best-effort
-			}
-			if (healed <= 0) return null;
-			this.emit({
-				type: "notice",
-				level: "warning",
-				text: `该对话上次运行残留 ${healed} 个无结果的工具调用，已自动填入合成结果。如任务未完成请重新执行该工具。`,
-				textEn: `${healed} tool call(s) without results from the last run were filled with synthetic results. Re-run the tool if the task is incomplete.`,
-			});
-			return null;
+		if (repair?.changed) {
+			// 坏转录已改写文件：沿用现有提示分支，禁止基于旧解析记录再追加尾部结果。
+			for (const n of this.transcriptRepairNotices(repair)) this.emit(n);
+			return repair;
 		}
-		for (const n of this.transcriptRepairNotices(repair)) this.emit(n);
-		return repair;
+		// #280：压缩链健康时仍要查悬空 toolCall（崩溃/强制重置残留）。
+		// 优先复用同一轮解析出的记录，避免为尾部检查再读一遍整份长转录；
+		// 读失败/写失败没有可用扫描结果时回退到原有独立读取路径。
+		let healed = 0;
+		try {
+			const n = scan
+				? healDanglingToolCallsFromScan(filePath, scan.raw, scan.entries, scan.lastId)
+				: healDanglingToolCallFile(filePath);
+			if (n > 0) healed = n;
+		} catch {
+			// best-effort
+		}
+		if (healed <= 0) return null;
+		this.emit({
+			type: "notice",
+			level: "warning",
+			text: `该对话上次运行残留 ${healed} 个无结果的工具调用，已自动填入合成结果。如任务未完成请重新执行该工具。`,
+			textEn: `${healed} tool call(s) without results from the last run were filled with synthetic results. Re-run the tool if the task is incomplete.`,
+		});
+		return null;
 	}
 
 	/**
@@ -9088,22 +9133,11 @@ export class ClientSession {
 	}
 
 	private listSessions(infos: SessionInfo[], archives: Set<string>, pins: Map<string, number>): SessionSummary[] {
-		// 隐藏「被 fork 掉的父会话」，历史列表只保留每条 fork 链最新的链尾会话
-		// （全文搜索 searchSessions 保留全部会话，不受此影响）。
-		const normSessionPath = (p: string) => String(p).replace(/\\/g, "/").replace(/\/$/, "").toLowerCase();
-		const forkedParentPaths = new Set<string>();
-		for (const info of infos) {
-			if (typeof info.parentSessionPath === "string" && info.parentSessionPath) {
-				forkedParentPaths.add(normSessionPath(info.parentSessionPath));
-			}
-		}
-		// 搜索可能打开分支父会话或最近 200 条之外的会话，仍遵守归档过滤。
+		// 分支的父会话与子会话都是独立可访问的会话，不再按 parentSessionPath 隐藏父会话；
+		// parentSessionPath / forkFrom 元数据仍保留，供未来展示分支关系。
 		const current = this.convs?.get(this.activeId)?.session?.sessionFile;
-		const leaves = forkedParentPaths.size
-			? infos.filter((s) => s.path === current || !forkedParentPaths.has(normSessionPath(s.path)))
-			: infos;
 		const sessions = new Map<string, SessionSummary>();
-		for (const s of leaves.length ? leaves : infos) {
+		for (const s of infos) {
 			const path = resolve(s.path);
 			if (!archives.has(path)) sessions.set(s.path, { ...sessionSummary(s), pinned: pins.has(path) });
 		}
@@ -9352,6 +9386,8 @@ export class ClientSession {
 			}
 			const mgr = SessionManager.open(abs);
 			mgr.appendSessionInfo(trimmed);
+			// 历史会话的手动重命名同样打上手动标记（防止续聊后被 AI 覆盖）。
+			writeTitleSourceMeta(mgr as unknown as Parameters<typeof writeTitleSourceMeta>[0], "user", trimmed);
 			this.setConversationTitleForFile(abs, trimmed);
 			this.invalidateSessionInfos();
 			await Promise.all([this.refreshSessions(), this.refreshPinnedSessions()]);
@@ -9366,13 +9402,42 @@ export class ClientSession {
 	}
 
 	/** Rename a live conversation by id: retitle in memory AND persist a
-	 *  session_info entry to its transcript so History matches immediately. */
-	async renameConversation(id: string, name: string): Promise<void> {
+	 *  session_info entry to its transcript so History matches immediately.
+	 *  source = "ai"（内联 conv:rename 标记）：受服务端保护 —— 仅 titleSource=ai、
+	 *  仅首次回复、每个会话最多一次、已有手动/历史名称一律不覆盖；
+	 *  source = "user"（设置/左栏/斜杠命令）：始终允许，并打上手动命名标记。 */
+	async renameConversation(id: string, name: string, source: "user" | "ai" = "user"): Promise<void> {
 		try {
 			const trimmed = (name ?? "").trim();
 			if (!trimmed) return;
 			const conv = this.convs.get(id);
 			if (!conv) return;
+			const mgr = (conv.session as unknown as { sessionManager?: SessionManager }).sessionManager;
+			if (source === "ai") {
+				let assistantCount = 0;
+				try {
+					assistantCount = conv.session.state.messages.filter((m) => m.role === "assistant").length;
+				} catch {
+					return;
+				}
+				let existingName = "";
+				try {
+					existingName = String(mgr?.getSessionName?.() ?? "").trim();
+				} catch {
+					existingName = "";
+				}
+				if (!existingName)
+					existingName = String((conv.session as unknown as { sessionName?: string }).sessionName ?? "").trim();
+				if (
+					!canAiAutoRename({
+						titleSource: this.settingsSvc.current.titleSource,
+						assistantCount,
+						meta: readTitleSourceMeta(mgr as Parameters<typeof readTitleSourceMeta>[0]),
+						existingName,
+					})
+				)
+					return;
+			}
 			conv.title = trimmed;
 			try {
 				const file = conv.session.sessionFile;
@@ -9380,6 +9445,12 @@ export class ClientSession {
 			} catch {
 				// in-memory title still updated; transcript write is best-effort
 			}
+			try {
+				(conv.session as unknown as { setSessionName?: (n: string) => void }).setSessionName?.(trimmed);
+			} catch {
+				// best-effort
+			}
+			writeTitleSourceMeta(mgr, source, trimmed);
 			this.emitConversations();
 			this.invalidateSessionInfos();
 			await Promise.all([this.refreshSessions(), this.refreshPinnedSessions()]);
@@ -10171,19 +10242,12 @@ export class ClientSession {
 			let forkedManager: SessionManager;
 			if (isPersisted) {
 				const sessionDir = targetConv.session.sessionManager.getSessionDir();
-				let forkedSessionPath: string | undefined;
-				if (!targetLeafId) {
-					const sm = SessionManager.create(targetConv.cwd, sessionDir);
-					sm.newSession({ parentSession: currentSessionFile });
-					forkedSessionPath = sm.getSessionFile();
-				} else {
-					const sm = SessionManager.open(currentSessionFile, sessionDir);
-					forkedSessionPath = sm.createBranchedSession(targetLeafId);
-				}
-				if (!forkedSessionPath) {
-					throw new Error("Failed to create forked session file");
-				}
-				forkedManager = SessionManager.open(forkedSessionPath, sessionDir);
+				forkedManager = createPersistedForkedSessionManager(
+					targetConv.cwd,
+					sessionDir,
+					currentSessionFile,
+					targetLeafId,
+				);
 			} else {
 				forkedManager = SessionManager.create(targetConv.cwd);
 				if (targetLeafId) {
@@ -10248,6 +10312,12 @@ export class ClientSession {
 					// keep default
 				}
 			}
+
+			// 新分支可能刚落盘（或尚未落盘，等首条助手回复）：清缓存并刷新列表，
+			// 同时立刻推送 conversations 让当前分支在左栏/标签栏可见。
+			this.invalidateSessionInfos();
+			this.emitConversations();
+			void this.pushSessions();
 
 			this.emit({
 				type: "notice",
@@ -11705,22 +11775,6 @@ export class AgentService {
 		}
 	}
 
-	/** issue #145：向除请求方外的所有客户端发一条 notice（并行通告用）。 */
-	notifyClientsExcept(
-		excludeClientId: string,
-		msg: { type: "notice"; level: "info" | "warning" | "error"; text: string; textEn?: string },
-	): void {
-		for (const [clientId, cs] of this.clients) {
-			if (clientId === excludeClientId) continue;
-			try {
-				// 经 ClientSession.emit 才能进该客户端的 sink 组播；用公开发送面。
-				cs.sendNotice(msg);
-			} catch {
-				// 单客户端坏了不影响其他
-			}
-		}
-	}
-
 	/** Aggregate across every client session: conversations with in-flight runs. */
 	activeConversations(): number {
 		let n = 0;
@@ -12007,14 +12061,20 @@ export class AgentService {
 	 * 前就按新 id 重接，否则 self-exclusion 失效：把自己当成“另一处”（elsewhere
 	 * 误报 + prompt/switch 自拦）。尾部会再调一次，幂等。
 	 */
+	private syncSettingsToOtherClients(source: ClientSession): void {
+		for (const cs of this.clients.values()) {
+			if (cs !== source) cs.syncSettingsFromStore();
+		}
+	}
+
 	private wireClient(cs: ClientSession, clientId: string): void {
+		cs.onClientSettingsChanged = () => this.syncSettingsToOtherClients(cs);
 		cs.findSessionOwner = (targetPath) => this.findSessionOwner(targetPath, clientId);
 		cs.hasStreamingElsewhere = () => this.hasStreamingElsewhere(clientId);
 		cs.listProjectRunners = (cwd) => this.listProjectRunners(cwd, clientId);
 		cs.getClaimStore = () => this.claimStore;
 		cs.findConversationHome = (sdkSession) => this.findConversationHome(sdkSession);
 		cs.listExternalRunning = () => this.listExternalRunning(clientId);
-		cs.notifyExternalClients = (msg) => this.notifyClientsExcept(clientId, msg);
 		cs.onRunningChanged = () => this.pokeExternalRunning(clientId);
 		cs.steerConversationElsewhere = (id, text) => this.steerElsewhere(clientId, id, text);
 		cs.schedulerStore = this.schedulerStore;
@@ -12360,6 +12420,26 @@ export class AgentService {
 			}
 		}
 		return null;
+	}
+
+	/** 插件扩展点（host.getConversationMessage）：按 clientId + conversationId + messageId
+	 *  精确读取消息；缺少 / 未知 clientId 直接返回 null，绝不回退到最近活跃会话。 */
+	getConversationMessageForPlugins(
+		conversationId: string,
+		messageId: string,
+		clientId?: string,
+	): PluginConversationMessage | null {
+		const client = String(clientId ?? "").trim();
+		const conv = String(conversationId ?? "").trim();
+		const msg = String(messageId ?? "").trim();
+		if (!client || !conv || !msg) return null;
+		const cs = this.clients.get(client);
+		if (!cs) return null;
+		try {
+			return cs.getConversationMessageForPlugins(conv, msg);
+		} catch {
+			return null;
+		}
 	}
 
 	/** 插件扩展点（host.getConversationBinding）：跨客户端解析会话/项目绑定。 */

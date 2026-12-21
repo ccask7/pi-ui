@@ -138,6 +138,116 @@ describe("记忆视图挂载（V3）", () => {
 		expect(host.textContent).toContain("保存到记忆");
 	});
 
+	it("memory:save 按 clientId+conversationId+messageId 精确读取，失败不打开空白窗口", async () => {
+		const handlers = new Map<
+			string,
+			(
+				itemId: string,
+				value?: string,
+				target?: { id: string; kind?: string; label?: string; conversationId?: string },
+			) => unknown
+		>();
+		(window as unknown as { __piWebUiHost?: unknown }).__piWebUiHost = {
+			onUiAction: (name: string, handler: typeof handlers extends Map<string, infer H> ? H : never) => {
+				handlers.set(name, handler);
+				return () => {};
+			},
+		};
+		sessionStorage.setItem("pi-web-client-id", "client-a");
+		const calls: Array<{ url: string; headers: Record<string, string> }> = [];
+		vi.resetModules();
+		globalThis.fetch = vi.fn(async (input: unknown, init?: RequestInit) => {
+			const url = String(input);
+			const headers = (init?.headers ?? {}) as Record<string, string>;
+			calls.push({ url, headers });
+			if (!url.includes("/message")) return { ok: true, json: async () => storePayload() };
+			const u = new URL(url, "http://localhost");
+			const conv = u.searchParams.get("conversationId") ?? "";
+			const id = u.searchParams.get("messageId") ?? "";
+			const map: Record<
+				string,
+				{ ok: boolean; conversationId: string; messageId: string; role: string; text: string }
+			> = {
+				"convA|mA": { ok: true, conversationId: "convA", messageId: "mA", role: "user", text: "A 整条正文" },
+				"convA|mB": { ok: true, conversationId: "convA", messageId: "mB", role: "user", text: "B 整条正文" },
+				"convB|mA": { ok: true, conversationId: "convB", messageId: "mA", role: "user", text: "B 会话同 ID 消息" },
+			};
+			return {
+				ok: true,
+				json: async () =>
+					map[`${conv}|${id}`] ?? { ok: false, text: "找不到该消息（可能仍在生成、已切换对话或已删除）。" },
+			};
+		}) as unknown as typeof fetch;
+		document.body.insertAdjacentHTML(
+			"beforeend",
+			'<div data-msg-id="mA">A 文本</div><div data-msg-id="mB">B 文本</div>',
+		);
+		const clearUi = () => document.querySelectorAll(".mem-overlay, .mem-toast").forEach((el) => el.remove());
+		try {
+			await import("../../plugins/memory/client/entry.mjs");
+			const save = handlers.get("memory:save")!;
+			expect(save).toBeTypeOf("function");
+			const nodeA = document.querySelector('[data-msg-id="mA"]')!.firstChild!;
+			const contentValue = () =>
+				document.querySelector<HTMLTextAreaElement>(
+					".mem-overlay textarea[data-f='content'], .mem-overlay [data-f='content']",
+				)?.value ?? "";
+
+			vi.spyOn(window, "getSelection").mockReturnValue({
+				toString: () => "",
+				anchorNode: null,
+				focusNode: null,
+			} as unknown as Selection);
+			await save("save-message", undefined, { id: "mA", kind: "message", label: "A", conversationId: "convA" });
+			expect(contentValue()).toBe("A 整条正文");
+			expect(calls.at(-1)?.url).toContain("conversationId=convA");
+			expect(calls.at(-1)?.url).toContain("messageId=mA");
+			expect(calls.at(-1)?.headers["x-pi-client-id"]).toBe("client-a");
+			clearUi();
+
+			// 同 messageId 在另一会话有不同正文：必须按 conversationId 精确取。
+			await save("save-message", undefined, { id: "mA", kind: "message", label: "A", conversationId: "convB" });
+			expect(contentValue()).toBe("B 会话同 ID 消息");
+			clearUi();
+
+			vi.spyOn(window, "getSelection").mockReturnValue({
+				toString: () => "A 文本",
+				anchorNode: nodeA,
+				focusNode: nodeA,
+			} as unknown as Selection);
+			await save("save-message", undefined, { id: "mA", kind: "message", label: "A", conversationId: "convA" });
+			expect(contentValue()).toBe("A 文本");
+			clearUi();
+
+			// 选中 A 的消息文本却点击 B 的保存动作：不采用 A 的选区，回落到 B 的整条消息。
+			await save("save-message", undefined, { id: "mB", kind: "message", label: "B", conversationId: "convA" });
+			expect(contentValue()).toBe("B 整条正文");
+			clearUi();
+
+			// 缺少 conversationId：不猜测全局活跃会话，不打开空白保存窗口。
+			await save("save-message", undefined, { id: "mA", kind: "message", label: "A" });
+			expect(document.querySelector(".mem-overlay")).toBeNull();
+			expect(document.querySelector(".mem-toast")?.textContent).toContain("缺少消息所属对话");
+			clearUi();
+
+			// 正在生成的消息取不到：提示失败，不打开空白保存窗口。
+			await save("save-message", undefined, {
+				id: "stream-1",
+				kind: "message",
+				label: "生成中",
+				conversationId: "convA",
+			});
+			expect(document.querySelector(".mem-overlay")).toBeNull();
+			expect(document.querySelector(".mem-toast")?.textContent).toContain("仍在生成");
+			clearUi();
+		} finally {
+			clearUi();
+			document.querySelectorAll("[data-msg-id]").forEach((el) => el.remove());
+			sessionStorage.removeItem("pi-web-client-id");
+			delete (window as unknown as { __piWebUiHost?: unknown }).__piWebUiHost;
+		}
+	});
+
 	it("待处理、继续工作、查历史、更多与设置入口都能切换", async () => {
 		const host = await mountView();
 		for (const [tab, text] of [

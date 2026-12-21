@@ -25,6 +25,11 @@ function makeHost(dir, settings = {}) {
 			.toLowerCase();
 	let activeConv = "c1";
 	const clientActive = new Map();
+	const clientConvs = new Map();
+	const messages = new Map();
+	const messageKey = (clientId, conversationId, messageId) => `${clientId}:${conversationId}:${messageId}`;
+	const setMessage = (clientId, conversationId, msg) =>
+		messages.set(messageKey(String(clientId), String(conversationId), String(msg.id)), msg);
 	const setConv = (id, meta) =>
 		convMeta.set(id, {
 			cwd: "D:/proj/A",
@@ -100,6 +105,15 @@ function makeHost(dir, settings = {}) {
 				sessionFile: meta.sessionFile,
 			};
 		},
+		getConversationMessage: (conversationId, messageId, clientId) => {
+			const cid = String(clientId ?? "").trim();
+			const conv = String(conversationId ?? "").trim();
+			const mid = String(messageId ?? "").trim();
+			if (!cid || !conv || !mid) return null;
+			if (!clientConvs.get(cid)?.has(conv)) return null;
+			const msg = messages.get(messageKey(cid, conv, mid));
+			return msg ? { conversationId: conv, messageId: mid, role: msg.role, text: msg.text } : null;
+		},
 		conversations: {
 			list: () => [],
 			get: () => null,
@@ -127,7 +141,13 @@ function makeHost(dir, settings = {}) {
 		setConv,
 		setActive: (id) => (activeConv = id),
 		getActive: () => activeConv,
-		setClientActive: (cid, convId) => clientActive.set(String(cid), String(convId)),
+		setClientActive: (cid, convId) => {
+			clientActive.set(String(cid), String(convId));
+			let set = clientConvs.get(String(cid));
+			if (!set) clientConvs.set(String(cid), (set = new Set()));
+			set.add(String(convId));
+		},
+		setMessage,
 		setHistory: (h) => (historyHits = h),
 		historyCalls,
 		exports,
@@ -727,6 +747,78 @@ describe("第三轮审查修复", () => {
 		assert.equal(res.hits.some((h) => h.messageId === "m-notime"), false);
 		assert.equal(res.hits.some((h) => h.messageId === "m-before"), true, "关闭前历史仍可追溯");
 		for (const { body } of readAllPluginText(p.dir)) assert.equal(body.includes("关闭期间的临时讨论"), false);
+	});
+
+	it("保存记忆按 clientId+conversationId+messageId 精确取消息，不回落全局活跃会话", async () => {
+		const p = await open();
+		p.setConv("c1", { cwd: "D:/proj/A" });
+		p.setConv("c2", { cwd: "D:/proj/A" });
+		p.setConv("c3", { cwd: "D:/proj/A" });
+		p.setConv("tmp", { cwd: "D:/proj/A", temporary: true });
+		p.setClientActive("winA", "c1");
+		p.setClientActive("winA", "c3");
+		p.setClientActive("winB", "c2");
+		p.setActive("c2"); // 全局最近活跃会话 ≠ 目标来源
+		p.setMessage("winA", "c1", { id: "m1", role: "user", text: "winA/c1 的消息" });
+		p.setMessage("winA", "c3", { id: "m1", role: "user", text: "winA/c3 同名消息" });
+		p.setMessage("winB", "c2", { id: "m1", role: "user", text: "winB/c2 同名消息" });
+		p.setMessage("winA", "tmp", { id: "m1", role: "user", text: "临时对话消息" });
+		const getMessage = (clientId, query) =>
+			new Promise((resolve) => {
+				p.routes.get("GET /message")(
+					{ headers: { "x-pi-client-id": clientId }, query },
+					{ json: (d) => resolve(d) },
+				);
+			});
+
+		const a1 = await getMessage("winA", { conversationId: "c1", messageId: "m1" });
+		assert.equal(a1.ok, true);
+		assert.equal(a1.text, "winA/c1 的消息");
+		assert.equal(a1.conversationId, "c1");
+		const a3 = await getMessage("winA", { conversationId: "c3", messageId: "m1" });
+		assert.equal(a3.text, "winA/c3 同名消息", "同一客户端多会话按 conversationId 隔离");
+		const b2 = await getMessage("winB", { conversationId: "c2", messageId: "m1" });
+		assert.equal(b2.text, "winB/c2 同名消息", "不同客户端同 messageId 不串数据");
+		const cross = await getMessage("winB", { conversationId: "c1", messageId: "m1" });
+		assert.equal(cross.ok, false, "客户端不得读取其他客户端会话的消息");
+		const noConv = await getMessage("winA", { messageId: "m1" });
+		assert.equal(noConv.ok, false, "缺少 conversationId 不得回退全局活跃会话");
+		const noClient = await new Promise((resolve) => {
+			p.routes.get("GET /message")(
+				{ query: { conversationId: "c1", messageId: "m1" } },
+				{ json: (d) => resolve(d) },
+			);
+		});
+		assert.equal(noClient.ok, false, "缺少 clientId 不得猜测来源");
+		const streaming = await getMessage("winA", { conversationId: "c1", messageId: "stream-1" });
+		assert.equal(streaming.ok, false, "正在生成的消息找不到时不得改用其他会话");
+		assert.match(streaming.text, /生成/);
+		const temp = await getMessage("winA", { conversationId: "tmp", messageId: "m1" });
+		assert.equal(temp.ok, false);
+		assert.match(temp.text, /临时对话/);
+
+		const saved = await new Promise((resolve) => {
+			p.routes.get("POST /op")(
+				{
+					headers: { "x-pi-client-id": "winA" },
+					body: {
+						op: "save",
+						content: "精确来源记录 SOURCE_ISO_1",
+						type: "fact",
+						conversationId: "c3",
+						source: { conversationId: "c3", messageId: "m1", quote: "选中的原文" },
+					},
+				},
+				{ json: resolve },
+			);
+		});
+		assert.equal(saved.ok, true);
+		let store = null;
+		p.routes.get("GET /store")({ headers: { "x-pi-client-id": "winA" } }, { json: (d) => (store = d) });
+		const rec = store.records.find((r) => /SOURCE_ISO_1/.test(r.content));
+		assert.ok(rec);
+		assert.equal(rec.source.conversationId, "c3");
+		assert.equal(rec.source.messageId, "m1");
 	});
 
 	it("多客户端身份：/store 与 /op 按请求的 clientId 解析各自项目，未知 clientId 不回退他人", async () => {

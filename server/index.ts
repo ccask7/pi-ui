@@ -30,6 +30,7 @@ import { WebSocket, WebSocketServer } from "ws";
 import { VERSION, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { sdkCopies, sdkOriginNote } from "./sdk-origin.js";
 import { PROTOCOL_VERSION } from "./protocol-version.js";
+import { checkLspAvailability } from "./lsp-tool.js";
 import { AgentService, workspacePath, QuiesceRejectedError } from "./agent-service.js";
 import { WS_MAX_PAYLOAD_BYTES, isAbsoluteWirePath, wireToAbs } from "./files-service.js";
 import { registerFileTransferRoutes } from "./file-transfer-routes.js";
@@ -1190,6 +1191,12 @@ export interface EngineService {
 	onConversationChanged?: (() => void) | undefined;
 	/** 当前打开对话的快照（pi 引擎；dsh 引擎无此方法，插件回退空态）。 */
 	readConversationForPlugins?: (() => PluginConversationSnapshot | null) | undefined;
+	/** 按 clientId + conversationId + messageId 精确读取消息（仅标准 pi 引擎）。 */
+	getConversationMessageForPlugins?: (
+		conversationId: string,
+		messageId: string,
+		clientId?: string,
+	) => import("./plugins.js").PluginConversationMessage | null;
 	/** 插件无头调用 agent（pi 引擎；dsh 引擎暂无，host.chat 明确拒绝）。 */
 	chatFromPlugin?:
 		((pluginId: string, req: PluginChatRequest) => Promise<{ conversationId: string; clientId: string }>) | undefined;
@@ -1593,6 +1600,10 @@ service.onConversationChanged = () => pluginMgr.emitConversationChanged();
 // 插件扩展点：当前打开对话的快照（轨迹视图直接显示打开对话的时间线；
 // dsh 引擎无此方法时回退 null，插件显示空态）。
 pluginMgr.conversationProvider = () => service.readConversationForPlugins?.() ?? null;
+pluginMgr.conversationMessageProvider = (conversationId, messageId, clientId) =>
+	service instanceof AgentService
+		? service.getConversationMessageForPlugins(conversationId, messageId, clientId)
+		: null;
 // 插件扩展点：无头调用 agent（微信通道等经 host.chat 投递外部消息，无浏览器也能跑）。
 pluginMgr.chatProvider = (pluginId, req) =>
 	service.chatFromPlugin?.(pluginId, req) ?? Promise.reject(new Error("当前引擎不支持无头调用（仅标准 pi 引擎）"));
@@ -2297,6 +2308,17 @@ wss.on("connection", (ws) => {
 			case "get_settings":
 				cs.pushSettings();
 				break;
+			case "check_lsp_availability": {
+				// 工具设置页按需异步检查：cwd 固定取请求连接当前授权目录，不接收客户端传入的路径/命令。
+				// 仅向请求连接回送状态（不含可执行文件路径、PATH 或异常信息），期间不广播设置/刷新快照。
+				const reqId = typeof msg.reqId === "number" && Number.isFinite(msg.reqId) ? msg.reqId : 0;
+				const cwd = typeof cs.cwd === "string" ? cs.cwd : "";
+				void checkLspAvailability(cwd).then((status) => {
+					if (closed) return;
+					send({ type: "lsp_availability", reqId, cwd, status });
+				});
+				break;
+			}
 			case "set_settings":
 				// SAFETY: Both dispatch engines validate the explicitly enumerated settings fields below.
 				void (cs as unknown as { setSettings: (p: Record<string, unknown>) => Promise<void> }).setSettings({
@@ -2315,6 +2337,7 @@ wss.on("connection", (ws) => {
 					terminalBashMaxForegroundMs: (msg as { terminalBashMaxForegroundMs?: number }).terminalBashMaxForegroundMs,
 					toolWatchdogTimeoutMs: (msg as { toolWatchdogTimeoutMs?: number }).toolWatchdogTimeoutMs,
 					readDirEnabled: (msg as { readDirEnabled?: boolean }).readDirEnabled,
+					titleSource: (msg as { titleSource?: "first" | "ai" }).titleSource,
 					toolApprovalEnabled: (msg as { toolApprovalEnabled?: boolean }).toolApprovalEnabled,
 					editSoftEnabled: (msg as { editSoftEnabled?: boolean }).editSoftEnabled,
 					questionnaireEnabled: (msg as { questionnaireEnabled?: boolean }).questionnaireEnabled,

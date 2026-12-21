@@ -60,7 +60,7 @@ ccui/
 │   ├── settings-service.ts     # 设置面板状态机
 │   ├── goal-service.ts         # 目标/审查循环/调研向导
 │   ├── i18n.ts                 # 服务端语言协商 + 翻译表注册（resolveServerLang/pick/bilingual/getServerBlock；v2 见下）
-│   ├── tool-manager.ts         # ★ Agent 工具统一开关：AGENT_TOOL_CATALOG（终端 7＋子代理 8＋其他 17：edit_soft/delegate_task/ask_user_question/todo_list/browser_page/conversation_read/skill/schedule_task/schedule_list/schedule_cancel/present_files/claim_files/plan_update/compact_context/patch/lsp/eval；合计 32）＋ tool_manage 出入口（setAgentToolEnabled/applyAgentToolsGating），持久化只有 disabledAgentTools，遗留三开关双向同步
+│   ├── tool-manager.ts         # ★ Agent 工具统一开关：AGENT_TOOL_CATALOG（终端 7＋子代理 8＋其他 16：edit_soft/delegate_task/ask_user_question/todo_list/browser_page/conversation_read/schedule_task/schedule_list/schedule_cancel/present_files/claim_files/plan_update/compact_context/patch/lsp/eval；合计 31）＋ tool_manage 出入口（setAgentToolEnabled/applyAgentToolsGating），持久化只有 disabledAgentTools，遗留三开关双向同步
 │   ├── approval-rules.ts       # ★ 审批规则库与匹配引擎（ApprovalRulesStore：<dataDir>/approval-rules.json，多工具/多字段/多模式规则；ask/deny/allow 三种动作；纯函数评估）
 │   ├── compact-context-tool.ts # ★ 主动压缩上下文工具（compact_context）：AI 主动根据当前任务精简上下文，自主控制保留范围并在回合后生效
 │   ├── edit-soft-tool.ts       # 独立宽松编辑工具 edit_soft（行核心匹配，忽略缩进差异；开关走统一工具 tab）
@@ -295,7 +295,7 @@ git tag vX.Y.Z && git push origin main --tags   # tag 带 v 前缀，数字与 p
 
 - **toolResult 的 `details` 现在会下发浏览器**（`server/serialize.ts`，JSON ≤64KB 才带、超限**整丢**；随会话文件持久化，重放后还在）：`present_files` 的卡片数据、`ask_user_question` 的答案、`todo_list` 都走它，前端不必为了一点元数据再打一次 HTTP。两个坑：**新增自定义工具时别把大块内容塞进 details**（bash 的 details 里带整份 output，小输出会因此翻倍进快照；工具作者要自己封顶，见 `present-files-tool.ts` 的摘录预算）；**前端要有「拿不到 details 也能渲染」的兑底**（present_files 卡片就是「工具参数解析 + 可选 details 增强」，见 `web/src/present-items.ts`）。
 
-- **新增可开关的 Agent 工具要动两处**：① `server/tool-manager.ts` 的 `AGENT_TOOL_CATALOG` 加一项（开关的唯一事实源；「其他」组同时给 `descKey`/`offHintKey` 文案 key，顺序即设置页渲染顺序；`todo_list` 例外固定 markers 分区）② `server/agent-service.ts` 的 customTools 注册＋ `tests/unit/tool-registration.test.ts` 的 FACTORY_TOOLS 给工厂登记产出（逼着当场决定入目录还是内核）。设置页「其他」组按目录循环渲染（`OTHER_AGENT_TOOLS`），不再手写行。历史教训：`skill` 与 `present_files` 都曾只有目录、设置里找不到开关；`claim_files` 更惨——连目录都没进。两道静态守卫：注册→目录（tool-registration，含 bash/read 永不入目录）＋目录→设置行（settings-tool-rows），否则静态守卫会报错。工具名字符串只在 tool-manager 定义，工具模块 import＋re-export（present-files/skill/conversation_read/claim_files/delegate_task 模式）。
+- **新增可开关的 Agent 工具要动两处**：① `server/tool-manager.ts` 的 `AGENT_TOOL_CATALOG` 加一项（开关的唯一事实源；「其他」组同时给 `descKey`/`offHintKey` 文案 key，顺序即设置页渲染顺序；`todo_list` 例外固定 markers 分区）② `server/agent-service.ts` 的 customTools 注册＋ `tests/unit/tool-registration.test.ts` 的 FACTORY_TOOLS 给工厂登记产出（逼着当场决定入目录还是内核）。设置页「其他」组按目录循环渲染（`OTHER_AGENT_TOOLS`），不再手写行。历史教训：`skill` 与 `present_files` 都曾只有目录、设置里找不到开关；`claim_files` 更惨——连目录都没进。两道静态守卫：注册→目录（tool-registration，含 bash/read 永不入目录）＋目录→设置行（settings-tool-rows），否则静态守卫会报错。工具名字符串只在 tool-manager 定义，工具模块 import＋re-export（present-files/conversation_read/claim_files/delegate_task 模式）。
 - **nginx 子路径部署（页面在 /pi/ 下）插件/WS/API 加载失败** → 大概率是新增的请求路径没走 `appUrl()`（见关键约定），请求落在网站根绕过了 `location /pi/` 的剥离转发；排查时先看浏览器 Network 的请求带没带 `/pi` 前缀。
 - **快照 60ms 节流**：调试时 `get_state` 可立即推一次（`cs.flushSnapshot()`）。
 - **snapshot 发送背压**：`send()` 在序列化之前检查 `ws.bufferedAmount`，超过阈值时丢弃 snapshot（全量幂等且稍后必有更新）；丢弃时安排 250ms 重试 timer。

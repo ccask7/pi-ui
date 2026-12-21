@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import {
 	FiArchive,
 	FiBox,
@@ -80,25 +80,13 @@ import { saveWindowOpacity, saveWindowTransparent, useWindowOpacity, useWindowTr
 import { useT, useI18n } from "../i18n";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { buildUiSlots, withPluginViewItems, type UiSlotEntry } from "../ui-slots";
-import { appSend, useAppGlobals } from "../app-globals";
+import { appSend, useAppField, useAppGlobals } from "../app-globals";
 import { countPluginPhases, pluginPhase, type PluginPhase } from "../plugin-phase";
 import { QUICK_PHRASE_DEFAULTS } from "../quick-phrases";
 import { DEFAULT_PROMPT_TEMPLATE, PROMPT_TOKENS, isReadonlyPromptSource } from "../../../server/prompt-composer.js";
-import {
-	AGENT_TOOL_CATALOG,
-	filterToolsByPreset,
-	presetShowsSkillCatalog,
-	MARKERS_LIST_TOOL_NAME,
-	SUBAGENT_TOOL_NAMES,
-	TERMINAL_TOOL_NAMES,
-} from "../../../server/tool-manager.js";
-
-/**
- * 设置页「其他」组开关行的渲染口径：目录即页面。目录里加一行，页面自动多一行
- * （文案走目录项的 descKey/offHintKey）；不再手写 ToggleRow。唯一例外是 todo_list，
- * 它的行固定在上面的 markers 分区（单测 settings-tool-rows 把这个例外锁死）。
- */
-const OTHER_AGENT_TOOLS = AGENT_TOOL_CATALOG.filter((e) => e.group === "other" && e.name !== MARKERS_LIST_TOOL_NAME);
+import { AGENT_TOOL_CATALOG, filterToolsByPreset, presetShowsSkillCatalog } from "../../../server/tool-manager.js";
+import { ToolSettingsPanel } from "./ToolSettingsPanel";
+import { toggleLspDisabled, useLspSetting, type LspSettingInput } from "./lsp-setting";
 
 /** 主题下拉的选项文案：名称（zh 用 name，其它语言优先 nameEn）+ 浅/深标注。
  *  与原顶栏「主题」下拉同一口径；themeLight/themeDark 已进 zh/en + 8 个语言包。 */
@@ -163,6 +151,10 @@ interface SettingsModalProps {
 		activeConversationId?: string | null;
 		/** 内置定时任务（issue #184，全局列表；DSH 引擎下为空） */
 		schedulerTasks: SchedulerTaskView[];
+		/** MCP 服务器与工具（高级工具管理里只读展示）。 */
+		mcpServers?: import("../types").UiMcpServerInfo[];
+		/** 工具设置页按需 LSP 检查的最近一次响应（reqId + cwd 匹配）。 */
+		lspAvailability?: { reqId: number; cwd: string; status: "available" | "missing" | "error" } | null;
 	};
 	terminal: SettingsTerminalBridge;
 	/** 声音提示（通用页：总开关/音量）——状态与播放都在 App 里。 */
@@ -290,6 +282,10 @@ export function SettingsModal({
 	const { locale } = useI18n();
 	// 设置 → 通用：手动更新区域显示桌面壳版本；网页版保留服务端版本。
 	const { appVersion } = useAppGlobals();
+	// 工具设置页的 LSP 按需依赖检查（cwd/连接态走全局，检测响应来自 use-chat）。
+	const lspCwd = useAppField("cwd");
+	const lspConnStatus = useAppField("status");
+	const lspConnReady = useAppField("ready");
 	// {{token}} 元数据文案键是动态的（promptTok_<token>[,_desc]），用 tt 跳过字面量类型。
 	const tt = (k: string) => t(k as Parameters<typeof t>[0]);
 	const settings = chat.settings;
@@ -436,21 +432,6 @@ export function SettingsModal({
 		if (!reviewPromptFocus.current) setReviewPromptDraft(settings.reviewPrompt);
 	}, [settings, vbPromptMode, scmMsgMode]);
 
-	const [idleMsDraft, setIdleMsDraft] = useState<string>(String(settings?.terminalBashIdleMs ?? 15000));
-	useEffect(() => {
-		setIdleMsDraft(String(settings?.terminalBashIdleMs ?? 15000));
-	}, [settings?.terminalBashIdleMs]);
-	const [maxMsDraft, setMaxMsDraft] = useState<string>(String(settings?.terminalBashMaxForegroundMs ?? 60000));
-	useEffect(() => {
-		setMaxMsDraft(String(settings?.terminalBashMaxForegroundMs ?? 60000));
-	}, [settings?.terminalBashMaxForegroundMs]);
-	// 工具看门狗超时（分钟，默认 20 分钟；0 = 禁用）。
-	const [watchdogMinDraft, setWatchdogMinDraft] = useState<string>(
-		String(Math.round((settings?.toolWatchdogTimeoutMs ?? 1200000) / 60_000)),
-	);
-	useEffect(() => {
-		setWatchdogMinDraft(String(Math.round((settings?.toolWatchdogTimeoutMs ?? 1200000) / 60_000)));
-	}, [settings?.toolWatchdogTimeoutMs]);
 	// 模型报错自动重试次数：本地草稿（失焦/回车提交，0 = 失败即停）。
 	const [retryDraft, setRetryDraft] = useState<string>(String(settings?.retryMaxAttempts ?? 6));
 	useEffect(() => {
@@ -504,6 +485,27 @@ export function SettingsModal({
 		setTab("prompt");
 	}, [tab, pluginPages]);
 
+	// ---- LSP 行（必须在提前 return 之前调用 hook；只依赖保存值与检测响应） ----
+	const lspPresetId = chat.agentPresets?.defaultPreset ?? null;
+	const lspPresetAllowedEarly =
+		!lspPresetId || lspPresetId === "standard" || filterToolsByPreset(["lsp"], lspPresetId).includes("lsp");
+	const lspEnabledEarly = !(settings?.disabledAgentTools ?? []).includes("lsp");
+	const sendLspCheck = useCallback((reqId: number) => appSend({ type: "check_lsp_availability", reqId }), []);
+	const lspCheckState = useLspSetting({
+		visible: tab === "tools",
+		cwd: lspCwd,
+		connected: lspConnStatus === "open" && lspConnReady,
+		enabled: lspEnabledEarly,
+		presetAllowed: lspPresetAllowedEarly,
+		response: chat.lspAvailability,
+		send: sendLspCheck,
+	});
+	const [lspSaveError, setLspSaveError] = useState(false);
+	const lspDisabledKey = (settings?.disabledAgentTools ?? []).join(",");
+	useEffect(() => {
+		setLspSaveError(false);
+	}, [lspDisabledKey]);
+
 	if (!settings) return null;
 
 	// 统一工具禁用名单（工具 tab 唯一写入口；旧 tab 的遗留单开关已迁入）。
@@ -525,8 +527,24 @@ export function SettingsModal({
 		: new Set(AGENT_TOOL_CATALOG.map((e) => e.name));
 	const piPresetName = chat.agentPresets?.presets.find((pp) => pp.id === piPresetId)?.name ?? piPresetId ?? "";
 	const isBlockedByPreset = (name: string) => piPresetFiltering && !piPresetAllowed.has(name);
-	const subagentToolsBlocked = SUBAGENT_TOOL_NAMES.some(isBlockedByPreset);
-	const subagentToolsEnabled = !subagentToolsBlocked && SUBAGENT_TOOL_NAMES.every((name) => !disabledTools.has(name));
+	// LSP 开关写入：只动 lsp 一项（保留其他工具配置），由服务端回推值确认；失败保留真实值并提示。
+	const setLspEnabled = (on: boolean) => {
+		const current = settings.disabledAgentTools ?? [];
+		const next = toggleLspDisabled(current, on);
+		// 关闭优先：立即让进行中的检测失效（忽略晚到结果），不等文件查询返回。
+		if (!on) lspCheckState.invalidate();
+		const ok = setPartial({ disabledAgentTools: next });
+		setLspSaveError(!ok);
+	};
+	const lspSetting: LspSettingInput = {
+		enabled: !disabledTools.has("lsp"),
+		presetAllowed: !isBlockedByPreset("lsp"),
+		status: lspCheckState.status,
+		pending: lspCheckState.pending,
+		saveError: lspSaveError,
+		onToggle: setLspEnabled,
+		onCheck: lspCheckState.requestCheck,
+	};
 	const blockedPresetCount = piPresetFiltering
 		? AGENT_TOOL_CATALOG.filter((e) => !piPresetAllowed.has(e.name)).length
 		: 0;
@@ -627,6 +645,7 @@ export function SettingsModal({
 		disabledPlugins?: string[];
 		/** 统一工具禁用名单（工具 tab 逐工具开关；遗留单开关仍可用，会折回此名单）。 */
 		disabledAgentTools?: string[];
+		titleSource?: "first" | "ai";
 		/** 插件 AI 工具禁用名单（工具名；live 生效无需 reload）。 */
 		disabledPluginTools?: string[];
 		terminalToolsEnabled?: boolean;
@@ -691,15 +710,6 @@ export function SettingsModal({
 		setPartial({ disabledExtensions: [...next] });
 	};
 
-	// 子代理是一套能力：一个开关同时控制创建、管理和交接工具。
-	const toggleSubagentTools = () => {
-		const next = new Set(disabledTools);
-		for (const name of SUBAGENT_TOOL_NAMES) {
-			if (subagentToolsEnabled) next.add(name);
-			else next.delete(name);
-		}
-		setPartial({ disabledAgentTools: [...next] });
-	};
 	// 统一工具开关（工具 tab 逐工具；与 toggleSkill 同模式）。
 	const toggleAgentTool = (name: string) => {
 		const next = new Set(disabledTools);
@@ -882,6 +892,27 @@ export function SettingsModal({
 									<LanguageSettings />
 								</div>
 								<FontSettings />
+								<div className="set-section">
+									<div className="set-section-title">
+										<FiMessageSquare className="set-section-icon" />
+										{t("settingsSessionBehavior")}
+									</div>
+									<div className="set-row set-field-row">
+										<label className="set-row-name" htmlFor="session-title-source">
+											{t("sessionTitleSource")}
+											<HintTip text={t("sessionTitleSourceDesc")} />
+										</label>
+										<select
+											id="session-title-source"
+											className="set-select"
+											value={settings.titleSource === "ai" ? "ai" : "first"}
+											onChange={(e) => setPartial({ titleSource: e.target.value === "ai" ? "ai" : "first" })}
+										>
+											<option value="first">{t("sessionTitleFirst")}</option>
+											<option value="ai">{t("sessionTitleAi")}</option>
+										</select>
+									</div>
+								</div>
 								<UpdateSettings appVersion={appVersion} />
 							</>
 						)}
@@ -1278,277 +1309,32 @@ export function SettingsModal({
 							</div>
 						)}
 
-						{/* ---- agent tools (unified tool_manage) ------------------------- */}
+						{/* ---- tools (精简版：功能分组 + 高级管理) ----------------------- */}
 						{tab === "tools" && (
 							<div className="set-section">
-								<div className="set-section-title">
-									<FiTool className="set-section-icon" />
-									{t("settingsTools")}
-								</div>
-								{piPresetFiltering && (
-									<p className="set-catalog-hint warn">
-										{t("toolsPresetBanner", { name: piPresetName, count: blockedPresetCount + blockedPluginCount })}{" "}
-										<button
-											type="button"
-											className="chip"
-											onClick={() => appSend({ type: "agent_preset_default", preset: "standard" })}
-										>
-											{t("toolsBackToStandard")}
-										</button>
-									</p>
-								)}
-								<ToggleRow
-									title={t("readDirEnabled")}
-									tip={t("readDirEnabledDesc")}
-									enabled={settings.readDirEnabled !== false}
-									onToggle={() => setPartial({ readDirEnabled: settings.readDirEnabled === false })}
+								<ToolSettingsPanel
+									disabledTools={disabledTools}
+									setDisabledAgentTools={(next) => setPartial({ disabledAgentTools: next })}
+									toggleAgentTool={toggleAgentTool}
+									isBlockedByPreset={isBlockedByPreset}
+									piPresetFiltering={piPresetFiltering}
+									piPresetName={piPresetName}
+									blockedPresetCount={blockedPresetCount}
+									blockedPluginCount={blockedPluginCount}
+									onBackToStandard={() => appSend({ type: "agent_preset_default", preset: "standard" })}
+									settings={settings}
+									setPartial={setPartial}
+									markersEnabled={markersEnabled}
+									markers={settings.markers ?? []}
+									toggleMarker={toggleMarker}
+									setMarkersEnabled={(on) => setPartial({ markersEnabled: on })}
+									pluginsCount={chat.plugins.length}
+									pluginToolGroups={pluginToolGroups}
+									disabledPluginTools={disabledPluginTools}
+									togglePluginTool={togglePluginTool}
+									mcpServers={chat.mcpServers ?? []}
+									lsp={lspSetting}
 								/>
-								<ToggleRow
-									title={t("toolApprovalEnabled")}
-									tip={t("toolApprovalEnabledDesc")}
-									enabled={settings.toolApprovalEnabled !== false}
-									onToggle={() => setPartial({ toolApprovalEnabled: settings.toolApprovalEnabled === false })}
-									action={
-										<button
-											type="button"
-											className="tpl-chip"
-											onClick={() => setTab("approval-rules")}
-											title={t("settingsApprovalRulesDesc")}
-										>
-											<FiShield /> {t("manageApprovalRules")}
-										</button>
-									}
-								/>
-								{/* 已记住的放行（本对话）：只存内存，撤销就在设置里（审批弹窗本身不再出现） */}
-								{approvalPolicy?.allowAll || (approvalPolicy?.categories.length ?? 0) > 0 ? (
-									<div className="set-field" style={{ marginTop: 8 }}>
-										<div className="set-field-label">
-											{t("toolApprovalPolicyTitle")}
-											<HintTip text={t("toolApprovalPolicyHint")} />
-										</div>
-										{approvalPolicy?.allowAll && (
-											<div className="set-row">
-												<span className="set-hint">{t("toolApprovalPolicyAllowAll")}</span>
-												<button
-													type="button"
-													className="btn"
-													onClick={() => appSend({ type: "set_approval_policy", allowAll: false })}
-												>
-													{t("toolApprovalPolicyRevoke")}
-												</button>
-											</div>
-										)}
-										{(approvalPolicy?.categories ?? []).map((c) => (
-											<div className="set-row" key={c.id}>
-												<span className="set-hint">{locale === "zh" ? c.label : c.labelEn}</span>
-												<button
-													type="button"
-													className="btn"
-													onClick={() =>
-														appSend({
-															type: "set_approval_policy",
-															categories: (approvalPolicy?.categories ?? [])
-																.filter((x) => x.id !== c.id)
-																.map((x) => x.id),
-														})
-													}
-												>
-													{t("toolApprovalPolicyRevoke")}
-												</button>
-											</div>
-										))}
-									</div>
-								) : null}
-								<FieldRow
-									label={t("toolWatchdogTimeout")}
-									tip={t("toolWatchdogTimeoutDesc")}
-									htmlFor="tool-watchdog-timeout"
-								>
-									<input
-										id="tool-watchdog-timeout"
-										className="set-input"
-										type="number"
-										min={0}
-										step={1}
-										placeholder={t("toolWatchdogOff")}
-										value={watchdogMinDraft}
-										onChange={(e) => setWatchdogMinDraft(e.target.value)}
-										onBlur={() => {
-											const raw = watchdogMinDraft.trim();
-											const min = raw === "" ? 20 : Math.max(0, Math.floor(Number(raw) || 0));
-											setWatchdogMinDraft(String(min));
-											const ms = min * 60_000;
-											if (ms !== settings.toolWatchdogTimeoutMs) {
-												setPartial({ toolWatchdogTimeoutMs: ms });
-											}
-										}}
-										onKeyDown={(e) => {
-											if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-										}}
-									/>
-								</FieldRow>
-								<div className="set-field-label">{t("toolsSectionTerminal")}</div>
-								{TERMINAL_TOOL_NAMES.map((n) => {
-									const blocked = isBlockedByPreset(n);
-									return (
-										<ToggleRow
-											key={n}
-											title={n}
-											tip={t("settingsTerminalToolsDesc")}
-											subtitle={blocked ? t("toolsBlockedByPreset", { name: piPresetName }) : undefined}
-											enabled={!blocked && !disabledTools.has(n)}
-											disabled={blocked}
-											onToggle={() => toggleAgentTool(n)}
-										/>
-									);
-								})}
-								<ToggleRow
-									title={t("terminalBashTakeover")}
-									tip={t("terminalBashTakeoverDesc")}
-									enabled={settings.terminalBash}
-									onToggle={() => setPartial({ terminalBash: !settings.terminalBash })}
-								/>
-								{settings.terminalBash && (
-									<>
-										<FieldRow label={t("terminalBashIdleMs")} tip={t("terminalBashIdleMsDesc")} htmlFor="tb-idle-ms">
-											<input
-												id="tb-idle-ms"
-												className="set-input"
-												type="number"
-												min={0}
-												step={1000}
-												value={idleMsDraft}
-												onChange={(e) => setIdleMsDraft(e.target.value)}
-												onBlur={() => {
-													const n = Math.max(0, Math.floor(Number(idleMsDraft) || 0));
-													setIdleMsDraft(String(n));
-													if (n !== settings.terminalBashIdleMs) {
-														setPartial({ terminalBashIdleMs: n });
-													}
-												}}
-											/>
-										</FieldRow>
-										<FieldRow
-											label={t("terminalBashMaxForegroundMs")}
-											tip={t("terminalBashMaxForegroundMsDesc")}
-											htmlFor="tb-max-ms"
-										>
-											<input
-												id="tb-max-ms"
-												className="set-input"
-												type="number"
-												min={0}
-												step={1000}
-												value={maxMsDraft}
-												onChange={(e) => setMaxMsDraft(e.target.value)}
-												onBlur={() => {
-													const n = Math.max(0, Math.floor(Number(maxMsDraft) || 0));
-													setMaxMsDraft(String(n));
-													if (n !== settings.terminalBashMaxForegroundMs) {
-														setPartial({ terminalBashMaxForegroundMs: n });
-													}
-												}}
-											/>
-										</FieldRow>
-									</>
-								)}
-								<ToggleRow
-									title={t("toolsSectionSubagent")}
-									tip={t("toolsSubagentDepHint")}
-									subtitle={subagentToolsBlocked ? t("toolsBlockedByPreset", { name: piPresetName }) : undefined}
-									enabled={subagentToolsEnabled}
-									disabled={subagentToolsBlocked}
-									onToggle={toggleSubagentTools}
-								/>
-								<div className="set-field-label">
-									{t("settingsMarkers")}
-									<HintTip text={`${t("settingsMarkersDesc")}\n${t("markerRenameTip")}`} />
-								</div>
-								<ToggleRow
-									title={t("markersEnabled")}
-									tip={`${t("markersEnabledDesc")}\n${t("markersOffHint")}`}
-									enabled={markersEnabled}
-									onToggle={() => setPartial({ markersEnabled: !markersEnabled })}
-								/>
-								{markersEnabled && (settings.markers?.length ?? 0) === 0 && (
-									<p className="set-empty">{t("loading")}...</p>
-								)}
-								{markersEnabled &&
-									settings.markers &&
-									settings.markers.length > 0 &&
-									settings.markers.map((m) => (
-										<ToggleRow
-											key={m.name}
-											title={
-												m.name === "todo"
-													? t("markerGroupTodo")
-													: m.name === "notify"
-														? t("markerGroupNotify")
-														: m.name === "conv"
-															? t("markerGroupRename")
-															: m.name
-											}
-											tip={m.guidance.join("\n")}
-											enabled={m.enabled}
-											onToggle={() => toggleMarker(m.name)}
-										/>
-									))}
-								<ToggleRow
-									title={MARKERS_LIST_TOOL_NAME}
-									tip={`${t("todoListEnabledDesc")}\n${t("todoListOffHint")}`}
-									subtitle={
-										isBlockedByPreset(MARKERS_LIST_TOOL_NAME)
-											? t("toolsBlockedByPreset", { name: piPresetName })
-											: undefined
-									}
-									enabled={!isBlockedByPreset(MARKERS_LIST_TOOL_NAME) && !disabledTools.has(MARKERS_LIST_TOOL_NAME)}
-									disabled={isBlockedByPreset(MARKERS_LIST_TOOL_NAME)}
-									onToggle={() => toggleAgentTool(MARKERS_LIST_TOOL_NAME)}
-								/>
-								<div className="set-field-label">{t("toolsSectionOther")}</div>
-								{OTHER_AGENT_TOOLS.map((tool) => {
-									const blocked = isBlockedByPreset(tool.name);
-									return (
-										<ToggleRow
-											key={tool.name}
-											title={tool.name}
-											tip={`${tt(tool.descKey ?? tool.name)}\n${tt(tool.offHintKey ?? tool.name)}`}
-											subtitle={blocked ? t("toolsBlockedByPreset", { name: piPresetName }) : undefined}
-											enabled={!blocked && !disabledTools.has(tool.name)}
-											disabled={blocked}
-											onToggle={() => toggleAgentTool(tool.name)}
-										/>
-									);
-								})}
-								<div className="set-field-label">
-									{t("toolsSectionPlugin")}
-									<HintTip text={t("toolsPluginHint")} />
-								</div>
-								{pluginToolGroups.length === 0 ? (
-									<p className="set-empty">{chat.plugins.length === 0 ? t("noUiPlugins") : t("pluginToolsEmpty")}</p>
-								) : (
-									pluginToolGroups.map((g) => (
-										<div key={g.plugin.id}>
-											<div className="set-row-desc">
-												{g.plugin.icon ? `${g.plugin.icon} ` : ""}
-												{g.plugin.name} · {g.plugin.id}
-											</div>
-											{g.tools.map((tool) => (
-												<ToggleRow
-													key={tool.name}
-													title={tool.label && tool.label !== tool.name ? `${tool.label} (${tool.name})` : tool.name}
-													tip={
-														tool.description ? `${tool.description}\n${t("pluginToolOffHint")}` : t("pluginToolOffHint")
-													}
-													subtitle={piPresetFiltering ? t("toolsBlockedByPreset", { name: piPresetName }) : undefined}
-													enabled={!piPresetFiltering && !disabledPluginTools.has(tool.name)}
-													disabled={piPresetFiltering}
-													onToggle={() => togglePluginTool(tool.name)}
-												/>
-											))}
-										</div>
-									))
-								)}
 							</div>
 						)}
 
@@ -2964,6 +2750,62 @@ export function SettingsModal({
 										<FiPlus /> {t("approvalRuleNew")}
 									</button>
 								</div>
+								<ToggleRow
+									title={t("toolApprovalEnabled")}
+									tip={t("toolApprovalEnabledDesc")}
+									enabled={settings.toolApprovalEnabled !== false}
+									onToggle={() => setPartial({ toolApprovalEnabled: settings.toolApprovalEnabled === false })}
+									action={
+										<button
+											type="button"
+											className="tpl-chip"
+											onClick={() => setTab("approval-rules")}
+											title={t("settingsApprovalRulesDesc")}
+										>
+											<FiShield /> {t("manageApprovalRules")}
+										</button>
+									}
+								/>
+								{/* 已记住的放行（本对话）：只存内存，撤销就在设置里（审批弹窗本身不再出现） */}
+								{approvalPolicy?.allowAll || (approvalPolicy?.categories.length ?? 0) > 0 ? (
+									<div className="set-field" style={{ marginTop: 8 }}>
+										<div className="set-field-label">
+											{t("toolApprovalPolicyTitle")}
+											<HintTip text={t("toolApprovalPolicyHint")} />
+										</div>
+										{approvalPolicy?.allowAll && (
+											<div className="set-row">
+												<span className="set-hint">{t("toolApprovalPolicyAllowAll")}</span>
+												<button
+													type="button"
+													className="btn"
+													onClick={() => appSend({ type: "set_approval_policy", allowAll: false })}
+												>
+													{t("toolApprovalPolicyRevoke")}
+												</button>
+											</div>
+										)}
+										{(approvalPolicy?.categories ?? []).map((c) => (
+											<div className="set-row" key={c.id}>
+												<span className="set-hint">{locale === "zh" ? c.label : c.labelEn}</span>
+												<button
+													type="button"
+													className="btn"
+													onClick={() =>
+														appSend({
+															type: "set_approval_policy",
+															categories: (approvalPolicy?.categories ?? [])
+																.filter((x) => x.id !== c.id)
+																.map((x) => x.id),
+														})
+													}
+												>
+													{t("toolApprovalPolicyRevoke")}
+												</button>
+											</div>
+										))}
+									</div>
+								) : null}
 
 								{/* ---- 编辑 / 新建表单 ---------- */}
 								{ruleDraft && (

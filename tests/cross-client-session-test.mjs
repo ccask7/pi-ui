@@ -4,8 +4,7 @@
 // A 客户端开一条 SLOW run（streaming）；B 客户端（另一标签页/设备 = 不同 clientId）：
 //   1. B 直接 switch_session 到 A 正在跑的 session 文件 → 必须被拒绝（warning notice），
 //      B 的 conversationId / sessionFile 不变（改前 RED：B 会打开成功并持有同一文件）；
-//   2. B 在自己的会话（同一项目）发消息 → 允许并行，但 B 收到同项目并行提醒，
-//      A 收到对端并行通告；两边 run 都能正常跑完；
+//   2. B 在同项目的独立会话发消息，AI 收到冲突提示，双方界面静默且都能正常完成；
 //   3. A 跑完后 B 再 switch_session 同一文件 → 允许（owner 空闲），B 能打开。
 //
 // 零 token：mock SSE 模型（prompt 含 SLOW 即慢速输出），纯 WS 协议，无需浏览器。
@@ -31,6 +30,7 @@ mkdirSync(otherdir, { recursive: true });
 mkdirSync(dataDir, { recursive: true });
 mkdirSync(agentDir, { recursive: true });
 
+let parallelHintReceived = false;
 const mock = createServer(async (req, res) => {
 	let body = "";
 	for await (const chunk of req) body += chunk;
@@ -49,6 +49,7 @@ const mock = createServer(async (req, res) => {
 					?.filter?.((part) => part.type === "text")
 					.map((part) => part.text)
 					.join(" ") ?? "");
+	if (body.includes("hello from B") && body.includes("同一项目另有")) parallelHintReceived = true;
 	const slow = prompt.includes("SLOW");
 	const first = slow ? "background-" : "seed-";
 	const lastChunk = slow ? "finished" : "message";
@@ -67,7 +68,7 @@ const mock = createServer(async (req, res) => {
 			})}\n\n`,
 		);
 	writeChunk(first);
-	// SLOW 分支要盖住 B 的三步断言（elsewhere/拒绝/并行提醒），给足窗口。
+	// SLOW 分支要盖住 B 的三步断言（elsewhere/拒绝/并行发送），给足窗口。
 	if (slow) await sleep(12000);
 	writeChunk(lastChunk);
 	res.write(
@@ -126,7 +127,7 @@ const waitForPort = async (port, timeout = 15000) => {
 	const started = Date.now();
 	while (Date.now() - started < timeout) {
 		try {
-			const response = await fetch(`http://127.0.0.1:${port}/health`);
+			const response = await fetch(`http://127.0.0.1:${port}/api/health`);
 			if (response.ok) return;
 		} catch {
 			/* starting */
@@ -291,12 +292,8 @@ try {
 		throw new Error("B 持有了与 A 相同的文件 —— 第二个 writer 已建（双写发生）");
 	console.log("✓ B 打开正在跑的会话被拒绝，未建第二个 writer");
 
-	// 2. B 在自己会话（同一项目）并行发送 → 允许，但双方都要收到并行提醒。
+	// 2. 同一项目的两个独立会话允许并行。等两边都结束后再检查通知，避免漏掉跨端消息。
 	clientB.send({ type: "prompt", text: "hello from B" });
-	await clientB.waitForType("notice", (m) => noticeText(m).includes("同项目并行"), 15000);
-	console.log("✓ B 收到同项目并行提醒");
-	await clientA.waitForType("notice", (m) => noticeText(m).includes("同项目并行"), 15000);
-	console.log("✓ A 收到对端并行通告");
 	await clientB.waitForMessage(
 		(m) => m.role === "assistant" && JSON.stringify(m.content).includes("seed-message"),
 		20000,
@@ -308,11 +305,32 @@ try {
 	);
 	await clientA.waitForState((s) => !s.isStreaming, 15000);
 	console.log("✓ A 的 run 正常跑完（不受 B 影响）");
+	if (!parallelHintReceived) throw new Error("B 的模型没有收到同项目并行上下文");
+	for (const client of [clientA, clientB]) {
+		if (client.received.some((m) => m.type === "notice" && /同项目并行|Parallel-work notice/.test(noticeText(m))))
+			throw new Error(`[${client.name}] 同项目并行仍触发了界面通知`);
+	}
+	console.log("✓ 仅 AI 收到并行上下文，两个窗口均无并行通知");
 
 	// 3. owner 空闲后 B 再打开同一文件 → 允许。
 	clientB.send({ type: "switch_session", path: runningFile });
 	await clientB.waitForState((s) => s.sessionFile === runningFile, 15000);
 	console.log("✓ A 结束后 B 可正常打开该会话");
+
+	// 3b. 跨窗口全局工具开关同步：A 关闭 LSP → 两个窗口的活动会话都同步失去 LSP
+	clientA.send({ type: "set_settings", disabledAgentTools: ["lsp"] });
+	await clientA.waitForType("settings_state", (m) => m.settings.disabledAgentTools.includes("lsp"), 8000);
+	await clientB.waitForType("settings_state", (m) => m.settings.disabledAgentTools.includes("lsp"), 8000);
+	for (const c of [clientA, clientB]) {
+		c.send({ type: "get_tool_info", name: "lsp" });
+		const info = await c.waitForType("tool_info", (m) => m.name === "lsp", 8000);
+		if (info.found !== true || info.active !== false) {
+			throw new Error(`[${c.name}] 关闭 LSP 后活跃工具列表仍包含 lsp（active=${info.active}）`);
+		}
+	}
+	console.log("✓ 全局关闭 LSP 同步到所有窗口的活动会话");
+	clientA.send({ type: "set_settings", disabledAgentTools: [] });
+	await clientA.waitForType("settings_state", (m) => m.settings.disabledAgentTools.length === 0, 8000);
 
 	// 4. 幽灵持有者：B 建一条新对话后关掉标签页，A 再打开 B 的文件 → 不应再警告“另一处也开着”。
 	clientB.send({ type: "new_chat" });

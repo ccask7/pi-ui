@@ -209,3 +209,142 @@ describe("repairSessionFile", () => {
 		expect(readFileSync(file, "utf8").includes("compaction-pending")).toBe(false);
 	});
 });
+
+describe("repairSessionTranscript 环路检测与健康长链", () => {
+	const parentMap = (text: string) => {
+		const out = new Map<string, string | null>();
+		for (const line of text.split("\n")) {
+			if (!line.trim()) continue;
+			const e = JSON.parse(line) as { id?: string; parentId?: string | null };
+			if (e.id) out.set(e.id, typeof e.parentId === "string" ? e.parentId : null);
+		}
+		return out;
+	};
+
+	it("至少 10,000 条健康长链原样返回且计数为零", () => {
+		const lines = [HEADER];
+		let prev: string | null = null;
+		for (let i = 0; i < 10_000; i++) {
+			const id = `m${i}`;
+			lines.push(msg(id, prev));
+			prev = id;
+		}
+		const raw = lines.join("\n") + "\n";
+		const r = repairSessionTranscript(raw);
+		expect(r.changed).toBe(false);
+		expect(r.text).toBe(raw);
+		expect(r.removedPending).toBe(0);
+		expect(r.renamedIds).toBe(0);
+		expect(r.rewiredParents).toBe(0);
+		expect(r.cyclesBroken).toBe(0);
+		expect(r.interrupted).toBe(false);
+	});
+
+	it("逆序父链、多个根、缺失父节点和分支汇合都视为健康", () => {
+		const raw =
+			[
+				HEADER,
+				msg("a", "b"),
+				msg("b", "c"),
+				msg("c", null),
+				msg("d", null),
+				msg("e", "missing-parent"),
+				msg("f", "a"),
+				msg("g", "b"),
+				msg("h", "f"),
+				msg("i", "g"),
+			].join("\n") + "\n";
+		const r = repairSessionTranscript(raw);
+		expect(r.changed).toBe(false);
+		expect(r.text).toBe(raw);
+		expect(r.cyclesBroken).toBe(0);
+		expect(r.rewiredParents).toBe(0);
+	});
+
+	it("自环、两节点环、长尾进入环、多分支入环与两个独立环的断边结果确定", () => {
+		const self = repairSessionTranscript([HEADER, msg("a", "a")].join("\n") + "\n");
+		expect(self.cyclesBroken).toBe(1);
+		expect(parentMap(self.text).get("a")).toBeNull();
+
+		const two = repairSessionTranscript([HEADER, msg("a", "b"), msg("b", "a")].join("\n") + "\n");
+		expect(two.cyclesBroken).toBe(1);
+		expect(parentMap(two.text).get("a")).toBe("b");
+		expect(parentMap(two.text).get("b")).toBeNull();
+
+		const tail = repairSessionTranscript(
+			[HEADER, msg("t2", "t1"), msg("t1", "a"), msg("a", "b"), msg("b", "a")].join("\n") + "\n",
+		);
+		expect(tail.cyclesBroken).toBe(1);
+		expect(parentMap(tail.text).get("b")).toBeNull();
+		expect(parentMap(tail.text).get("a")).toBe("b");
+		expect(parentMap(tail.text).get("t1")).toBe("a");
+		expect(parentMap(tail.text).get("t2")).toBe("t1");
+
+		const branches = repairSessionTranscript(
+			[HEADER, msg("f1", "a"), msg("f2", "b"), msg("a", "c"), msg("b", "c"), msg("c", "d"), msg("d", "c")].join("\n") +
+				"\n",
+		);
+		expect(branches.cyclesBroken).toBe(1);
+		expect(parentMap(branches.text).get("d")).toBeNull();
+		expect(parentMap(branches.text).get("c")).toBe("d");
+
+		const twoRings = repairSessionTranscript(
+			[HEADER, msg("a", "b"), msg("b", "a"), msg("x", "y"), msg("y", "x")].join("\n") + "\n",
+		);
+		expect(twoRings.cyclesBroken).toBe(2);
+		expect(parentMap(twoRings.text).get("b")).toBeNull();
+		expect(parentMap(twoRings.text).get("y")).toBeNull();
+		expect(parentMap(twoRings.text).get("a")).toBe("b");
+		expect(parentMap(twoRings.text).get("x")).toBe("y");
+
+		// 第二次修复不得继续改动。
+		for (const first of [self, two, tail, branches, twoRings]) {
+			const second = repairSessionTranscript(first.text);
+			expect(second.changed).toBe(false);
+			expect(second.text).toBe(first.text);
+			expect(second.cyclesBroken).toBe(0);
+		}
+	});
+
+	it("非当前分支上的环也会修复，且只改坏行", () => {
+		const raw =
+			[HEADER, msg("root", null), msg("main", "root"), msg("branch-a", "branch-b"), msg("branch-b", "branch-a")].join(
+				"\n",
+			) + "\n";
+		const r = repairSessionTranscript(raw);
+		expect(r.changed).toBe(true);
+		expect(r.cyclesBroken).toBe(1);
+		const lines = r.text.split("\n").filter(Boolean);
+		expect(lines[1]).toBe(raw.split("\n")[1]); // header 不动
+		expect(lines[2]).toBe(raw.split("\n")[2]); // root 不动
+		expect(lines[3]).toBe(raw.split("\n")[3]); // main 不动
+		expect(JSON.parse(lines[4]).parentId).toBeNull();
+		expect(repairSessionTranscript(r.text).changed).toBe(false);
+	});
+
+	it("残留 pending、重复 done、脏行、空行与 CRLF 可混合处理", () => {
+		const D = "ccui-compaction-done";
+		const raw =
+			[
+				HEADER,
+				"",
+				msg("a", null),
+				"{dirty json",
+				pendingMarker("p1", "a"),
+				doneMarker(D, "a"),
+				doneMarker(D, "a"),
+				msg("m", D),
+			].join("\r\n") + "\r\n";
+		const r = repairSessionTranscript(raw);
+		expect(r.changed).toBe(true);
+		expect(r.removedPending).toBe(1);
+		expect(r.renamedIds).toBe(1);
+		expect(r.rewiredParents).toBe(1);
+		expect(r.interrupted).toBe(true);
+		expect(r.text).toContain("{dirty json");
+		expect(walkChain(r.text, "m", 100).cycled).toBe(false);
+		const second = repairSessionTranscript(r.text);
+		expect(second.changed).toBe(false);
+		expect(second.text).toBe(r.text);
+	});
+});

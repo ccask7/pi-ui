@@ -56,9 +56,6 @@ export const BROWSER_PAGE_TOOL_NAME = "browser_page";
 /** 别的对话读取工具（定义见 conversation-read-tool.ts）：运行中对话（含子代理）+
  *  历史会话转录，只读。 */
 export const CONVERSATION_READ_TOOL_NAME = "conversation_read";
-/** 技能全文按名加载工具（定义见 skill-tool.ts）：名录见 {{skills}} 段，
- *  全文走本工具按需取，不再让模型拼路径调 read。 */
-export const SKILL_TOOL_NAME = "skill";
 /** 定时任务工具（定义见 schedule-agent-tool.ts）：创建/查看/取消内置调度任务，
  *  到期自动唤醒发起对话执行 prompt 并汇报。 */
 export const SCHEDULE_TASK_TOOL_NAME = "schedule_task";
@@ -99,8 +96,7 @@ export interface AgentToolEntry {
 	offHintKey?: string;
 }
 
-/** 可开关的 Agent 工具总目录（共 27 个；bash 本体与 SDK 内置 edit/read
- *  不进目录——关了 agent 就残了，不给关）。 */
+/** 可开关的 Agent 工具总目录。常驻基础工具单独列在 BASIC_TOOL_NAMES 中。 */
 export const AGENT_TOOL_CATALOG: AgentToolEntry[] = [
 	...TERMINAL_TOOL_NAMES.map((name): AgentToolEntry => ({
 		name,
@@ -110,7 +106,7 @@ export const AGENT_TOOL_CATALOG: AgentToolEntry[] = [
 	...SUBAGENT_TOOL_NAMES.map((name): AgentToolEntry => ({
 		name,
 		group: "subagent",
-		defaultOn: true,
+		defaultOn: false,
 	})),
 	{
 		name: EDIT_SOFT_TOOL_NAME,
@@ -122,7 +118,7 @@ export const AGENT_TOOL_CATALOG: AgentToolEntry[] = [
 	{
 		name: DELEGATE_TASK_TOOL_NAME,
 		group: "other",
-		defaultOn: true,
+		defaultOn: false,
 		descKey: "delegateTaskEnabledDesc",
 		offHintKey: "delegateTaskOffHint",
 	},
@@ -145,7 +141,7 @@ export const AGENT_TOOL_CATALOG: AgentToolEntry[] = [
 	{
 		name: CONVERSATION_READ_TOOL_NAME,
 		group: "other",
-		defaultOn: true,
+		defaultOn: false,
 		descKey: "conversationReadEnabledDesc",
 		offHintKey: "conversationReadOffHint",
 	},
@@ -155,7 +151,7 @@ export const AGENT_TOOL_CATALOG: AgentToolEntry[] = [
 	{
 		name: CLAIM_FILES_TOOL_NAME,
 		group: "other",
-		defaultOn: true,
+		defaultOn: false,
 		descKey: "claimFilesEnabledDesc",
 		offHintKey: "claimFilesOffHint",
 	},
@@ -177,7 +173,7 @@ export const AGENT_TOOL_CATALOG: AgentToolEntry[] = [
 	{
 		name: LSP_TOOL_NAME,
 		group: "other",
-		defaultOn: false,
+		defaultOn: true,
 		descKey: "lspToolEnabledDesc",
 		offHintKey: "lspToolOffHint",
 	},
@@ -189,15 +185,6 @@ export const AGENT_TOOL_CATALOG: AgentToolEntry[] = [
 		defaultOn: true,
 		descKey: "presentFilesEnabledDesc",
 		offHintKey: "presentFilesOffHint",
-	},
-	// 技能全文按名加载（名录仍在 {{skills}} 段），默认开；DSH 引擎没有该 customTool
-	// （走 goal-rpc，无 customTool 注册面）。
-	{
-		name: SKILL_TOOL_NAME,
-		group: "other",
-		defaultOn: true,
-		descKey: "skillEnabledDesc",
-		offHintKey: "skillOffHint",
 	},
 	// 持久代码求值沙箱（Python / Node.js）：默认关（opt-in，防工具挤占）；
 	// DSH 引擎没有该 customTool。
@@ -213,21 +200,21 @@ export const AGENT_TOOL_CATALOG: AgentToolEntry[] = [
 	{
 		name: SCHEDULE_TASK_TOOL_NAME,
 		group: "other",
-		defaultOn: true,
+		defaultOn: false,
 		descKey: "scheduleTaskEnabledDesc",
 		offHintKey: "scheduleTaskOffHint",
 	},
 	{
 		name: SCHEDULE_LIST_TOOL_NAME,
 		group: "other",
-		defaultOn: true,
+		defaultOn: false,
 		descKey: "scheduleTaskEnabledDesc",
 		offHintKey: "scheduleTaskOffHint",
 	},
 	{
 		name: SCHEDULE_CANCEL_TOOL_NAME,
 		group: "other",
-		defaultOn: true,
+		defaultOn: false,
 		descKey: "scheduleTaskEnabledDesc",
 		offHintKey: "scheduleTaskOffHint",
 	},
@@ -236,7 +223,7 @@ export const AGENT_TOOL_CATALOG: AgentToolEntry[] = [
 	{
 		name: COMPACT_CONTEXT_TOOL_NAME,
 		group: "other",
-		defaultOn: true,
+		defaultOn: false,
 		descKey: "compactContextEnabledDesc",
 		offHintKey: "compactContextOffHint",
 	},
@@ -245,11 +232,189 @@ export const AGENT_TOOL_CATALOG: AgentToolEntry[] = [
 	{
 		name: MARKERS_LIST_TOOL_NAME,
 		group: "other",
-		defaultOn: true,
+		defaultOn: false,
 		descKey: "todoListEnabledDesc",
 		offHintKey: "todoListOffHint",
 	},
 ];
+
+// ---------------------------------------------------------------------------
+// 功能分组层（工具管理精简）：用户看到的是功能开关，底层仍映射到 catalog 工具名，
+// 持久化仍只用 disabledAgentTools（不新增第二份配置存储）。
+// ---------------------------------------------------------------------------
+
+/** 设置页分区：基础能力（始终启用）/ 开发增强 / 交互功能 / 扩展能力 / 高级管理。 */
+export type AgentToolFeatureSection = "basic" | "dev" | "interaction" | "ext" | "advanced";
+
+export interface AgentToolFeature {
+	id: string;
+	section: AgentToolFeatureSection;
+	labelKey: string;
+	descriptionKey: string;
+	/** 映射的底层工具名（始终启用的基础能力只作展示，不可关）。 */
+	tools: string[];
+	/** 始终启用（行内显示「始终启用」，没有开关）。 */
+	alwaysOn?: boolean;
+	/** 运行依赖标识：宿主/环境不满足时显示具体原因并禁用开关。 */
+	requires?: "lsp";
+}
+
+export const BASIC_TOOL_NAMES = ["read", "write", "edit", "bash"] as const;
+
+/** 功能分组（顺序即设置页渲染顺序）。覆盖全部可开关工具和常驻基础工具。 */
+export const AGENT_TOOL_FEATURES: AgentToolFeature[] = [
+	{
+		id: "basic",
+		section: "basic",
+		labelKey: "toolGroupBasic",
+		descriptionKey: "toolGroupBasicDesc",
+		tools: [...BASIC_TOOL_NAMES],
+		alwaysOn: true,
+	},
+	{
+		id: "patch",
+		section: "dev",
+		labelKey: "toolFeaturePatch",
+		descriptionKey: "toolFeaturePatchDesc",
+		tools: [PATCH_TOOL_NAME],
+	},
+	{
+		id: "lsp",
+		section: "dev",
+		labelKey: "toolFeatureLsp",
+		descriptionKey: "toolFeatureLspDesc",
+		tools: [LSP_TOOL_NAME],
+		requires: "lsp",
+	},
+	{
+		id: "ask",
+		section: "interaction",
+		labelKey: "toolFeatureAsk",
+		descriptionKey: "toolFeatureAskDesc",
+		tools: [ASK_USER_QUESTION_TOOL_NAME],
+	},
+	{
+		id: "plan",
+		section: "interaction",
+		labelKey: "toolFeaturePlan",
+		descriptionKey: "toolFeaturePlanDesc",
+		tools: [PLAN_UPDATE_TOOL_NAME],
+	},
+	{
+		id: "present",
+		section: "interaction",
+		labelKey: "toolFeaturePresent",
+		descriptionKey: "toolFeaturePresentDesc",
+		tools: [PRESENT_FILES_TOOL_NAME],
+	},
+	{
+		id: "subagent",
+		section: "ext",
+		labelKey: "toolGroupSubagent",
+		descriptionKey: "toolGroupSubagentDesc",
+		tools: [...SUBAGENT_TOOL_NAMES, DELEGATE_TASK_TOOL_NAME, CLAIM_FILES_TOOL_NAME],
+	},
+	{
+		id: "terminal",
+		section: "ext",
+		labelKey: "toolGroupTerminal",
+		descriptionKey: "toolGroupTerminalDesc",
+		tools: [...TERMINAL_TOOL_NAMES],
+	},
+	{
+		id: "browser",
+		section: "ext",
+		labelKey: "toolGroupBrowser",
+		descriptionKey: "toolGroupBrowserDesc",
+		tools: [BROWSER_PAGE_TOOL_NAME],
+	},
+	{
+		id: "conversation",
+		section: "ext",
+		labelKey: "toolGroupConversation",
+		descriptionKey: "toolGroupConversationDesc",
+		tools: [CONVERSATION_READ_TOOL_NAME],
+	},
+	{
+		id: "schedule",
+		section: "ext",
+		labelKey: "toolGroupSchedule",
+		descriptionKey: "toolGroupScheduleDesc",
+		tools: [SCHEDULE_TASK_TOOL_NAME, SCHEDULE_LIST_TOOL_NAME, SCHEDULE_CANCEL_TOOL_NAME],
+	},
+	{
+		id: "eval",
+		section: "ext",
+		labelKey: "toolGroupEval",
+		descriptionKey: "toolGroupEvalDesc",
+		tools: [EVAL_TOOL_NAME],
+	},
+	{
+		id: "edit_soft",
+		section: "advanced",
+		labelKey: "toolFeatureEditSoft",
+		descriptionKey: "toolFeatureEditSoftDesc",
+		tools: [EDIT_SOFT_TOOL_NAME],
+	},
+	{
+		id: "todo",
+		section: "advanced",
+		labelKey: "toolFeatureTodo",
+		descriptionKey: "toolFeatureTodoDesc",
+		tools: [MARKERS_LIST_TOOL_NAME],
+	},
+	{
+		id: "compact",
+		section: "advanced",
+		labelKey: "toolFeatureCompact",
+		descriptionKey: "toolFeatureCompactDesc",
+		tools: [COMPACT_CONTEXT_TOOL_NAME],
+	},
+];
+
+const FEATURE_BY_ID = new Map(AGENT_TOOL_FEATURES.map((f) => [f.id, f]));
+const FEATURE_BY_TOOL = new Map<string, AgentToolFeature>();
+for (const f of AGENT_TOOL_FEATURES) for (const n of f.tools) FEATURE_BY_TOOL.set(n, f);
+
+export function agentToolFeature(id: string): AgentToolFeature | undefined {
+	return FEATURE_BY_ID.get(id);
+}
+
+/** 工具名 → 所属功能分组（常驻基础工具也有 basic 分组）。 */
+export function featureOfAgentTool(name: string): AgentToolFeature | undefined {
+	return FEATURE_BY_TOOL.get(name);
+}
+
+export type FeatureSwitchState = "on" | "off" | "partial" | "always";
+
+/** 功能开关的三态（主页面与高级管理共用同一份 disabledAgentTools）。 */
+export function featureSwitchState(disabled: readonly string[], featureId: string): FeatureSwitchState {
+	const f = FEATURE_BY_ID.get(featureId);
+	if (!f) return "off";
+	if (f.alwaysOn) return "always";
+	const off = new Set(disabled);
+	const offCount = f.tools.filter((n) => off.has(n)).length;
+	if (offCount === 0) return "on";
+	if (offCount === f.tools.length) return "off";
+	return "partial";
+}
+
+/** 切换整个功能分组：on = 从禁用名单移除该组工具；off = 全部加入。返回归一化后的新名单。 */
+export function setFeatureEnabled(disabled: readonly string[], featureId: string, on: boolean): string[] {
+	const f = FEATURE_BY_ID.get(featureId);
+	if (!f || f.alwaysOn) return normalizeDisabledAgentTools(disabled);
+	const next = new Set(normalizeDisabledAgentTools(disabled));
+	for (const n of f.tools) {
+		if (on) next.delete(n);
+		else next.add(n);
+	}
+	return normalizeDisabledAgentTools([...next]);
+}
+
+/** 恢复默认：应用精简默认配置（只影响内置工具名单，不碰插件/MCP 工具）。 */
+export function resetAgentToolsToDefault(): string[] {
+	return defaultDisabledAgentTools();
+}
 
 const KNOWN_NAMES = new Set(AGENT_TOOL_CATALOG.map((t) => t.name));
 
@@ -447,10 +612,8 @@ export function filterToolsByPreset(tools: Iterable<string>, preset?: string): s
  *   standard 保留，其余已知预设一律拔掉。插件工具读写性质未知，保守按最严处理
  *   （minimal/code/ask 是白名单语义本来就过不去；reader 是 deny 名单，
  *   未知工具同样不放行；未知预设 id 按不过滤，与 filterToolsByPreset 同口径）。
- * - 技能名录段（{{skills}} 名录＋全文注入）：presetShowsSkillCatalog —— 与
- *   skill 加载工具同进退（minimal/code/ask 下 loader 不在，列出来只是噪音；
- *   reader 下 loader 可用，保留）。子代理模板的技能白名单是显式配置，
- *   优先级高于预设，不参与此门控。
+ * - 技能名录段（{{skills}} 名录＋全文注入）：由 presetShowsSkillCatalog 控制。
+ *   子代理模板的显式技能白名单优先于预设。
  * - 终端引导（TERMINAL_TOOLS_GUIDANCE）：isTerminalGuidanceOn(disabled, preset) ——
  *   只教「开关开着且预设下仍可用」的终端工具，不教不存在的工具。
  * - 并行提醒（parallel-work-reminder）：信息层，不按预设开关（只看
@@ -473,12 +636,9 @@ export function presetAllowsPluginTools(preset?: string): boolean {
 	return !PI_AGENT_PRESETS.some((p) => p.id === preset);
 }
 
-/**
- * 预设下是否展示技能名录段（与 skill 加载工具同进退，由 filterToolsByPreset
- * 单源推导，不另维护名单：minimal/code/ask 藏，standard/reader 留）。
- */
+/** 名录可见性独立于 read 工具。极简和代码预设保留 read，但仍隐藏技能名录。 */
 export function presetShowsSkillCatalog(preset?: string): boolean {
-	return filterToolsByPreset([SKILL_TOOL_NAME], preset).includes(SKILL_TOOL_NAME);
+	return preset !== "minimal" && preset !== "code" && preset !== "ask";
 }
 
 /**
@@ -505,13 +665,22 @@ export interface LegacyToolSwitches {
  * 旧存档迁移：已有新字段直接归一化；否则按遗留三开关折算
  * （语义与改动前一致：terminal/edit 未设/关 = 禁用对应组；问卷未设/开 = 启用）。
  */
+/** 旧版（无 disabledAgentTools）默认关闭名单：终端组 + edit_soft + browser_page + lsp + eval。 */
+const LEGACY_DEFAULT_OFF = [...TERMINAL_TOOL_NAMES, EDIT_SOFT_TOOL_NAME, "browser_page", "lsp", "eval"];
+
 export function legacyToDisabled(s: LegacyToolSwitches): string[] {
 	if (Array.isArray(s.disabledAgentTools)) return normalizeDisabledAgentTools(s.disabledAgentTools);
-	const off: string[] = [];
-	if (s.terminalToolsEnabled !== true) off.push(...TERMINAL_TOOL_NAMES);
-	if (s.editSoftEnabled !== true) off.push(EDIT_SOFT_TOOL_NAME);
-	if (s.questionnaireEnabled === false) off.push(ASK_USER_QUESTION_TOOL_NAME);
-	return normalizeDisabledAgentTools(off);
+	// 完全没有配置痕迹 = 新安装 → 应用精简默认。
+	const hasLegacyTrace =
+		s.terminalToolsEnabled !== undefined || s.editSoftEnabled !== undefined || s.questionnaireEnabled !== undefined;
+	if (!hasLegacyTrace) return defaultDisabledAgentTools();
+	// 旧存档只有遗留三开关：先套旧版默认（其余工具当时默认开），再按三开关折算，避免升级后功能突然消失。
+	const off = new Set<string>(LEGACY_DEFAULT_OFF);
+	if (s.terminalToolsEnabled === true) for (const n of TERMINAL_TOOL_NAMES) off.delete(n);
+	if (s.editSoftEnabled === true) off.delete(EDIT_SOFT_TOOL_NAME);
+	if (s.questionnaireEnabled === false) off.add(ASK_USER_QUESTION_TOOL_NAME);
+	else off.delete(ASK_USER_QUESTION_TOOL_NAME);
+	return normalizeDisabledAgentTools([...off]);
 }
 
 /** 由禁用名单推导遗留三开关（协议兼容用；终端组按“全开才算开”的全有/全无视图）。 */

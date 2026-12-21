@@ -6718,6 +6718,15 @@ body:not(.has-wallpaper)::after {
 	background: var(--glow-05);
 	color: var(--text);
 }
+.msg-action:disabled {
+	opacity: 0.4;
+	cursor: not-allowed;
+}
+.msg-action:disabled:hover,
+.msg-action:disabled:focus-visible {
+	background: transparent;
+	color: var(--text-faint);
+}
 /* 桌面端保留操作行高度，鼠标移入或键盘聚焦时再显示，消息不会移动。 */
 @media (hover: hover) {
 	.msg-actions,
@@ -15203,4 +15212,116 @@ body {
 .inputbox[data-tier="xs"] .composer-model-btn .chip-model,
 .inputbox[data-tier="xs"] .composer-mode-tag {
 	display: none;
+}
+
+/* ================================================================== 工具设置（精简版） */
+.tool-settings-intro {
+	margin: 0 0 10px;
+}
+.tool-feature-section {
+	margin-top: 12px;
+}
+.tool-feature-section .set-field-label {
+	margin-bottom: 2px;
+}
+.tool-feature-row {
+	align-items: center;
+	flex-wrap: wrap;
+}
+.tool-always-on {
+	padding: 2px 8px;
+	border: 1px solid var(--border);
+	border-radius: 999px;
+	color: var(--text-faint);
+	font-size: 12px;
+	white-space: nowrap;
+}
+.tool-basic-detail {
+	display: flex;
+	flex-basis: 100%;
+	flex-wrap: wrap;
+	gap: 6px;
+	padding: 4px 0 2px;
+}
+.tool-basic-detail code {
+	padding: 1px 6px;
+	border: 1px solid var(--border-soft);
+	border-radius: 5px;
+	background: var(--bg-elev);
+	color: var(--text-dim);
+	font-size: 11px;
+}
+.tool-disclosure {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	padding: 6px 2px;
+	border: 0;
+	background: transparent;
+	color: var(--text);
+	font: inherit;
+	font-size: 13px;
+	font-weight: 600;
+	cursor: pointer;
+}
+.tool-disclosure:hover {
+	color: var(--accent);
+}
+.tool-exec-detail {
+	padding: 4px 0 4px 14px;
+}
+.tool-settings-foot {
+	display: flex;
+	justify-content: flex-end;
+	margin-top: 18px;
+}
+.tool-reset-btn {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	font-size: 12px;
+}
+.tool-reset-btn svg {
+	width: 14px;
+	height: 14px;
+}
+.adv-tools {
+	padding: 4px 0 0 2px;
+}
+.adv-tool-group + .adv-tool-group {
+	margin-top: 2px;
+}
+.adv-tool-group-head {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	width: 100%;
+	padding: 6px 4px;
+	border: 0;
+	border-radius: 6px;
+	background: transparent;
+	color: var(--text-dim);
+	font: inherit;
+	font-size: 12.5px;
+	text-align: left;
+	cursor: pointer;
+}
+.adv-tool-group-head:hover {
+	background: var(--glow-05);
+	color: var(--text);
+}
+.adv-tool-caret {
+	width: 12px;
+	color: var(--text-faint);
+}
+.adv-tool-group-name {
+	flex: 1;
+}
+.adv-tool-group-count {
+	color: var(--text-faint);
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+}
+.adv-tool-list {
+	padding: 2px 0 6px 14px;
 }

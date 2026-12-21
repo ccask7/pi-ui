@@ -32,7 +32,6 @@ import {
 	SCHEDULE_CANCEL_TOOL_NAME,
 	SCHEDULE_LIST_TOOL_NAME,
 	SCHEDULE_TASK_TOOL_NAME,
-	SKILL_TOOL_NAME,
 	SUBAGENT_TOOL_NAMES,
 	TERMINAL_TOOL_NAMES,
 } from "../../server/tool-manager.js";
@@ -59,7 +58,6 @@ const FACTORY_TOOLS: Record<string, string[]> = {
 	makeClaimFilesTool: [CLAIM_FILES_TOOL_NAME],
 	makePlanUpdateTool: [PLAN_UPDATE_TOOL_NAME],
 	makePresentFilesTool: [PRESENT_FILES_TOOL_NAME],
-	makeSkillTool: [SKILL_TOOL_NAME],
 	makeCompactContextTool: [COMPACT_CONTEXT_TOOL_NAME],
 	makeScheduleTools: [SCHEDULE_TASK_TOOL_NAME, SCHEDULE_LIST_TOOL_NAME, SCHEDULE_CANCEL_TOOL_NAME],
 	makeEvalTool: [EVAL_TOOL_NAME],

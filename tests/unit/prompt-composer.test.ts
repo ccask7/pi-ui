@@ -261,9 +261,12 @@ describe("buildSkillsText 全文/名单模式", () => {
 		{ name: "no-body", description: "No body", filePath: "/s/no-body.md" },
 	];
 
-	it("默认名录模式：只有 available_skills 名录", () => {
-		const t = buildSkillsText(skills, "en");
+	it.each(["zh", "en"] as const)("默认名录模式用 read 读取技能文件（%s）", (lang) => {
+		const t = buildSkillsText(skills, lang);
 		expect(t).toContain("<available_skills>");
+		expect(t).toContain("<location>/s/code-review.md</location>");
+		expect(t).toContain("read");
+		expect(t).not.toMatch(/skill (tool|工具)/);
 		expect(t).not.toContain("### Skill:");
 	});
 

@@ -144,8 +144,12 @@ function MessageActionPanel({
 }) {
 	const { panelRef, pos, style } = useFloatingPanel({ anchor, onClose: close });
 	const ready = !!pos;
+	const enabledItems = () =>
+		Array.from(panelRef.current?.querySelectorAll<HTMLElement>("button:not(:disabled), select:not(:disabled)") ?? []);
 	useEffect(() => {
-		if (ready) panelRef.current?.querySelector<HTMLElement>("button, select")?.focus({ preventScroll: true });
+		if (ready) enabledItems()[0]?.focus({ preventScroll: true });
+		// panelRef 稳定；ready 变 true 时面板已挂载，直接找第一个可用条目。
+		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [ready, panelRef]);
 	return createPortal(
 		<div
@@ -160,10 +164,13 @@ function MessageActionPanel({
 			}}
 			onKeyDown={(e) => {
 				if (e.target instanceof HTMLSelectElement || (e.key !== "ArrowDown" && e.key !== "ArrowUp")) return;
-				const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>("button, select"));
+				const items = enabledItems();
+				if (items.length === 0) return;
 				const current = items.indexOf(document.activeElement as HTMLElement);
+				const delta = e.key === "ArrowDown" ? 1 : -1;
+				const next = current < 0 ? (delta > 0 ? 0 : items.length - 1) : (current + delta + items.length) % items.length;
 				e.preventDefault();
-				items[(current + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
+				items[next]?.focus();
 			}}
 			onClick={(e) => {
 				if (e.target instanceof Element && e.target.closest("button")) close();
@@ -205,8 +212,13 @@ function MessageMore({ children, feedback }: { children: ReactNode; feedback?: {
 	);
 }
 
+/** 插件动作透传的消息目标：id = 消息 ID，kind 固定 message，label = 可读摘要。 */
+export type UiActionTarget = { id: string; kind?: string; label?: string; conversationId?: string };
+
 interface MessageProps {
 	message: UiMessage;
+	/** 这条消息所属对话 ID；随插件动作目标透传，用于多会话精确回溯来源。 */
+	conversationId?: string;
 	/** 同一用户回合的聚合工作记录；未提供时兼容单消息独立渲染。 */
 	turnActivity?: TurnActivity;
 	/** toolResult messages by toolCallId (precomputed in MessageList, memoized). */
@@ -214,7 +226,10 @@ interface MessageProps {
 	liveOutputs: ReadonlyMap<string, LiveOutput>;
 	/** tool_status entries (tool_execution_end) by toolCallId. */
 	toolStatuses: ReadonlyMap<string, ToolStatus>;
-	streaming: boolean;
+	/** 当前会话是否正在生成（控制改变会话结构的操作：编辑/派生/回滚）。 */
+	isConversationStreaming: boolean;
+	/** 这条消息自身是否正在生成（控制流式渲染与复制/重试等单消息操作）。 */
+	isMessageStreaming: boolean;
 	/** True when this is the last rendered message (stream cursor + live blocks). */
 	isLast: boolean;
 	/** Edit-and-re-ask handler (user messages only). Stable identity — Message is memoized.
@@ -267,17 +282,20 @@ interface MessageProps {
 	 *  与 uiContextMessage 同一口径：数组顺序 = 渲染顺序，hidden 跳过。 */
 	uiContextToolCall?: UiSlotEntry[];
 	/** 点一个插件条目的回调（宿主按 kind 分发 view/action）。内置条目（host:msg-*）由本
-	 *  组件自己处理，不会走这里 —— 避免「宿主与组件都处理一遍」的双分发。 */
-	onUiAction?: (item: UiSlotEntry, value?: string) => void;
+	 *  组件自己处理，不会走这里 —— 避免「宿主与组件都处理一遍」的双分发。
+	 *  第三参数是触发动作的消息目标（插件据此定位整条消息与来源）。 */
+	onUiAction?: (item: UiSlotEntry, value?: string, target?: UiActionTarget) => void;
 }
 
 export const Message = memo(function Message({
 	message,
+	conversationId,
 	turnActivity,
 	toolResults,
 	liveOutputs,
 	toolStatuses,
-	streaming,
+	isConversationStreaming,
+	isMessageStreaming,
 	isLast,
 	onEdit,
 	onKillBash,
@@ -347,9 +365,11 @@ export const Message = memo(function Message({
 		: userText.split("\n").join(" ").trim();
 	// Streaming bubble with no content yet (first token not arrived) — show a
 	// visible “thinking…” placeholder instead of an invisible empty bubble.
-	const isEmptyStreaming = streaming && isLast && message.content.length === 0;
+	const isEmptyStreaming = isMessageStreaming && isLast && message.content.length === 0;
 
-	const canEdit = message.role === "user" && !streaming && !isEmptyStreaming && !!onEdit;
+	// 生成期间历史用户消息仍显示入口，但禁用（见下方 disabled）；正在生成的消息不显示。
+	const canEdit = message.role === "user" && !isMessageStreaming && !isEmptyStreaming && !!onEdit;
+	const editLocked = isConversationStreaming;
 	/** Paste/drop handler inside the edit composer — same downscale pipeline
 	 *  as the main input bar so payloads stay under the server's cap. */
 	const addEditImageFiles = async (files: File[]) => {
@@ -423,6 +443,11 @@ export const Message = memo(function Message({
 	const submitEdit = () => {
 		const text = draft.trim();
 		if (!text) return;
+		if (isConversationStreaming) {
+			// 生成期间不关闭编辑器、不丢草稿：结束时仍可直接提交。
+			pushEditNotice(t("actionsBusyHint"));
+			return;
+		}
 		onEdit?.(
 			message.id,
 			text,
@@ -448,7 +473,7 @@ export const Message = memo(function Message({
 	const wholeMarkdown = messageMarkdown(message.content);
 	/** 只有人/助手消息的文本才值得整条复制（工具卡片、附件卡各有自己的复制键）。 */
 	const canCopyWhole =
-		(message.role === "assistant" || message.role === "user") && wholeMarkdown.length > 0 && !streaming;
+		(message.role === "assistant" || message.role === "user") && wholeMarkdown.length > 0 && !isMessageStreaming;
 	// 单段原文和整条 Markdown 完全相同时只保留一个快捷复制入口。
 	const mergeBlockCopy = canCopyWhole && actionVisible("host:msg-copy-text") && actionVisible("host:msg-copy-markdown");
 	const doWholeCopy = async (id: string) => {
@@ -472,6 +497,13 @@ export const Message = memo(function Message({
 	/** 右键目标的可读名：消息纯文本截到 40 字；纯工具调用的助手消息没有文本，
 	 *  回落角色名 —— 菜单的定位信息（读屏 aria-label、宿主排障）不该是空的。 */
 	const ctxLabel = truncateText(messagePlainText(message.content), 40) || roleLabel(message.role, t);
+	/** 消息级插件动作的目标：纯文本 ID + 可读名，供记忆等插件定位整条消息与来源。 */
+	const messageTarget: UiActionTarget = {
+		id: message.id,
+		kind: "message",
+		label: ctxLabel,
+		...(conversationId ? { conversationId } : {}),
+	};
 
 	/** 该槽位当前有没有可显示的东西：一条都没有就别抢浏览器菜单
 	 *  （弹个空菜单比不弹更糟，还会顺手废掉「检查元素 / 复制」）。
@@ -499,7 +531,7 @@ export const Message = memo(function Message({
 			x: e.clientX,
 			y: e.clientY,
 			slot: "contextmenu.message",
-			target: { id: message.id, kind: "message", label: ctxLabel },
+			target: messageTarget,
 			entries: uiContextMessage ?? [],
 		});
 	};
@@ -519,8 +551,9 @@ export const Message = memo(function Message({
 							type="button"
 							key={key}
 							className="msg-action"
-							title={t("editReaskTip")}
+							title={editLocked ? t("actionsBusyHint") : t("editReaskTip")}
 							aria-label={label}
+							disabled={editLocked}
 							onClick={startEdit}
 						>
 							<FiEdit3 />
@@ -549,8 +582,10 @@ export const Message = memo(function Message({
 				divider = more.length > 0;
 				return;
 			}
-			if ((id === "host:msg-fork" || id === "host:msg-rollback") && streaming) return;
+			if ((id === "host:msg-fork" || id === "host:msg-rollback") && isMessageStreaming) return;
 			if ((id === "host:msg-copy-markdown" || id === "host:msg-copy-image") && !canCopyWhole) return;
+			// 生成期间保留入口但禁用，避免并发 fork / 回滚打断正在执行的任务。
+			const lockedByStreaming = (id === "host:msg-fork" || id === "host:msg-rollback") && isConversationStreaming;
 			if (divider) {
 				more.push(<div key={"divider-" + key} className="dd-divider" aria-hidden="true" />);
 				divider = false;
@@ -571,7 +606,7 @@ export const Message = memo(function Message({
 						title={label}
 						aria-label={label}
 						value={entry.options.some((o) => o.value === entry.value) ? entry.value : entry.options[0].value}
-						onChange={(e) => onUiAction?.(entry, e.target.value)}
+						onChange={(e) => onUiAction?.(entry, e.target.value, messageTarget)}
 					>
 						{entry.options.map((o) => (
 							<option key={o.value} value={o.value}>
@@ -595,7 +630,7 @@ export const Message = memo(function Message({
 						void doWholeCopy(id);
 						break;
 					default:
-						if (entry) onUiAction?.(entry);
+						if (entry) onUiAction?.(entry, undefined, messageTarget);
 				}
 			};
 			const hint =
@@ -605,7 +640,15 @@ export const Message = memo(function Message({
 						? t("rollbackSessionTip")
 						: entry?.hint;
 			more.push(
-				<button type="button" key={key} className="dd-item" onClick={run} title={hint ?? label} aria-label={label}>
+				<button
+					type="button"
+					key={key}
+					className="dd-item"
+					disabled={lockedByStreaming}
+					onClick={run}
+					title={lockedByStreaming ? t("actionsBusyHint") : (hint ?? label)}
+					aria-label={label}
+				>
 					{slotIcon(entry ? entry.icon : id === "host:msg-copy-image" ? "image" : "markdown")}
 					<span>{label}</span>
 					{entry?.badge && <span className="msg-action-count">{entry.badge}</span>}
@@ -620,7 +663,7 @@ export const Message = memo(function Message({
 			add("host:msg-copy-markdown", t("copyMarkdown"));
 			add("host:msg-copy-image", t("copyImage"));
 		}
-		if (message.errorMessage && isLast && !streaming && onRetry) {
+		if (message.errorMessage && isLast && !isConversationStreaming && !isMessageStreaming && onRetry) {
 			quick.push(
 				<button
 					type="button"
@@ -694,7 +737,7 @@ export const Message = memo(function Message({
 						toolResults={toolResults}
 						liveOutputs={liveOutputs}
 						toolStatuses={toolStatuses}
-						streaming={turnActivity?.streaming ?? (streaming && isLast)}
+						streaming={turnActivity?.streaming ?? ((isConversationStreaming || isMessageStreaming) && isLast)}
 						onKillBash={onKillBash}
 						toolImages={toolImages}
 						thinkingWrap={thinkingWrap}
@@ -713,7 +756,7 @@ export const Message = memo(function Message({
 					toolResults={toolResults}
 					liveOutputs={liveOutputs}
 					toolStatuses={toolStatuses}
-					streaming={streaming}
+					streaming={isMessageStreaming}
 					isLast={isLast}
 					onKillBash={onKillBash}
 					toolsWrap={toolsWrap}
@@ -887,8 +930,8 @@ export const Message = memo(function Message({
 							<button
 								type="button"
 								className="chip primary"
-								disabled={!draft.trim()}
-								title={t("reaskFromHere")}
+								disabled={!draft.trim() || editLocked}
+								title={editLocked ? t("actionsBusyHint") : t("reaskFromHere")}
 								onClick={submitEdit}
 							>
 								<FiEdit3 /> {t("reaskFromHere")}
@@ -927,7 +970,7 @@ export const Message = memo(function Message({
 								<span className="dot" />
 							</div>
 						)}
-						{streaming && isLast && !isEmptyStreaming && <span className="stream-cursor" />}
+						{isMessageStreaming && isLast && !isEmptyStreaming && <span className="stream-cursor" />}
 					</>
 				)}
 			</div>

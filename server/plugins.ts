@@ -98,6 +98,13 @@ export interface PluginToolEvent {
  * messages/streamingMessage 是服务端只读缓存对象的引用——插件只读、不得修改，
  * 要广播/持久化必须先抽成摘要（截断封顶），禁止原样下发（单条可达 200K）。
  */
+export interface PluginConversationMessage {
+	conversationId: string;
+	messageId: string;
+	role: string;
+	text: string;
+}
+
 export interface PluginConversationSnapshot {
 	conversationId: string;
 	title: string;
@@ -411,6 +418,13 @@ export interface PluginHost {
 	/** 读取当前打开对话的快照（标题/消息/流式消息/统计——轨迹视图直接显示
 	 *  打开对话的时间线，不只收录插件安装后的运行）。返回 null = 暂无对话。 */
 	getActiveConversation(): PluginConversationSnapshot | null;
+	/** 按 clientId + conversationId + messageId 精确读取一条已定稿消息。
+	 *  身份不明确、对话/消息不存在或临时会话返回 null，绝不回退到全局最近活跃会话。 */
+	getConversationMessage(
+		conversationId: string,
+		messageId: string,
+		clientId?: string,
+	): PluginConversationMessage | null;
 	/** 无头调用：把外部通道文本投给 agent（微信等，无浏览器也能跑）。
 	 *  fire-and-forget，运行结果经 onRunEvent(run_end) 按 conversationId 关联。
 	 *  需要能力 "chat"（manifest.permissions）。宿主未接 chatProvider 时拒绝。 */
@@ -1682,6 +1696,10 @@ export class PluginManager {
 	private requestContextProviders = new Map<string, Set<PluginRequestContextHandler>>();
 	/** 由 index.ts 注入：按 toolCallId 查当前工具调用的会话/项目/运行绑定。 */
 	toolBindingProvider: ((toolCallId: string) => PluginToolBinding | null) | undefined = undefined;
+	/** 由 index.ts 注入：按 clientId + conversationId + messageId 精确读取消息。 */
+	conversationMessageProvider:
+		((conversationId: string, messageId: string, clientId?: string) => PluginConversationMessage | null) | undefined =
+		undefined;
 	/** 由 index.ts 注入：按 conversationId 解析项目/会话绑定（含临时对话标记）。 */
 	conversationBindingProvider:
 		| ((
@@ -3649,6 +3667,19 @@ export class PluginManager {
 				return () => convChangeHandlers.delete(h);
 			},
 			getActiveConversation: () => self.getActiveConversation(),
+			getConversationMessage: (conversationId, messageId, clientId) => {
+				try {
+					return (
+						self.conversationMessageProvider?.(
+							String(conversationId ?? "").trim(),
+							String(messageId ?? "").trim(),
+							clientId ? String(clientId).trim() : undefined,
+						) ?? null
+					);
+				} catch {
+					return null;
+				}
+			},
 			chat: (req) => sendChat(req),
 			chatWait: async (req, opts) => {
 				try {

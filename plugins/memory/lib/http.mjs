@@ -143,29 +143,37 @@ export function createHttp(ctx) {
 			});
 		});
 		host.route("GET", "/message", (req, res) => {
-			const id = String(req?.query?.id ?? "");
+			const id = String(req?.query?.messageId ?? req?.query?.id ?? "").trim();
 			const cid = requestClientId(req);
-			const convId = String(req?.query?.conversationId ?? "") || activeConversationId();
-			const binding = resolveBinding({ ...(convId ? { conversationId: convId } : {}), ...(cid ? { clientId: cid } : {}) });
-			if (binding?.temporary) {
+			const convId = String(req?.query?.conversationId ?? "").trim();
+			if (!cid || !convId || !id) {
+				res.json({ ok: false, text: "缺少消息定位信息（clientId / conversationId / messageId）。" });
+				return;
+			}
+			const binding = resolveBinding({ conversationId: convId, clientId: cid });
+			if (!binding || binding.conversationId !== convId) {
+				res.json({ ok: false, text: "找不到该对话或无权读取。" });
+				return;
+			}
+			if (binding.temporary) {
 				res.json({ ok: false, text: "临时对话不读取插件记忆，也不保存。" });
 				return;
 			}
 			try {
-				const snap = host.getActiveConversation?.();
-				const target = id ? (snap?.messages ?? []).find((m) => String(m?.id) === id) : null;
-				if (!target) {
-					res.json({ ok: false, text: "找不到该消息（可能已切换对话或已删除）。" });
+				const msg =
+					typeof host.getConversationMessage === "function"
+						? host.getConversationMessage(convId, id, cid)
+						: null;
+				if (!msg || msg.conversationId !== convId || msg.messageId !== id) {
+					res.json({ ok: false, text: "找不到该消息（可能仍在生成、已切换对话或已删除）。" });
 					return;
 				}
-				const parts = [];
-				for (const b of target.content ?? []) { if (b && typeof b === "object" && typeof b.text === "string") parts.push(b.text); }
 				res.json({
 					ok: true,
-					conversationId: convId,
-					messageId: id,
-					role: target.role,
-					text: parts.join("\n").slice(0, 4000),
+					conversationId: msg.conversationId,
+					messageId: msg.messageId,
+					role: msg.role,
+					text: String(msg.text ?? "").slice(0, 4000),
 				});
 			} catch {
 				res.json({ ok: false, text: "读取消息失败。" });

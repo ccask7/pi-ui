@@ -38,6 +38,8 @@ export interface MarkerHost {
 	refreshMarkers: () => void;
 	/** 面向模型/工具返回字符串的服务端语言（默认英文）；推给 UI 的 notice 仍走 text+textEn 双字段。 */
 	lang?: () => ServerLang;
+	/** 会话标题生成方式（first = 本地首条消息，默认；ai = 首次回复允许 AI 自动命名一次）。 */
+	titleSource?: () => "first" | "ai";
 }
 
 export class MarkerService {
@@ -71,9 +73,16 @@ export class MarkerService {
 		return this.host.lang?.() ?? "en";
 	}
 
+	/** AI 自动命名是否开启（默认关闭：titleSource = first）。 */
+	private aiRenameAllowed(): boolean {
+		return this.host.titleSource?.() === "ai";
+	}
+
 	buildGuidance(): string {
 		if (!this.settings.markersEnabled) return "";
 		const disabled = new Set(this.settings.disabledMarkers);
+		// 默认关闭 AI 重命名标记：不把 conv:rename 引导送进系统提示词。
+		if (!this.aiRenameAllowed()) disabled.add("conv");
 		const lines = collectGuidance(disabled, this.lang());
 		if (lines.length === 0) return "";
 		// The dynamic lines ride the `{lines}` slot so translator packs can
@@ -207,6 +216,8 @@ export class MarkerService {
 
 		for (const token of tokens) {
 			if (disabled.has(token.tool)) continue;
+			// AI 自动命名关闭时服务端直接忽略 conv:rename 标记（不只靠提示词约束模型）。
+			if (token.tool === "conv" && !this.aiRenameAllowed()) continue;
 			const marker = getMarker(token.tool);
 			if (!marker) continue;
 			const state = getOrInit(token.tool) as never;

@@ -185,6 +185,8 @@ export interface ChatState {
 	goal: GoalStatus;
 	/** Settings-panel state (system prompt, skill/extension toggles, presets). */
 	settings: UiSettingsState | null;
+	/** 工具设置页按需 LSP 依赖检查的最近一次响应（reqId + cwd 由调用方匹配，忽略过期响应）。 */
+	lspAvailability?: { reqId: number; cwd: string; status: "available" | "missing" | "error" } | null;
 	/** AI-started background servers (managed from the 后台任务 panel). The
 	 *  list lives on the client session, so it survives conversation ends. */
 	bgServers: BgServer[];
@@ -414,6 +416,7 @@ type Action =
 	| { type: "terminal_active"; id: string }
 	| { type: "goal_status"; status: GoalStatus }
 	| { type: "settings"; settings: UiSettingsState }
+	| { type: "lsp_availability"; reqId: number; cwd: string; status: "available" | "missing" | "error" }
 	| { type: "bg_servers"; servers: BgServer[] }
 	| { type: "scheduler_tasks"; tasks: SchedulerTaskView[] }
 	| { type: "plugins"; plugins: UiPluginInfo[]; epoch: number }
@@ -726,6 +729,10 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
 			return { ...state, goal: action.status };
 		case "settings":
 			return { ...state, settings: action.settings };
+		case "lsp_availability":
+			// 乱序旧响应不得覆盖已匹配的更新结果（reqId 跨挂载单调递增）。
+			if (state.lspAvailability && state.lspAvailability.reqId > action.reqId) return state;
+			return { ...state, lspAvailability: action };
 		case "bg_servers":
 			return { ...state, bgServers: action.servers };
 		case "scheduler_tasks":
@@ -913,6 +920,7 @@ export function initialChatState(): ChatState {
 		bgServers: [],
 		schedulerTasks: [],
 		settings: null,
+		lspAvailability: null,
 		fetchModelsResult: null,
 		testModelConnectionResult: null,
 		refreshProviderResult: null,
@@ -1486,6 +1494,9 @@ export function useChat() {
 					break;
 				case "settings_state":
 					dispatch({ type: "settings", settings: msg.settings });
+					break;
+				case "lsp_availability":
+					dispatch({ type: "lsp_availability", reqId: msg.reqId, cwd: msg.cwd, status: msg.status });
 					break;
 				case "bg_servers":
 					dispatch({ type: "bg_servers", servers: msg.servers });

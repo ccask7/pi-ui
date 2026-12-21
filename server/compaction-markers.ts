@@ -74,12 +74,21 @@ function parentIdOf(entry: Record<string, unknown>): string | null {
 	return typeof p === "string" ? p : null;
 }
 
+/** 一次扫描同时返回修复结果和尾部检查所需的已解析记录（调用方只在本次操作内短期使用）。 */
+export interface TranscriptScanResult {
+	result: TranscriptRepairResult;
+	/** 所有成功解析的 JSONL 值（保持原文件顺序，脏行/空行已跳过）。 */
+	entries: unknown[];
+	/** 原文件最后一个带字符串 id 的有效记录 id。 */
+	lastId: string | null;
+}
+
 /**
- * 修复会话转录文本。健康文件原样返回（changed=false，text === raw）。
+ * 修复会话转录文本并保留本次解析结果。健康文件原样返回（changed=false，text === raw）。
  * 有坏必修：pending 残留→删（子节点旁路）；重复 id→首个保留、其余改名，
  * 引用改指最近前序同名；残余环→截断。调用方负责落盘＋备份（见 repairSessionFile）。
  */
-export function repairSessionTranscript(raw: string): TranscriptRepairResult {
+export function scanSessionTranscript(raw: string): TranscriptScanResult {
 	const result: TranscriptRepairResult = {
 		text: raw,
 		changed: false,
@@ -90,12 +99,16 @@ export function repairSessionTranscript(raw: string): TranscriptRepairResult {
 		interrupted: false,
 	};
 	const lines = raw.split("\n");
+	const parsedEntries: unknown[] = [];
+	let lastId: string | null = null;
 	const slots: Slot[] = lines.map((line) => {
 		if (!line.trim()) return { raw: line, entry: null, removed: false, dirty: false, finalId: null };
 		try {
 			const parsed: unknown = JSON.parse(line);
+			parsedEntries.push(parsed);
 			if (typeof parsed === "object" && parsed !== null) {
 				const id = (parsed as { id?: unknown }).id;
+				if (typeof id === "string") lastId = id;
 				return {
 					raw: line,
 					entry: parsed as Record<string, unknown>,
@@ -221,33 +234,37 @@ export function repairSessionTranscript(raw: string): TranscriptRepairResult {
 
 	// 第 3 步：残余环截断（纵深防御——前两步之后正常已无环）。
 	// byId 语义与 SDK 一致：同名取其一（此时已无重复）。
+	// checked 记录本次调用中已确认无环（或已断环）的节点，避免健康长链逐节点
+	// 重复回溯祖先；每条边在整次修复里最多展开一次，整体 O(n)。
 	if (live.length > 0) {
 		const byId = new Map<string, Slot>();
 		for (const s of live) if (s.finalId !== null) byId.set(s.finalId, s);
+		const checked = new Set<string>();
 		for (const s of live) {
-			if (!s.entry) continue;
-			const seen = new Set<string>([s.finalId as string]);
+			if (!s.entry || s.finalId === null || checked.has(s.finalId)) continue;
+			const seen = new Set<string>([s.finalId]);
 			let prev = s;
 			let cur = parentIdOf(s.entry);
-			while (cur !== null) {
+			while (cur !== null && !checked.has(cur)) {
 				if (seen.has(cur)) {
 					prev.entry!.parentId = null;
 					prev.dirty = true;
 					result.cyclesBroken += 1;
 					break;
 				}
-				seen.add(cur);
 				const next = byId.get(cur);
 				if (!next?.entry) break;
+				seen.add(cur);
 				prev = next;
 				cur = parentIdOf(next.entry);
 			}
+			for (const id of seen) checked.add(id);
 		}
 	}
 
 	const anyChange =
 		result.removedPending > 0 || result.renamedIds > 0 || result.rewiredParents > 0 || result.cyclesBroken > 0;
-	if (!anyChange) return result;
+	if (!anyChange) return { result, entries: parsedEntries, lastId };
 	result.changed = true;
 	result.interrupted = result.removedPending > 0;
 	const out: string[] = [];
@@ -256,7 +273,12 @@ export function repairSessionTranscript(raw: string): TranscriptRepairResult {
 		out.push(s.dirty && s.entry ? JSON.stringify(s.entry) : s.raw);
 	}
 	result.text = out.join("\n");
-	return result;
+	return { result, entries: parsedEntries, lastId };
+}
+
+/** 兼容入口：只返回修复结果。 */
+export function repairSessionTranscript(raw: string): TranscriptRepairResult {
+	return scanSessionTranscript(raw).result;
 }
 
 export interface SessionFileRepair extends TranscriptRepairResult {
@@ -265,27 +287,49 @@ export interface SessionFileRepair extends TranscriptRepairResult {
 	backup: string | null;
 }
 
+export interface SessionFileRepairScan {
+	repair: SessionFileRepair | null;
+	/** 仅当文件健康、未改写时提供：原文本与已解析记录，供同一轮尾部检查复用。 */
+	healthy?: {
+		raw: string;
+		entries: unknown[];
+		lastId: string | null;
+	};
+}
+
 /**
- * 落盘版修复：健康文件只读不写；坏文件先写 <原名>.bak（已存在则保留最早那份，
- * 不覆盖），再写回修复文本。读失败/写失败返回 null（调用方按原错误继续抛）。
+ * 落盘版修复（带一次扫描结果）：健康文件只读不写并返回已解析记录；坏文件先写
+ * <原名>.bak（已存在则保留最早那份，不覆盖），再写回修复文本。读失败/写失败
+ * repair 为 null（调用方走原有回退路径）。
  */
-export function repairSessionFile(filePath: string): SessionFileRepair | null {
+export function repairSessionFileWithScan(filePath: string): SessionFileRepairScan {
 	let raw: string;
 	try {
 		raw = readFileSync(filePath, "utf8");
 	} catch {
-		return null;
+		return { repair: null };
 	}
-	const r = repairSessionTranscript(raw);
-	if (!r.changed) return { ...r, file: filePath, backup: null };
+	const scan = scanSessionTranscript(raw);
+	const r = scan.result;
+	if (!r.changed) {
+		return {
+			repair: { ...r, file: filePath, backup: null },
+			healthy: { raw, entries: scan.entries, lastId: scan.lastId },
+		};
+	}
 	try {
 		const bak = `${filePath}.bak`;
 		if (!existsSync(bak)) writeFileSync(bak, raw, "utf8");
 		writeFileSync(filePath, r.text, "utf8");
-		return { ...r, file: filePath, backup: bak };
+		return { repair: { ...r, file: filePath, backup: bak } };
 	} catch {
-		return null;
+		return { repair: null };
 	}
+}
+
+/** 兼容入口：文件健康打开前不写、无备份。 */
+export function repairSessionFile(filePath: string): SessionFileRepair | null {
+	return repairSessionFileWithScan(filePath).repair;
 }
 
 /** 链损坏的典型报错（SDK getBranch 死循环 → V8 RangeError）。 */

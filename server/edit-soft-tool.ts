@@ -418,8 +418,8 @@ export function makeEditSoftTool(fallbackCwd: string, getLang?: () => ServerLang
 		name: SOFT_EDIT_TOOL_NAME,
 		label: "Edit (indentation-insensitive)",
 		description: bilingual(
-			"Edit a single file using text replacement that is tolerant of indentation. Every edits[].oldText is matched to the file by line content: leading whitespace (spaces/tabs) differences between your oldText and the file are ignored, so an edit does not fail just because the indentation differs. Use this when the built-in edit tool rejects your oldText due to a whitespace mismatch (common in JS/JSON/etc.). Prefer whole-line/whole-block oldText. newText is written exactly as provided.",
-			"用对缩进不敏感的文本替换编辑单个文件。每个 edits[].oldText 按行内容与文件匹配：oldText 与文件之间的行首空白（空格/制表符）差异会被忽略，因此不会仅因缩进不同而失败。当内置 edit 工具因空白不匹配拒绝你的 oldText 时使用本工具（常见于 JS/JSON 等）。oldText 尽量按整行/整块提供。newText 按原样写入。",
+			"Fallback editor: edit one existing file by text replacement, ignoring leading-whitespace differences between edits[].oldText and the file. Use it ONLY when the built-in edit tool rejects your oldText because of indentation/spacing (common in JS/JSON); prefer edit/patch otherwise. Use whole-line blocks for oldText; newText is written verbatim (your indentation becomes the file indentation).",
+			"兜底编辑工具：按文本替换修改单个已有文件，匹配时忽略 oldText 与文件之间的行首空白差异。仅当内置 edit 工具因缩进/空白不匹配拒绝 oldText 时使用（常见于 JS/JSON）；其余情况优先用 edit/patch。oldText 尽量用整行整块；newText 按原样写入（你的缩进即文件缩进）。",
 		),
 		promptSnippet: bilingual(
 			"edit a file tolerating indentation differences (whitespace-insensitive match)",

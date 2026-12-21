@@ -13,9 +13,10 @@
  * - 闲置自动回收：15 分钟无请求自动休眠退出，释放系统内存。
  */
 
-import { spawn, execSync, type ChildProcess } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { spawn, type ChildProcess } from "node:child_process";
+import { constants, existsSync, readFileSync } from "node:fs";
+import { access, stat } from "node:fs/promises";
+import { delimiter, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -109,41 +110,160 @@ function getLanguageForPath(filePath: string): { langKey: string; config: Langua
 	return null;
 }
 
-/** 探测二进制是否可在当前系统执行（PATH 或 workspace node_modules/.bin） */
-function resolveBinary(cmd: string, cwd: string): string | null {
-	const isWin = process.platform === "win32";
-	const candidates: string[] = [];
+const SERVER_BINS = [
+	...new Set(Object.values(LANGUAGE_SERVER_CATALOG).flatMap((c) => c.commands.map((cmd) => cmd.bin))),
+];
+const BINARY_EXTENSIONS = process.platform === "win32" ? [".exe", ".cmd", ".com", ".bat"] : [""];
+/** 设置页单次依赖检查的等待上限（超时按 error 处理，停止继续派发候选查询）。 */
+export const LSP_CHECK_TIMEOUT_MS = 3000;
+const LSP_CHECK_CONCURRENCY = 8;
 
-	if (isAbsolute(cmd)) {
-		candidates.push(cmd);
-	} else {
-		// 1. 本地 node_modules/.bin
-		const localBin = resolve(cwd, "node_modules", ".bin", cmd);
-		candidates.push(localBin);
-		if (isWin) {
-			candidates.push(`${localBin}.cmd`);
-			candidates.push(`${localBin}.exe`);
-		}
-		// 2. 系统 PATH 候选
-		candidates.push(cmd);
-		if (isWin) {
-			candidates.push(`${cmd}.cmd`);
-			candidates.push(`${cmd}.exe`);
-		}
-	}
+/** 仅用于测试/诊断：二进制定位实际发起的文件系统查询次数（不跨项目缓存结果）。 */
+let probeCount = 0;
+export function lspProbeCount(): number {
+	return probeCount;
+}
+export function resetLspProbeCount(): void {
+	probeCount = 0;
+}
 
-	for (const cand of candidates) {
-		if (isAbsolute(cand) && existsSync(cand)) return cand;
-	}
+function pathDirectories(path: string): string[] {
+	return [
+		...new Set(
+			path
+				.split(delimiter)
+				.map((dir) => dir.replace(/^"|"$/g, "").trim())
+				.filter(Boolean),
+		),
+	];
+}
 
-	// 尝试 where / which 嗅探
+interface CheckContext {
+	deadline: number;
+	cancelled: boolean;
+}
+
+function ensureAlive(ctx: CheckContext): void {
+	if (ctx.cancelled || Date.now() > ctx.deadline) throw new Error("LSP availability check timed out");
+}
+
+/** 只检查实际文件（目录不算）：POSIX 还要求可执行权限；不执行候选程序。
+ *  - ENOENT/ENOTDIR（文件不存在）与 X_OK 拒绝（不可执行）视为「不是候选」；
+ *  - 其余文件系统错误（权限/IO 异常）向上抛，最终归为 error 而不是误报 missing。 */
+async function isExecutableFile(file: string): Promise<boolean> {
+	probeCount++;
+	let st;
 	try {
-		const checkCmd = isWin ? `where "${cmd}"` : `which "${cmd}"`;
-		const out = execSync(checkCmd, { stdio: ["ignore", "pipe", "ignore"], encoding: "utf8" }).trim();
-		if (out) return out.split(/\r?\n/)[0];
-	} catch {}
+		st = await stat(file);
+	} catch (err) {
+		const code = (err as NodeJS.ErrnoException | undefined)?.code;
+		if (code === "ENOENT" || code === "ENOTDIR") return false;
+		throw err;
+	}
+	if (!st.isFile()) return false;
+	if (process.platform !== "win32") {
+		try {
+			await access(file, constants.X_OK);
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException | undefined)?.code;
+			if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES" || code === "EPERM") return false;
+			throw err;
+		}
+	}
+	return true;
+}
 
+async function findBinaryInDir(dir: string, cmd: string): Promise<string | null> {
+	const base = isAbsolute(cmd) ? cmd : resolve(dir, cmd);
+	for (const ext of BINARY_EXTENSIONS) {
+		const file = base + ext;
+		if (await isExecutableFile(file)) return file;
+	}
 	return null;
+}
+
+/** 在若干目录里找任一给定命令（并发受限、命中即停、超时/取消抛错）。 */
+async function findAnyInDirs(bins: readonly string[], dirs: readonly string[], ctx: CheckContext): Promise<boolean> {
+	if (dirs.length === 0 || bins.length === 0) return false;
+	const total = dirs.length * bins.length;
+	let next = 0;
+	let found = false;
+	const worker = async (): Promise<void> => {
+		while (!found) {
+			ensureAlive(ctx);
+			const i = next++;
+			if (i >= total) return;
+			const dir = dirs[Math.floor(i / bins.length)];
+			const bin = bins[i % bins.length];
+			if (await findBinaryInDir(dir, bin)) {
+				if (ctx.cancelled) throw new Error("LSP availability check timed out");
+				found = true;
+				return;
+			}
+		}
+	};
+	const workers = Math.min(LSP_CHECK_CONCURRENCY, total);
+	await Promise.all(Array.from({ length: workers }, worker));
+	return found;
+}
+
+/** 项目 node_modules/.bin 优先，再查系统 PATH；返回可执行文件路径或 null。 */
+async function resolveBinaryAsync(cmd: string, cwd: string, ctx: CheckContext): Promise<string | null> {
+	for (const dir of [join(cwd, "node_modules", ".bin"), ...pathDirectories(process.env.PATH ?? "")]) {
+		ensureAlive(ctx);
+		const found = await findBinaryInDir(dir, cmd);
+		if (found) {
+			if (ctx.cancelled) throw new Error("LSP availability check timed out");
+			return found;
+		}
+	}
+	return null;
+}
+
+export type LspAvailabilityStatus = "available" | "missing" | "error";
+
+/** 相同项目同时进行的检查复用一个进行中的 Promise；完成/超时后立即清理，不缓存结果。 */
+const checkInFlight = new Map<string, Promise<LspAvailabilityStatus>>();
+
+/**
+ * 工具设置页的按需异步依赖检查（不阻塞事件循环、不启动进程、不广播设置）。
+ * 至少一种受支持语言的候选命令可用 → available；查无结果 → missing；超时/异常 → error。
+ * 超时由独立的定时器严格保证（不等慢文件系统查询返回），并立即清理进行中任务以便重试。
+ */
+export function checkLspAvailability(
+	cwd: string,
+	timeoutMs: number = LSP_CHECK_TIMEOUT_MS,
+): Promise<LspAvailabilityStatus> {
+	if (!cwd || !cwd.trim() || !(timeoutMs > 0)) return Promise.resolve("error");
+	const key = resolve(cwd);
+	const existing = checkInFlight.get(key);
+	if (existing) return existing;
+	const ctx: CheckContext = { deadline: Date.now() + timeoutMs, cancelled: false };
+	let timer: ReturnType<typeof setTimeout> | undefined;
+	let task!: Promise<LspAvailabilityStatus>;
+	const work = (async (): Promise<LspAvailabilityStatus> => {
+		try {
+			const localDir = join(key, "node_modules", ".bin");
+			if (await findAnyInDirs(SERVER_BINS, [localDir], ctx)) return "available";
+			if (await findAnyInDirs(SERVER_BINS, pathDirectories(process.env.PATH ?? ""), ctx)) return "available";
+			return "missing";
+		} catch {
+			return "error";
+		}
+	})();
+	const timeout = new Promise<LspAvailabilityStatus>((resolve) => {
+		timer = setTimeout(() => {
+			ctx.cancelled = true;
+			resolve("error");
+		}, timeoutMs);
+		timer.unref?.();
+	});
+	task = Promise.race([work, timeout]).finally(() => {
+		if (timer) clearTimeout(timer);
+		if (checkInFlight.get(key) === task) checkInFlight.delete(key);
+	});
+	checkInFlight.set(key, task);
+	return task;
 }
 
 // ----------------------------------------------------------------------------
@@ -179,7 +299,7 @@ export class LspClient {
 		this.proc = spawn(this.binPath, this.binArgs, {
 			cwd: this.projectCwd,
 			stdio: ["pipe", "pipe", "pipe"],
-			shell: process.platform === "win32" && this.binPath.endsWith(".cmd"),
+			shell: process.platform === "win32" && /\.(cmd|bat)$/i.test(this.binPath),
 		});
 
 		this.proc.stdout?.on("data", (chunk: Buffer) => this.handleData(chunk));
@@ -427,24 +547,23 @@ class LspServerPool {
 
 		const poolKey = `${projectCwd}::${langInfo.langKey}`;
 		const client = this.pool.get(poolKey);
-		if (client) {
+		if (client && client.isAlive()) {
 			client.touch();
 			return { client };
 		}
+		if (client) this.pool.delete(poolKey);
 
 		const pending = this.inFlight.get(poolKey);
-		if (pending) {
-			return pending;
-		}
+		if (pending) return pending;
 
-		const task = (async () => {
-			// 寻找可用命令
+		const checkCtx: CheckContext = { deadline: Date.now() + LSP_CHECK_TIMEOUT_MS, cancelled: false };
+		const task = (async (): Promise<{ client: LspClient } | { error: string }> => {
+			// 先识别语言，再按该语言的候选命令顺序异步定位；只在真正调用时发生。
 			let resolvedBin: string | null = null;
 			let resolvedArgs: string[] = [];
 			let hint = "";
-
 			for (const cmd of langInfo.config.commands) {
-				const found = resolveBinary(cmd.bin, projectCwd);
+				const found = await resolveBinaryAsync(cmd.bin, projectCwd, checkCtx);
 				if (found) {
 					resolvedBin = found;
 					resolvedArgs = cmd.args;
@@ -482,13 +601,18 @@ class LspServerPool {
 				return { client: newClient };
 			} catch (err) {
 				return { error: `Failed to start ${langInfo.config.languageId} language server: ${(err as Error).message}` };
-			} finally {
-				this.inFlight.delete(poolKey);
 			}
 		})();
 
+		// 清理覆盖命令查找、未安装、启动失败、异常与成功全部分支（失败也能立即重试）。
 		this.inFlight.set(poolKey, task);
-		return task;
+		try {
+			return await task;
+		} catch (err) {
+			return { error: `Failed to start ${langInfo.config.languageId} language server: ${(err as Error).message}` };
+		} finally {
+			if (this.inFlight.get(poolKey) === task) this.inFlight.delete(poolKey);
+		}
 	}
 
 	async shutdownAll(): Promise<void> {

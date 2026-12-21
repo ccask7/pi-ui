@@ -50,7 +50,9 @@
         AGENTS.MD > CLAUDE.md > CLAUDE.MD；全局 agentDir 一份 + cwd 逐级向上，
         包装成 <project_context><project_instructions path="…">…</project_instructions></project_context>。
     技能段：可见技能（disableModelInvocation=false）formatSkillsForPrompt 输出；
-        read 工具不可用时省略。ccui skillsOverride 按禁用集过滤。
+        ccui skillsOverride 按预设、禁用集和子代理白名单过滤。默认与组合提示词均引导模型
+        用 read 读取名录中 location 指向的文件，保留 /skill:name 和可选的全文注入。
+        技能在「设置 → 技能」中管理，无独立的 skill 工具开关。
     工作目录行：`Current working directory: <正斜杠 cwd>`。
     Pi 包路径（README.md / docs / examples）：随安装位置解析一次
         （require.resolve("@earendil-works/pi-coding-agent/package.json")）。

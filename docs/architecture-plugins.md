@@ -36,6 +36,7 @@
 | `host.onToolPost(h)`                 | 工具 post 编辑（仅 bash/read）：回 content 换正文（脱敏/改写）、additionalContext 补上下文；逐个合并，抛错跳过；要 tools 族 |
 | `host.onRunEvent(h)`                 | 订阅运行轨迹事件（run_start/message/tool_start/tool_end/turn_*/run_end，pi 引擎；轨迹/时间线插件聚合「任务→思考→工具→文件→结果」用，payload 已截断封顶）                                                                                                                                                                           |
 | `host.getActiveConversation()`       | 读取当前打开对话的快照（标题/消息/流式消息/统计——轨迹视图直接显示打开对话的时间线；只读引用，广播前必须抽摘要，禁止原样下发）                                                                                                                                                                                                      |
+| `host.getConversationMessage(convId, messageId, clientId)` | 按 clientId + conversationId + messageId 精确读取一条已定稿消息；身份缺失、未知/临时会话返回 null，禁止回退全局最近活跃会话 |
 | `host.onConversationChanged(h)`      | 订阅「当前打开对话变了」（切历史会话/切 running 对话/新对话/切项目——轨迹类插件靠它重拉时间线，不等轮询）                                                                                                                                                                                                                           |
 | `host.registerAgentTool(tool)`       | 注册供 AI 调用的工具，返回注销函数                                                                                                                                                                                                                                                                                                 |
 | `host.onAttach(h)`                   | 注册「新客户端接入」钩子（每次浏览器 attach，含 plugins_reload 后的重接入）                                                                                                                                                                                                                                                        |
@@ -338,7 +339,7 @@ slot 框架的原则是「插件声明、宿主渲染」——插件碰不到宿
 | `bottombar`            | 底栏（连接状态 / 上下文 / 成本那一条）                                                                       |
 | `composer.leading`     | 输入框前置区（文件上传按钮左侧，纯插件新增位）                                                               |
 | `composer.actions`     | 输入框动作区（上传按钮右侧到发送按钮之间）                                                                   |
-| `message.actions`      | 消息悬停或键盘聚焦时显示编辑重问和复制纯文本，分支、回滚、其他导出及插件条目收在「更多」中 |
+| `message.actions`      | 消息悬停或键盘聚焦时显示编辑重问和复制纯文本，分支、回滚、其他导出及插件条目收在「更多」中；插件动作回调携带第三参数 `{ id, kind: "message", label, conversationId }`，供记忆等插件按会话精确定位整条消息与来源；菜单聚焦与方向键导航跳过 disabled 项 |
 | `rightpanel.tabs`      | 右栏 tab（默认是文件树）                                                                                     |
 | `contextmenu.topbar`   | 顶栏条目右键菜单                                                                                             |
 | `contextmenu.message`  | 消息右键菜单                                                                                                 |

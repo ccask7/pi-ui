@@ -145,7 +145,7 @@ export type PluginTopbarActionHandler = (
 	itemId: string,
 	value?: string,
 	/** 右键菜单（contextmenu.*）点过来的目标：{ id: wire 路径, kind: file/dir/list…, label }；非菜单触发时缺席。 */
-	target?: { id: string; kind?: string; label?: string },
+	target?: { id: string; kind?: string; label?: string; conversationId?: string },
 ) => void;
 
 /** 特权 DOM 插件的稳定挂载点（`data-pi-anchor`，跨版本保持；宿主只保证这三个存在）。 */
@@ -860,7 +860,7 @@ export async function triggerPluginUiAction(
 		loadBundle?: (pluginId: string) => Promise<boolean>;
 		waitMs?: number;
 		value?: string;
-		target?: { id: string; kind?: string; label?: string };
+		target?: { id: string; kind?: string; label?: string; conversationId?: string };
 	},
 ): Promise<boolean> {
 	const fire = (key: string): boolean => {

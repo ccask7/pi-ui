@@ -205,13 +205,10 @@ export function makeDelegateTaskTool(host: SubagentToolHost, lang?: () => Server
 		name: DELEGATE_TOOL_NAME,
 		label: "Delegate task",
 		description: bilingual(
-			"Delegate ONE well-defined task to a specialist subagent template with a structured six-section brief " +
-				"(TASK / EXPECTED OUTCOME / REQUIRED TOOLS / MUST DO / MUST NOT DO / CONTEXT). The brief is validated " +
-				"server-side: missing or vague sections are rejected with an error, so fill every section concretely. " +
-				"Prefer this over subagent_spawn when the work fits a specialist template. The delegation spawns a real " +
-				"subagent conversation (visible in the left running list); use subagent_wait_all / subagent_get_result to " +
-				"collect results, subagent_steer to redirect, subagent_stop to stop. For follow-ups continue the SAME " +
-				"subagent session instead of delegating again.",
+			"Delegate ONE well-defined task to a specialist subagent template with a validated six-section brief " +
+				"(TASK / EXPECTED OUTCOME / REQUIRED TOOLS / MUST DO / MUST NOT DO / CONTEXT); missing or vague sections are rejected. " +
+				"Use it when the work matches a specialist template's domain — for free-form subagent work without a template use subagent_spawn instead. " +
+				"It spawns a real subagent conversation; collect with subagent_wait_all / subagent_get_result, redirect with subagent_steer, stop with subagent_stop, and continue the SAME subagent session for follow-ups.",
 			"把一个定义清楚的任务派给 specialist 子代理模板，派单文本是结构化六段 " +
 				"（TASK / EXPECTED OUTCOME / REQUIRED TOOLS / MUST DO / MUST NOT DO / CONTEXT）。六段在服务端校验：" +
 				"缺段或含糊直接报错打回，所以每段都要写实在。任务适合 specialist 模板时优先用它而不是 subagent_spawn。" +

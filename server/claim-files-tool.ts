@@ -45,14 +45,12 @@ export function makeClaimFilesTool(host: ClaimFilesHost, lang?: () => ServerLang
 		name: CLAIM_FILES_TOOL_NAME,
 		label: "Claim files to avoid parallel conflicts",
 		description: bilingual(
-			"Declare which files you are about to edit so parallel runs in the same project can steer clear (advisory only — it never blocks edits). " +
-				"action=claim reserves paths for THIS conversation (first wins; already claimed by others is reported, not overridden); action=release frees yours (no paths = all yours); action=list shows this project's claim table. " +
-				"Claims expire after ~30 min idle (each of your prompts refreshes them) and are released when the conversation closes. " +
-				"Paths must stay inside the project directory. Only pi-engine conversations can claim (no customTool surface on DSH).",
-			"声明你要改哪些文件，让同项目的并行对话绕行（纯建议，不拦任何编辑）。" +
-				"action=claim 把路径记到本对话名下（先到先得；别人已认领的会告诉你，不抢占）；action=release 放掉你自己的（不给 paths = 全放）；action=list 看本项目的认领表。" +
-				"认领闲置约 30 分钟过期（你每次发 prompt 自动续期），对话关闭时释放。" +
-				"路径必须在项目目录内。只有 pi 引擎对话能认领（DSH 无 customTool 注册面）。",
+			"Advisory file claims for parallel work in the same project: announce paths before editing so another run can avoid them (never blocks edits). " +
+				"Use only when parallel work is likely; skip it in single-run tasks. action=claim reserves paths for THIS conversation (first wins; others' claims are reported, not overridden); action=release frees yours (no paths = all yours); action=list shows the project claim table. " +
+				"Claims expire after ~30 min idle (each prompt refreshes them) and are released when the conversation closes. Paths must stay inside the project directory. pi engine only (no customTool surface on DSH).",
+			"并行工作时的事前协商：编辑前声明要改的路径，让同项目其他运行避开（纯建议，不拦编辑）。" +
+				"只在可能并行时使用，单线任务不必调用。action=claim 把路径记到本对话名下（先到先得；别人已认领的会告知，不抢占）；action=release 放掉自己的（不给 paths = 全放）；action=list 看本项目认领表。" +
+				"认领闲置约 30 分钟过期（每次发 prompt 自动续期），对话关闭时释放。路径必须在项目目录内。仅 pi 引擎可用（DSH 无 customTool 注册面）。",
 		),
 		promptSnippet: "claim files you are about to edit (advisory, first-wins) so parallel runs steer clear",
 		parameters: Type.Object({

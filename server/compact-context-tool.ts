@@ -111,8 +111,8 @@ export function makeCompactContextTool(host: CompactContextHost, lang?: () => Se
 		name: COMPACT_CONTEXT_TOOL_NAME,
 		label: "Compact conversation context based on current issue",
 		description: bilingual(
-			"Compress/compact the conversation context based on the current task or problem. You can specify what context to preserve (key decisions, code structure, requirements related to the current issue) and what to drop or summarize heavily (unrelated explorations, verbose tool outputs, resolved debugging steps). You can also control the compaction scope by setting how many recent tokens to keep untouched. Compaction executes when the current turn/run settles, refreshing the context for subsequent turns.",
-			"根据当前任务或问题主动压缩上下文。你可以自主指定需要保留的关键信息（与当前问题相关的决策、代码结构、核心规范）以及需要丢弃或深度压缩的无关内容（无关探索、冗长输出、已解决的历史排查）。还可以通过指定保留最近的 token 数量来控制压缩范围。压缩将在本轮结束后立即执行，并在后续对话中生效。",
+			"Proactively compact the conversation history around the current task. Unlike the automatic context-limit compaction, you decide the focus: state in 'focus' what to keep (decisions, specs, active changes) and what to drop (failed attempts, verbose outputs, resolved debugging). Optionally keep the most recent N tokens untouched. Compaction runs right after the current turn settles and applies to later turns.",
+			"按当前任务主动压缩对话历史。与到上限后的自动压缩不同，由你指定压缩重点：在 focus 里写明要保留什么（决策、规范、当前改动）与要丢弃什么（失败尝试、冗长输出、已解决的排查），可选保留最近 N 个 token 不动。压缩在本轮结束后立即执行，并作用于后续轮次。",
 		),
 		promptSnippet: "proactively compact conversation context focusing on the current issue",
 		promptGuidelines: [

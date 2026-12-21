@@ -725,6 +725,8 @@ export type ClientMessage =
 	// -- settings (system prompt / skills / extensions / presets) ------------
 	/** Request the current settings state (also pushed automatically on attach). */
 	| { type: "get_settings" }
+	/** On-demand LSP dependency check from the tools settings page (reqId echoed; cwd fixed to the requesting client). */
+	| { type: "check_lsp_availability"; reqId: number }
 	/** Read-only MCP catalog for the capabilities panel. */
 	| { type: "list_mcp_servers" }
 	/** Apply a partial settings update: compose template / per-source overrides or
@@ -742,6 +744,8 @@ export type ClientMessage =
 			disabledExtensions?: string[];
 			/** 统一 Agent 工具禁用名单（见 server/tool-manager.ts；live 生效无需 reload）。 */
 			disabledAgentTools?: string[];
+			/** 会话标题生成方式：first = 首条消息（默认）；ai = 首次回复允许 AI 自动命名一次。 */
+			titleSource?: "first" | "ai";
 			/** 插件 AI 工具禁用名单（工具名；live 生效无需 reload）。 */
 			disabledPluginTools?: string[];
 			/** Installed UI plugins hidden in the settings panel (UI-only toggle,
@@ -769,8 +773,8 @@ export type ClientMessage =
 			/** 工具执行审批（人机协同）总开关（默认开）。关 → 一切审批都不弹：内置高危
 			 *  检测直接放行、插件 pre guard 的 ask 也按放行处理（纯运行开关，live 生效，无需 reload）。 */
 			toolApprovalEnabled?: boolean;
-			/** 同项目并行提醒开关（默认开）。关 → 同项目另有对话在跑时不发 notice、不给 AI 注提醒、不通知对端。纯运行开关，无需 reload。 */
 			tokenPolicy?: TokenPolicy;
+			/** 同项目并行时给 AI 提供文件冲突提示（默认开，下一轮生效）。 */
 			parallelReminderEnabled?: boolean;
 			/** 目标模式（目标条 + 调研向导 + 审查循环）总开关（默认开）。关 → 目标条
 			 *  隐藏、无法设目标/启动调研/触发审查。纯运行开关，无需 reload。 */
@@ -2130,6 +2134,8 @@ export interface UiSettingsState {
 	/** read 工具读目录开关（默认开）：开 → read(目录路径) 列出目录条目（见
 	 *  server/read-tool.ts；行为开关，live 生效无需 reload）。DSH 引擎无该覆盖面，恒为 true。 */
 	readDirEnabled: boolean;
+	/** 会话标题生成方式：first = 本地首条消息（默认，关闭 AI 重命名）；ai = 首次回复允许 AI 自动命名一次。 */
+	titleSource: "first" | "ai";
 	/** @deprecated 遗留别名（由 disabledAgentTools 推导）。开 → AI 可用不严格要求缩进的 edit_soft 工具。 */
 	editSoftEnabled: boolean;
 	/** 问卷提问开关（默认开）。关 → 模型不再弹问卷对话框。 */
@@ -2141,8 +2147,8 @@ export interface UiSettingsState {
 	approvalPolicy: UiApprovalPolicyState;
 	/** 审批规则列表（全局共享；<dataDir>/approval-rules.json；支持自定义拦截/放行/直接拒绝）。 */
 	approvalRules: UiApprovalRule[];
-	/** 同项目并行提醒开关（默认开）。关 → 同项目并行时不发 notice、不给 AI 注提醒、不通知对端。纯运行开关，无需 reload。 */
 	tokenPolicy?: TokenPolicy;
+	/** 同项目并行时给 AI 提供文件冲突提示（默认开，下一轮生效）。 */
 	parallelReminderEnabled: boolean;
 	/** 目标模式（目标条 + 调研向导 + 审查循环）总开关（默认开）。关 → 目标条
 	 *  隐藏、无法设目标/启动调研/触发审查。纯运行开关，无需 reload。 */
@@ -2588,6 +2594,8 @@ export type ServerMessage =
 	 *  extensions, saved presets). Pushed on attach and after every settings
 	 *  change. */
 	| { type: "settings_state"; settings: UiSettingsState }
+	/** Result of check_lsp_availability — sent ONLY to the requesting connection; no paths/PATH/errors leak. */
+	| { type: "lsp_availability"; reqId: number; cwd: string; status: "available" | "missing" | "error" }
 	/** Read-only MCP catalog; refreshed on demand and after mcp.json hot reload. */
 	| { type: "mcp_servers"; servers: UiMcpServerInfo[]; configPath: string }
 	// -- plugins (<dataDir>/plugins) -----------------------------------------

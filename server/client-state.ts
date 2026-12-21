@@ -202,6 +202,8 @@ export interface ClientSettings {
 	terminalBashIdleMs: number;
 	/** 接管模式下 bash 前台最长等待毫秒（默认 60000 即 60 秒；0 = 不限）。 */
 	terminalBashMaxForegroundMs: number;
+	/** 会话标题生成方式：first = 本地首条消息（默认）；ai = 首次回复允许 AI 自动命名一次。 */
+	titleSource?: "first" | "ai";
 	/** 工具执行看门狗超时（毫秒，默认 20 分钟；0 = 禁用看门狗）。
 	 *  单个工具调用的最长执行时长，超时自动 abort 会话以防挂死。
 	 *  若工具调用显式指定了更长超时（如 bash timeout），看门狗将自动顺延。
@@ -223,9 +225,8 @@ export interface ClientSettings {
 	/** 工具执行审批（人机协同）总开关（默认开）。关 → 一切审批都不弹：内置高危检测
 	 *  直接放行、插件 pre guard 的 ask 也按放行处理。纯运行开关，不进预设、不需 reload。 */
 	toolApprovalEnabled: boolean;
-	/** 同项目并行提醒开关（默认开）。关 → 同一项目另有对话在跑时不再发 notice，
-	 *  也不给 AI 注提醒、不通知对端。纯运行开关，不进预设、不需 reload。 */
 	tokenPolicy?: TokenPolicy;
+	/** 同项目并行时给 AI 提供文件冲突提示（默认开，下一轮生效）。 */
 	parallelReminderEnabled: boolean;
 	/** 目标模式（目标条 + 调研向导 + 审查循环）总开关（默认开）。关 → 目标条
 	 *  隐藏、无法设目标/启动调研/触发审查。纯运行开关，不进预设、不需 reload。 */
@@ -517,7 +518,7 @@ export class ClientStateStore {
 		return this.cache;
 	}
 
-	private save(): void {
+	private save(): boolean {
 		try {
 			mkdirSync(dirname(this.filePath), { recursive: true });
 			// Atomic write (tmp + rename): a crash mid-write must never leave a
@@ -526,8 +527,10 @@ export class ClientStateStore {
 			const tmp = `${this.filePath}.${process.pid}.tmp`;
 			writeFileSync(tmp, JSON.stringify(this.cache, null, 2) + "\n");
 			renameSync(tmp, this.filePath);
+			return true;
 		} catch {
-			// best effort
+			// best effort（调用方：saveSettings 会据此回滚内存配置并明确反馈）
+			return false;
 		}
 	}
 
@@ -704,6 +707,7 @@ export class ClientStateStore {
 			terminalBash: stored?.terminalBash ?? false,
 			terminalBashIdleMs: stored?.terminalBashIdleMs ?? 15_000,
 			terminalBashMaxForegroundMs: stored?.terminalBashMaxForegroundMs ?? 60_000,
+			titleSource: stored?.titleSource === "ai" ? "ai" : "first",
 			toolWatchdogTimeoutMs: normalizeToolWatchdogTimeoutMs(stored?.toolWatchdogTimeoutMs),
 			readDirEnabled: stored?.readDirEnabled ?? true,
 			toolApprovalEnabled: stored?.toolApprovalEnabled ?? true,
@@ -752,10 +756,11 @@ export class ClientStateStore {
 	}
 
 	/** Persist the settings-panel state (partial merge) — global shared config. */
-	saveSettings(_clientId: string, settings: Partial<ClientSettings>): void {
+	saveSettings(_clientId: string, settings: Partial<ClientSettings>): boolean {
 		const all = this.load();
 		const state = (all[ClientStateStore.GLOBAL_SETTINGS_KEY] ??= { projects: [] });
 		const cur = state.settings ?? ({} as ClientSettings);
+		const previous = state.settings;
 		state.settings = {
 			promptMode: settings.promptMode ?? cur.promptMode ?? "append",
 			customSystemPrompt: settings.customSystemPrompt ?? cur.customSystemPrompt ?? "",
@@ -769,6 +774,7 @@ export class ClientStateStore {
 			terminalBash: settings.terminalBash ?? cur.terminalBash ?? false,
 			terminalBashIdleMs: settings.terminalBashIdleMs ?? cur.terminalBashIdleMs ?? 15_000,
 			terminalBashMaxForegroundMs: settings.terminalBashMaxForegroundMs ?? cur.terminalBashMaxForegroundMs ?? 60_000,
+			titleSource: settings.titleSource === "ai" ? "ai" : cur.titleSource === "ai" ? "ai" : "first",
 			toolWatchdogTimeoutMs: normalizeToolWatchdogTimeoutMs(
 				settings.toolWatchdogTimeoutMs ?? cur.toolWatchdogTimeoutMs ?? DEFAULT_TOOL_WATCHDOG_TIMEOUT_MS,
 			),
@@ -807,7 +813,13 @@ export class ClientStateStore {
 			defaultPermissionPreset:
 				settings.defaultPermissionPreset ?? cur.defaultPermissionPreset ?? "workspace-write-never",
 		};
-		this.save();
+		if (!this.save()) {
+			// 落盘失败：回滚内存配置并返回 false（由 SettingsService 回推真实值并提示用户）。
+			if (previous === undefined) delete state.settings;
+			else state.settings = previous;
+			return false;
+		}
+		return true;
 	}
 
 	/** Named settings presets for a client (empty if never saved) — global shared. */

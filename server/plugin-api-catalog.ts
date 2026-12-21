@@ -200,6 +200,12 @@ export const HOST_METHODS: ReadonlyArray<CatalogHostMethod> = [
 		example: `host.getActiveConversation()`,
 	},
 	{
+		name: "getConversationMessage",
+		needs: "-",
+		summary: "按 clientId + conversationId + messageId 精确读取一条已定稿消息",
+		example: `host.getConversationMessage(convId, msgId, clientId)`,
+	},
+	{
 		name: "onConversationChanged",
 		needs: "-",
 		summary: "订阅切对话（轨迹插件重拉时间线）",

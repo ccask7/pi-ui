@@ -5,7 +5,9 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve as nodeResolve } from "node:path";
+import { loadSkillsFromDir } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { buildSkillsText, skillsForPrompt } from "../../server/prompt-composer.js";
 import { makeReadDirTool, prepareReadArguments, resolvePathForDirCheck } from "../../server/read-tool.js";
 
 let root = "";
@@ -44,6 +46,23 @@ describe("resolvePathForDirCheck", () => {
 		expect(resolvePathForDirCheck(join(cwd, "server"), cwd)).toBe(join(cwd, "server"));
 		expect(resolvePathForDirCheck("@server", cwd)).toBe(nodeResolve(cwd, "server"));
 	});
+});
+
+it("Pi 发现技能后，read 能根据名录路径读取超过 8KB 的正文，并保留手动技能的可见性限制", async () => {
+	const file = join(root, "nested", "SKILL.md");
+	const body = "---\nname: nested\ndescription: Test skill\n---\n" + "example\n".repeat(1100) + "end";
+	writeFileSync(file, body);
+	writeFileSync(
+		join(root, "manual.md"),
+		"---\nname: manual\ndescription: Manual\ndisable-model-invocation: true\n---\n",
+	);
+	const { skills } = loadSkillsFromDir({ dir: root, source: "project" });
+	expect(skills.map((s) => s.name).sort()).toEqual(["manual", "nested"]);
+	const visible = skillsForPrompt(skills);
+	expect(visible.map((s) => s.name)).toEqual(["nested"]);
+	const catalog = buildSkillsText(visible, "zh");
+	expect(catalog).toContain(`<location>${file}</location>`);
+	expect(await readText(makeReadDirTool(root) as never, { path: visible[0].filePath })).toBe(body);
 });
 
 describe("read 覆盖：目录", () => {

@@ -313,14 +313,14 @@ export function makePresentFilesTool(fallbackCwd: string, options: PresentFilesT
 		name: PRESENT_FILES_TOOL_NAME,
 		label: "Show files to the user",
 		description: bilingual(
-			"Show files to the user as preview cards in the chat. Each item renders as a card: images/videos/audio are displayed inline, text/markdown/HTML can be opened in the preview dialog, and every card carries buttons to open the file locally, reveal it in the file manager, download it or copy its path. " +
-				"Use it whenever the user should LOOK at an artifact you produced or changed: a screenshot, chart, diagram, generated video/audio, report, log, build output. " +
-				"Give workspace-relative paths (or absolute ones); up to 12 items per call; `title` and `note` are shown above the cards, `caption` under the file name, and `focus: true` makes the client open that item in the preview dialog right away. " +
-				"Do not use it for files you merely read while reasoning, and do not repeat the file contents in your reply afterwards.",
-			"把文件作为预览卡片展示给用户。每个条目渲染成一张卡片：图片/视频/音频直接在对话里显示，文本/markdown/HTML 可一键打开预览弹窗，每张卡片都带「本地打开 / 在文件管理器中显示 / 下载 / 复制路径」按钮。" +
-				"适合用户**应该看一眼**的产物：截图、图表、示意图、生成的视频音频、报告、日志、构建产物。" +
-				"路径写工作区相对路径（或绝对路径）；单次最多 12 条；`title`/`note` 显示在卡片上方，`caption` 显示在文件名旁，`focus: true` 让客户端立刻用预览弹窗打开该条目。" +
-				"只是自己读文件来推理时不要调用它，调用后也不要在回复里把文件内容再贴一遍。",
+			"Show user-facing files as preview cards in the chat (images/audio/video inline; text/markdown/HTML in the preview dialog; each card offers open locally / reveal / download / copy path). " +
+				"Use it when the user should actually LOOK at an artifact you produced or changed: screenshot, chart, diagram, generated media, report, log, build output. " +
+				"Pass workspace-relative or absolute paths, up to 12 items per call; `title`/`note` render above the cards, `caption` next to the file name, `focus: true` opens that item immediately. " +
+				"Skip it for files you only read while reasoning, and do not paste the file contents again in your reply.",
+			"把面向用户的文件作为预览卡片展示在对话里（图片/音视频内联，文本/markdown/HTML 走预览弹窗，每张卡片带本地打开/定位/下载/复制路径）。" +
+				"当用户应当**亲眼看到**你产出或修改的成果时调用：截图、图表、示意图、生成的媒体、报告、日志、构建产物。" +
+				"传工作区相对路径或绝对路径，单次最多 12 条；`title`/`note` 显示在卡片上方，`caption` 显示在文件名旁，`focus: true` 立刻打开该条目。" +
+				"只是自己读文件推理时不要调用；调用后也不要在回复里重复文件内容。",
 		),
 		promptSnippet: bilingual(
 			"show images/videos/text files to the user as preview cards",

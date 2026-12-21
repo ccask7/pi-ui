@@ -468,12 +468,10 @@ export function makeEvalTool(opts: { cwd: string; ownerId?: string; lang?: () =>
 		name: EVAL_TOOL_NAME,
 		label: "Execute code in persistent sandbox",
 		description: bilingual(
-			"Execute Python or JavaScript/TypeScript code in an isolated evaluation sandbox. " +
-				"Variables and imported modules persist across calls within the conversation. " +
-				"Ideal for quick calculations, data transformations, algorithm verification, and inspecting outputs without creating temporary script files.",
-			"在隔离的代码求值沙箱中执行 Python 或 JavaScript/TypeScript 代码。" +
-				"变量与导入的模块在会话内的多次调用间持续保留。" +
-				"适用于无需创建临时文件的即时计算、数据转换、算法验证与推演。",
+			"Run throwaway Python or JavaScript/TypeScript code in an isolated sandbox; top-level variables and imports persist across calls in the same conversation. " +
+				"Use for quick calculations, data transforms, algorithm checks, or inspecting values without creating temp files. Do NOT use it to edit project files or run project commands — use edit/patch/bash for that.",
+			"在隔离沙箱中执行临时 Python 或 JavaScript/TypeScript 代码；顶层变量与导入在同一对话的多次调用间保留。" +
+				"适合即时计算、数据转换、算法验证或查看中间值，无需创建临时文件。不要用它修改项目文件或运行项目命令——那些用 edit/patch/bash。",
 		),
 		promptSnippet: bilingual(
 			"evaluate Python or JS/TS code with persistent state (default-off sandbox)",

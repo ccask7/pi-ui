@@ -237,6 +237,11 @@ export interface PluginHost {
 		sessionFile?: string;
 	} | null;
 	getActiveConversation(): unknown;
+	getConversationMessage(
+		conversationId: string,
+		messageId: string,
+		clientId?: string,
+	): { conversationId: string; messageId: string; role: string; text: string } | null;
 	onConversationChanged(handler: () => void): () => void;
 	registerAgentTool(tool: PluginAgentTool): () => void;
 	dir: string;
@@ -389,7 +394,14 @@ export interface PluginHostBridge {
 	openModal(id: string): boolean;
 	/** 关掉当前弹窗（幂等）。 */
 	closeModal(): boolean;
-	onUiAction(action: string, handler: (itemId: string, value?: string) => void): () => void;
+	onUiAction(
+		action: string,
+		handler: (
+			itemId: string,
+			value?: string,
+			target?: { id: string; kind?: string; label?: string; conversationId?: string },
+		) => void,
+	): () => void;
 }
 
 /** 插件视图入口形状（client/entry.mjs 默认导出）。 */
@@ -411,9 +423,23 @@ export declare function defineRenderer(
 	renderers: Record<string, (code: string, ctx: PluginViewContext) => HTMLElement | null>,
 ): Pick<PluginViewModule, "renderers">;
 export declare function actionHandler(
-	map: Record<string, (value?: string) => void>,
-): (itemId: string, value?: string) => void;
-export declare function onUiAction(action: string, handler: (itemId: string, value?: string) => void): () => void;
+	map: Record<
+		string,
+		(value?: string, target?: { id: string; kind?: string; label?: string; conversationId?: string }) => void
+	>,
+): (
+	itemId: string,
+	value?: string,
+	target?: { id: string; kind?: string; label?: string; conversationId?: string },
+) => void;
+export declare function onUiAction(
+	action: string,
+	handler: (
+		itemId: string,
+		value?: string,
+		target?: { id: string; kind?: string; label?: string; conversationId?: string },
+	) => void,
+): () => void;
 export declare function getSetting<T>(host: PluginHost, key: string, fallback: T): T;
 export declare function selectOptions(list: Array<string | UiSelectOption>): UiSelectOption[];
 

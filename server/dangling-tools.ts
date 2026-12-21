@@ -12,7 +12,7 @@
  * - healDanglingToolCallFile：落盘版，文件尾追加合成 toolResult（append-only，不改历史字节）；
  * - 合成结果文案：DANGLING_TOOL_RESULT_TEXT（中英各一，toolResult content 只带一条文本）。
  */
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 
 export const DANGLING_TOOL_RESULT_TEXT =
@@ -76,6 +76,41 @@ function messagesOfEntries(entries: unknown[]): unknown[] {
 }
 
 /**
+ * 会话条目（带 id/parentId）按当前叶节点的 parentId 链还原当前分支；
+ * 物理文件里可能残留废弃分支的历史消息，不能拿它们做尾部判断。
+ * 纯 Message[]（无条目结构）返回 null，由调用方按原顺序处理。
+ */
+function entriesOnCurrentBranch(entries: unknown[]): unknown[] | null {
+	const byId = new Map<string, Record<string, unknown>>();
+	let leafId: string | null = null;
+	let hasEntryStructure = false;
+	for (const raw of entries) {
+		if (typeof raw !== "object" || raw === null) continue;
+		const rec = raw as Record<string, unknown>;
+		if (typeof rec.type !== "string" && !("parentId" in rec)) continue;
+		hasEntryStructure = true;
+		// SDK 的 byId/leafId 均不收录 session header。
+		if (rec.type === "session" || typeof rec.id !== "string") continue;
+		byId.set(rec.id, rec);
+		leafId = rec.id;
+	}
+	if (!hasEntryStructure) return null;
+	if (leafId === null) return [];
+	const chain: unknown[] = [];
+	const visited = new Set<string>();
+	let cur: string | null = leafId;
+	while (cur !== null && !visited.has(cur)) {
+		visited.add(cur);
+		const entry = byId.get(cur);
+		if (!entry) break;
+		chain.push(entry);
+		cur = typeof entry.parentId === "string" ? entry.parentId : null;
+	}
+	chain.reverse();
+	return chain;
+}
+
+/**
  * 找悬空 toolCall：出现过调用、但之后没有任何 toolResult 与之配对的。
  * 输入既可以是 Message[]（内存 agent.state.messages），也可以是
  * SessionManager entry[]（带 { message } 包装的落盘条目）——统一按顺序扫。
@@ -116,7 +151,8 @@ export function findDanglingToolCalls(messagesOrEntries: unknown[]): DanglingToo
  * 兼容端点以 400 拒绝。遇到这种情况保持原样，让上层走转录修复/新建对话。
  */
 export function findTrailingDanglingToolCalls(messagesOrEntries: unknown[]): DanglingToolCall[] {
-	const messages = messagesOfEntries(messagesOrEntries);
+	const branch = entriesOnCurrentBranch(messagesOrEntries);
+	const messages = messagesOfEntries(branch ?? messagesOrEntries);
 	let i = messages.length - 1;
 	// 跳过文件尾的会话元数据，但不能越过任何其他角色的消息。
 	while (i >= 0) {
@@ -133,18 +169,7 @@ export function findTrailingDanglingToolCalls(messagesOrEntries: unknown[]): Dan
 	return toolCallsOfMessage(messages[i]).filter((call) => !resultIds.has(call.toolCallId));
 }
 
-/**
- * 落盘修复：向会话文件尾追加合成 toolResult（每条悬空调用一条），
- * parentId 链式接在当前尾行之后。append-only——历史字节不动，无需备份。
- * 返回追加条数（0 = 健康，无需处理；-1 = 文件不可读/不可写）。
- */
-export function healDanglingToolCallFile(filePath: string): number {
-	let raw: string;
-	try {
-		raw = readFileSync(filePath, "utf8");
-	} catch {
-		return -1;
-	}
+function parseTranscriptEntries(raw: string): { entries: unknown[]; lastId: string | null } {
 	const lines = raw.split("\n");
 	const entries: unknown[] = [];
 	let lastId: string | null = null;
@@ -160,10 +185,34 @@ export function healDanglingToolCallFile(filePath: string): number {
 			// 脏行：SDK 加载时同样跳过，这里忽略。
 		}
 	}
-	if (entries.length === 0) return 0;
-	const dangling = findTrailingDanglingToolCalls(entries);
-	if (dangling.length === 0) return 0;
+	return { entries, lastId };
+}
+
+/** 追加前确认文件非空时以换行结尾，避免两条 JSONL 拼成一行。 */
+function ensureTrailingNewline(filePath: string): boolean {
+	let fd: number;
 	try {
+		fd = openSync(filePath, "r");
+	} catch {
+		return false;
+	}
+	try {
+		const size = fstatSync(fd).size;
+		if (size === 0) return true;
+		const last = Buffer.allocUnsafe(1);
+		readSync(fd, last, 0, 1, size - 1);
+		if (last[0] !== 0x0a) appendFileSync(filePath, "\n", "utf8");
+		return true;
+	} catch {
+		return false;
+	} finally {
+		closeSync(fd);
+	}
+}
+
+function appendSyntheticToolResults(filePath: string, dangling: DanglingToolCall[], lastId: string | null): number {
+	try {
+		if (!ensureTrailingNewline(filePath)) return -1;
 		let parentId = lastId;
 		for (const d of dangling) {
 			const id = `synthetic-tool-result-${randomUUID().slice(0, 8)}`;
@@ -190,4 +239,46 @@ export function healDanglingToolCallFile(filePath: string): number {
 	} catch {
 		return -1;
 	}
+}
+
+/**
+ * 复用调用方刚解析好的记录做尾部悬空修复：仅当尾部确实有悬空调用时才校验
+ * 文件未变化并追加。若检测到外部写入（内容与扫描时不一致），重新读取文件并
+ * 按最新内容重新判断，绝不用旧的 lastId 追加。
+ */
+export function healDanglingToolCallsFromScan(
+	filePath: string,
+	rawAtScan: string,
+	entries: unknown[],
+	lastId: string | null,
+): number {
+	const dangling = findTrailingDanglingToolCalls(entries);
+	if (dangling.length === 0) return 0;
+	let current: string;
+	try {
+		current = readFileSync(filePath, "utf8");
+	} catch {
+		return -1;
+	}
+	if (current !== rawAtScan) return healDanglingToolCallFile(filePath);
+	return appendSyntheticToolResults(filePath, dangling, lastId);
+}
+
+/**
+ * 落盘修复：向会话文件尾追加合成 toolResult（每条悬空调用一条），
+ * parentId 链式接在当前尾行之后。append-only——历史字节不动，无需备份。
+ * 返回追加条数（0 = 健康，无需处理；-1 = 文件不可读/不可写）。
+ */
+export function healDanglingToolCallFile(filePath: string): number {
+	let raw: string;
+	try {
+		raw = readFileSync(filePath, "utf8");
+	} catch {
+		return -1;
+	}
+	const { entries, lastId } = parseTranscriptEntries(raw);
+	if (entries.length === 0) return 0;
+	const dangling = findTrailingDanglingToolCalls(entries);
+	if (dangling.length === 0) return 0;
+	return appendSyntheticToolResults(filePath, dangling, lastId);
 }

@@ -81,9 +81,9 @@ export function defineRenderer(renderers) {
  */
 export function actionHandler(map) {
 	if (!map || typeof map !== "object") throw new Error("[sdk] actionHandler 需要 { action: fn } 对象");
-	return (itemId, value) => {
+	return (itemId, value, target) => {
 		const fn = map[itemId];
-		if (typeof fn === "function") return fn(value);
+		if (typeof fn === "function") return fn(value, target);
 	};
 }
 
@@ -297,6 +297,7 @@ export function createMockHost(overrides) {
 		getConversationBinding: () => null,
 		onRunEvent: sub("onRunEvent"),
 		getActiveConversation: () => null,
+		getConversationMessage: () => null,
 		chat: async () => okFalse("chatProvider（无头调用未接入）"),
 		chatWait: async () => ({ ok: false, error: "mock：未注入 chatProvider（不等 run_end）" }),
 		llm: {

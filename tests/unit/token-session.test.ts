@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { ClientSession } from "../../server/agent-service.js";
+import { defaultDisabledAgentTools } from "../../server/tool-manager.js";
 import { ClientStateStore } from "../../server/client-state.js";
 
 it("runs the real SDK loop offline, restores tools and pauses at a tool boundary", async () => {
@@ -71,6 +72,10 @@ it("runs the real SDK loop offline, restores tools and pauses at a tool boundary
 				result: async () => m,
 			} as unknown as ReturnType<typeof s.agent.streamFunction>;
 		};
+		// 本次迭代默认精简工具：本用例验证 smartTools 裁剪，先显式开启 delegate_task。
+		await cs.setSettings({
+			disabledAgentTools: defaultDisabledAgentTools().filter((n) => n !== "delegate_task"),
+		});
 		const all = s.getActiveToolNames();
 		expect(all).toContain("delegate_task");
 		writeFileSync(join(cwd, "sample.txt"), "sample".repeat(300));

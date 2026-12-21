@@ -13,7 +13,6 @@ import {
 	PATCH_TOOL_NAME,
 	PLAN_UPDATE_TOOL_NAME,
 	PRESENT_FILES_TOOL_NAME,
-	SKILL_TOOL_NAME,
 	applyAgentToolsGating,
 	defaultDisabledAgentTools,
 	deriveLegacy,
@@ -25,7 +24,6 @@ import {
 	isTerminalGuidanceOn,
 	legacyToDisabled,
 	normalizeDisabledAgentTools,
-	filterToolsByPreset,
 	presetAllowsPluginTools,
 	presetHasQuestionnaire,
 	presetShowsSkillCatalog,
@@ -48,39 +46,48 @@ function fakeSet(initial: string[] = []) {
 }
 
 describe("catalog", () => {
-	it("共 32 个可开关工具（终端 7＋子代理 8＋其他 17）", () => {
-		expect(AGENT_TOOL_CATALOG).toHaveLength(32);
+	it("共 31 个可开关工具（终端 7＋子代理 8＋其他 16）", () => {
+		expect(AGENT_TOOL_CATALOG).toHaveLength(31);
 		expect(TERMINAL_TOOL_NAMES).toHaveLength(7);
 		expect(SUBAGENT_TOOL_NAMES).toHaveLength(8);
 	});
 
-	it("默认：终端组/edit_soft/eval 关，其余开（与改动前行为一致）", () => {
+	it("默认：开启 5 个可开关工具（patch/lsp/ask/plan/present），其余默认关", () => {
 		const off = new Set(defaultDisabledAgentTools());
+		for (const n of [
+			PATCH_TOOL_NAME,
+			LSP_TOOL_NAME,
+			ASK_USER_QUESTION_TOOL_NAME,
+			PLAN_UPDATE_TOOL_NAME,
+			PRESENT_FILES_TOOL_NAME,
+		]) {
+			expect(off.has(n)).toBe(false);
+		}
 		for (const n of TERMINAL_TOOL_NAMES) expect(off.has(n)).toBe(true);
-		expect(off.has("edit_soft")).toBe(true);
-		expect(off.has(EVAL_TOOL_NAME)).toBe(true);
-		expect(off.has(LSP_TOOL_NAME)).toBe(true);
-		expect(off.has(PATCH_TOOL_NAME)).toBe(false);
-		for (const n of SUBAGENT_TOOL_NAMES) expect(off.has(n)).toBe(false);
-		expect(off.has("delegate_task")).toBe(false);
-		expect(off.has(ASK_USER_QUESTION_TOOL_NAME)).toBe(false);
-		expect(off.has("todo_list")).toBe(false);
-		// 对话引用读取只读，默认开。
-		expect(off.has(CONVERSATION_READ_TOOL_NAME)).toBe(false);
-		// 技能全文按名加载只读，默认开。
-		expect(off.has(SKILL_TOOL_NAME)).toBe(false);
-		// 展示文件给用户（只读探测 + 卡片）默认开：不打开模型不知道能“给用户看”。
-		expect(off.has(PRESENT_FILES_TOOL_NAME)).toBe(false);
-		// 文件认领（事前打招呼，纯 advisory）默认开：不打开 AI 不知道能认领。
-		expect(off.has(CLAIM_FILES_TOOL_NAME)).toBe(false);
-		// 结构化任务计划更新默认开。
-		expect(off.has(PLAN_UPDATE_TOOL_NAME)).toBe(false);
-		// 主动上下文压缩默认开：让 AI 可根据当前任务主动压缩精简上下文。
-		expect(off.has(COMPACT_CONTEXT_TOOL_NAME)).toBe(false);
+		for (const n of SUBAGENT_TOOL_NAMES) expect(off.has(n)).toBe(true);
+		for (const n of [
+			"delegate_task",
+			"claim_files",
+			"conversation_read",
+			"edit_soft",
+			"todo_list",
+			"compact_context",
+			EVAL_TOOL_NAME,
+			"browser_page",
+			"schedule_task",
+			"schedule_list",
+			"schedule_cancel",
+		]) {
+			expect(off.has(n), n).toBe(true);
+		}
 	});
 });
 
 describe("normalize", () => {
+	it("旧配置中的 skill 不再生效，保留其他工具的禁用状态", () => {
+		expect(normalizeDisabledAgentTools(["skill", "patch"])).toEqual(["patch"]);
+	});
+
 	it("非数组回落默认；脏数据只保留已知工具名（去重）", () => {
 		expect(normalizeDisabledAgentTools(undefined)).toEqual(defaultDisabledAgentTools());
 		expect(normalizeDisabledAgentTools(["edit_soft", "nope", "edit_soft", 42])).toEqual(["edit_soft"]);
@@ -108,6 +115,13 @@ describe("legacy sync", () => {
 		expect(d).not.toContain(ASK_USER_QUESTION_TOOL_NAME);
 		// 新字段优先，遗留值忽略。
 		expect(legacyToDisabled({ disabledAgentTools: [], terminalToolsEnabled: false })).toEqual([]);
+		// 旧存档有遗留痕迹：保留旧版默认（子代理/定时任务等当时默认开）+ 遗留三开关折算。
+		const old = legacyToDisabled({ terminalToolsEnabled: true, editSoftEnabled: false });
+		expect(old).not.toContain("subagent_spawn");
+		expect(old).toContain("edit_soft");
+		// 全新安装（无任何痕迹）：应用精简默认。
+		expect(legacyToDisabled({})).toEqual(defaultDisabledAgentTools());
+		expect(legacyToDisabled({}).length).toBe(defaultDisabledAgentTools().length);
 	});
 
 	it("deriveLegacy 回填（终端组全开才算开）", () => {
@@ -199,15 +213,12 @@ describe("预设语义总表（见 tool-manager.ts 语义注释）", () => {
 		expect(presetAllowsPluginTools("nope")).toBe(true);
 	});
 
-	it("技能名录与 skill 加载器同进退（单源推导，不另维护名单）", () => {
+	it("技能名录保留既有预设规则，未知预设默认显示", () => {
 		expect(presetShowsSkillCatalog(undefined)).toBe(true);
 		expect(presetShowsSkillCatalog("standard")).toBe(true);
 		expect(presetShowsSkillCatalog("reader")).toBe(true);
 		for (const p of ["minimal", "code", "ask"]) expect(presetShowsSkillCatalog(p)).toBe(false);
-		// 与 filterToolsByPreset 的 skill 去留一致（改白名单只改一处）。
-		for (const p of [undefined, "standard", "minimal", "code", "reader", "ask"]) {
-			expect(presetShowsSkillCatalog(p)).toBe(filterToolsByPreset([SKILL_TOOL_NAME], p).includes(SKILL_TOOL_NAME));
-		}
+		expect(presetShowsSkillCatalog("unknown")).toBe(true);
 	});
 
 	it("问卷可用性：standard/reader 有，minimal/code/ask 无（单源推导）", () => {

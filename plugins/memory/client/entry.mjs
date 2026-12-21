@@ -242,17 +242,28 @@ function registerGlobalActions() {
 		bind();
 	});
 	bridge.onUiAction("memory:save", async (_itemId, _value, target) => {
-		const messageId = target?.id ?? "";
-		const selected = String(globalThis.window?.getSelection?.()?.toString() ?? "").trim();
+		const messageId = String(target?.id ?? "");
+		const targetConversationId = String(target?.conversationId ?? "");
+		const selected = messageSelectionText(messageId);
 		let text = selected;
-		let conversationId = "";
+		let conversationId = targetConversationId;
 		if (messageId) {
+			if (!targetConversationId) {
+				showGlobalToast("缺少消息所属对话，无法精确保存来源。");
+				return;
+			}
 			try {
-				const msg = await apiGet(`/message?id=${encodeURIComponent(messageId)}`);
-				conversationId = msg?.conversationId ?? "";
-				if (!text && msg?.ok) text = String(msg.text ?? "").slice(0, 1200);
+				const query = `conversationId=${encodeURIComponent(targetConversationId)}&messageId=${encodeURIComponent(messageId)}`;
+				const msg = await apiGet(`/message?${query}`);
+				if (!msg?.ok) {
+					showGlobalToast(msg?.text ?? "读取消息失败。");
+					return;
+				}
+				conversationId = String(msg.conversationId ?? "") || targetConversationId;
+				if (!text) text = String(msg.text ?? "").slice(0, 1200);
 			} catch {
-				/* 读不到消息正文时至少允许手写 */
+				showGlobalToast("读取消息失败。");
+				return;
 			}
 		}
 		const { wrap } = openOverlay(`
@@ -292,6 +303,21 @@ function registerGlobalActions() {
 				showGlobalToast(res?.text ?? "已处理", res?.undo);
 			};
 	});
+}
+
+/** 只采用确实落在目标消息内的选区，避免选中 A 消息后从 B 菜单保存造成来源错配。 */
+function messageSelectionText(messageId) {
+	const win = globalThis.window;
+	const sel = win?.getSelection?.();
+	const raw = String(sel?.toString?.() ?? "").trim();
+	if (!raw) return "";
+	if (!messageId) return raw;
+	const ownerOf = (node) => {
+		const el = node?.nodeType === 1 ? node : (node?.parentElement ?? null);
+		return el?.closest?.("[data-msg-id]")?.getAttribute?.("data-msg-id") ?? "";
+	};
+	if (ownerOf(sel?.anchorNode) !== messageId || ownerOf(sel?.focusNode) !== messageId) return "";
+	return raw;
 }
 
 function showGlobalToast(text, undoToken) {
