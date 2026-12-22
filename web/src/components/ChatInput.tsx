@@ -128,6 +128,8 @@ interface ChatInputProps {
 	onNotice: (level: "info" | "warning" | "error", text: string) => void;
 	/** Called after a prompt is successfully sent — clears pending attachments. */
 	onSent: () => void;
+	/** 会话切换请求等待服务端确认期间禁止发送，避免输入落入未确认的旧/新会话。 */
+	switchPending?: boolean;
 	/** Opens the custom-model config modal (mobile input row). */
 	onManageModels: () => void;
 	/** 被撤回的排队/插队消息队列：每项 seq 递增，effect 按序合并回输入框（空则填入、非空追加）。数组保证连续撤回多条不丢。 */
@@ -195,6 +197,7 @@ export const ChatInput = memo(function ChatInput({
 	agentPresets,
 	presetDefault,
 	presetBlank,
+	switchPending = false,
 	conversationId,
 	sessionDraft,
 	sessionId,
@@ -994,6 +997,10 @@ export const ChatInput = memo(function ChatInput({
 		});
 
 	const submit = (queue = false) => {
+		if (switchPending) {
+			onNotice("info", t("loadingSession"));
+			return;
+		}
 		const trimmed = text.trim();
 		const hasRawAttach = attachments.some((a) => a.imageData || a.fileData || a.mode === "conversation");
 		if (!trimmed && !hasRawAttach) return;
@@ -1078,6 +1085,10 @@ export const ChatInput = memo(function ChatInput({
 	const sendPhrase = (phrase: string, queue = false) => {
 		const trimmed = phrase.trim();
 		if (!trimmed) return;
+		if (switchPending) {
+			onNotice("info", t("loadingSession"));
+			return;
+		}
 		if (!connected) {
 			onNotice("error", t("netDisconnected"));
 			return;

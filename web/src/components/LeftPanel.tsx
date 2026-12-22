@@ -45,6 +45,8 @@ interface LeftPanelProps {
 	projectSessions: Record<string, SessionSummary[]>;
 	projects: ProjectSummary[];
 	activeConversationId: string;
+	/** 左栏历史会话正在请求切换的目标路径（点击即反馈，不改变已确认会话）。 */
+	pendingSessionPath?: string | null;
 	panelSend: (
 		msg:
 			| { type: "new_chat" }
@@ -161,6 +163,7 @@ export const LeftPanel = memo(function LeftPanel({
 	projectSessions,
 	projects,
 	activeConversationId,
+	pendingSessionPath,
 	panelSend,
 	active,
 	collapsible,
@@ -751,6 +754,7 @@ export const LeftPanel = memo(function LeftPanel({
 	};
 	const renderSessionRow = (s: SessionSummary) => {
 		const active = currentFile === s.path;
+		const pending = pendingSessionPath === s.path;
 		const name = displayName(s);
 		const pinned = !!s.pinned;
 		const c = live.get(s.path);
@@ -766,17 +770,25 @@ export const LeftPanel = memo(function LeftPanel({
 			>
 				<button
 					type="button"
-					className={`session-item ${active ? "active" : ""}`}
+					className={`session-item ${active ? "active" : ""}${pending ? " pending" : ""}`}
 					ref={active ? selectedRow : undefined}
 					aria-current={active ? "page" : undefined}
+					aria-busy={pending || undefined}
 					title={state ? name + "\n" + label : name}
 					onClick={() => {
 						if (renaming) return;
-						if (active) onReturnToChat?.();
-						else {
-							beginSwitchTrace({ source: "left-panel", targetPath: s.path });
-							panelSend({ type: "switch_session", path: s.path });
+						if (active) {
+							if (pendingSessionPath) {
+								beginSwitchTrace({ source: "left-panel", targetPath: s.path });
+								panelSend({ type: "switch_session", path: s.path });
+							} else {
+								onReturnToChat?.();
+							}
+							return;
 						}
+						if (pending) return;
+						beginSwitchTrace({ source: "left-panel", targetPath: s.path });
+						panelSend({ type: "switch_session", path: s.path });
 					}}
 				>
 					<span className="session-info">
@@ -804,8 +816,15 @@ export const LeftPanel = memo(function LeftPanel({
 							<span className="session-title">{name}</span>
 						)}
 					</span>
-					<span className="session-meta" title={label}>
-						{state ? (
+					<span className="session-meta" title={pending ? t("loadingSession") : label}>
+						{pending ? (
+							<span
+								className="session-pending-spinner"
+								role="status"
+								aria-label={t("loadingSession")}
+								title={t("loadingSession")}
+							/>
+						) : state ? (
 							<span role="img" aria-label={label} className={`lp-status ${state}`}>
 								{state === "waiting" ? <LuCirclePause /> : state === "failed" ? <LuCircleAlert /> : null}
 							</span>

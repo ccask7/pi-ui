@@ -3182,6 +3182,16 @@ export class ClientSession {
 	private snapRev = 0;
 	/** Next full snapshot carries the switch timing trace when dev tracing is on. */
 	private pendingSwitchTrace: { id: string; t2: number; t3: number } | null = null;
+	/** Next full snapshot carries the navigation ack for the last switch request. */
+	private pendingSwitchAck: {
+		requestId: number;
+		ok: boolean;
+		kind: "session" | "conversation";
+		target: string;
+	} | null = null;
+	/** Monotonic navigation sequence: newer requests supersede queued/opening old ones. */
+	private navigationSeq = 0;
+	private navigationChain: Promise<void> = Promise.resolve();
 	/** Messages array as of the last emitted snapshot/delta — identity-walked
 	 *  against the current array to detect append-only growth. */
 	private emittedMessages: UiMessage[] | null = null;
@@ -5628,9 +5638,16 @@ export class ClientSession {
 		const cur = this.currentMessages();
 		const prev = this.emittedMessages;
 		const trace = this.pendingSwitchTrace;
+		const ack = this.pendingSwitchAck;
 		this.pendingSwitchTrace = null;
+		this.pendingSwitchAck = null;
 		let incremental =
-			!forceFull && !trace && prev !== null && this.emittedConvId === this.activeId && prev.length <= cur.length;
+			!forceFull &&
+			!trace &&
+			!ack &&
+			prev !== null &&
+			this.emittedConvId === this.activeId &&
+			prev.length <= cur.length;
 		if (incremental && prev) {
 			for (let i = 0; i < prev.length; i++) {
 				if (prev[i] !== cur[i]) {
@@ -5679,6 +5696,7 @@ export class ClientSession {
 				// 60ms 热帧是上面的 snapshot_delta，本来就不带。
 				state: { ...this.buildLightState(rev, true), messages: cur },
 				...(perf ? { perf } : {}),
+				...(ack ? { switchAck: ack } : {}),
 			});
 		}
 	}
@@ -6426,9 +6444,31 @@ export class ClientSession {
 		this.emitSnapshotNow(forceFull);
 	}
 
-	private flushSwitchSnapshot(trace: { id: string; t2: number; t3: number } | null): void {
+	private flushSwitchSnapshot(
+		trace: { id: string; t2: number; t3: number } | null,
+		ack?: { requestId: number; ok: boolean; kind: "session" | "conversation"; target: string } | null,
+	): void {
 		if (trace) this.pendingSwitchTrace = trace;
+		if (ack) this.pendingSwitchAck = ack;
 		this.flushSnapshot();
+	}
+
+	private nextNavigationSeq(): number {
+		return ++this.navigationSeq;
+	}
+
+	private isLatestNavigation(seq: number): boolean {
+		return seq === this.navigationSeq;
+	}
+
+	/** Serialize navigation per client; queued requests superseded before start are skipped. */
+	private enqueueNavigation(seq: number, task: () => Promise<void>): Promise<void> {
+		const run = this.navigationChain.then(async () => {
+			if (!this.isLatestNavigation(seq)) return;
+			await task();
+		});
+		this.navigationChain = run.catch(() => {});
+		return run;
 	}
 
 	/**
@@ -8908,8 +8948,25 @@ export class ClientSession {
 	}
 
 	/** Switch the ACTIVE conversation without interrupting any other chat. */
-	async switchConversation(id: string, opts?: { traceId?: string }): Promise<void> {
-		if (!this.convs.has(id) || id === this.activeId) return;
+	switchConversation(id: string, opts?: { traceId?: string; requestId?: number }): Promise<void> {
+		const seq = this.nextNavigationSeq();
+		return this.enqueueNavigation(seq, () => this.performSwitchConversation(id, opts, seq));
+	}
+
+	private async performSwitchConversation(
+		id: string,
+		opts: { traceId?: string; requestId?: number } | undefined,
+		seq: number,
+	): Promise<void> {
+		const requestId = opts?.requestId;
+		const ack = (ok: boolean) =>
+			requestId !== undefined ? { requestId, ok, kind: "conversation" as const, target: id } : null;
+		if (!this.convs.has(id) || id === this.activeId) {
+			const invalid = !this.convs.has(id);
+			if (requestId !== undefined) this.flushSwitchSnapshot(null, ack(!invalid));
+			return;
+		}
+		if (!this.isLatestNavigation(seq)) return;
 		const traceId = opts?.traceId;
 		const t2 = traceId ? performance.now() : 0;
 		const displaced = this.displaceActive();
@@ -8964,7 +9021,7 @@ export class ClientSession {
 		}
 		// 当前打开对话变了 → 插件重拉（轨迹视图切会话后即刷新，不等轮询）。
 		this.notifyConversationChanged();
-		this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3: performance.now() } : null);
+		this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3: performance.now() } : null, ack(true));
 	}
 
 	/** 左栏「运行的对话」的展示口径（issue #140）。
@@ -10026,11 +10083,27 @@ export class ClientSession {
 	 * current runtime, which would otherwise stop a response merely because the
 	 * user opened history while it was streaming.
 	 */
-	async switchSession(path: string, opts?: { traceId?: string }): Promise<void> {
-		if (this.quiesceBlocked()) return;
+	switchSession(path: string, opts?: { traceId?: string; requestId?: number }): Promise<void> {
+		const seq = this.nextNavigationSeq();
+		return this.enqueueNavigation(seq, () => this.performSwitchSession(path, opts, seq));
+	}
+
+	private async performSwitchSession(
+		path: string,
+		opts: { traceId?: string; requestId?: number } | undefined,
+		seq: number,
+	): Promise<void> {
+		const requestId = opts?.requestId;
+		const ack = (ok: boolean) =>
+			requestId !== undefined ? { requestId, ok, kind: "session" as const, target: path } : null;
+		if (this.quiesceBlocked()) {
+			if (requestId !== undefined) this.flushSwitchSnapshot(null, ack(false));
+			return;
+		}
 		const traceId = opts?.traceId;
 		const t2 = traceId ? performance.now() : 0;
 		let t3 = t2;
+		let switchOk = false;
 		let openedRuntime: AgentSessionRuntime | null = null;
 		let openedTerminals: TerminalManager | null = null;
 		try {
@@ -10042,7 +10115,7 @@ export class ClientSession {
 					text: "只能打开会话目录中的对话记录",
 					textEn: "Only transcripts inside the session directory can be opened",
 				});
-				this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3 } : null);
+				this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3 } : null, ack(false));
 				return;
 			}
 
@@ -10051,7 +10124,7 @@ export class ClientSession {
 			for (const conv of this.convs.values()) {
 				const sessionFile = conv.session.sessionFile;
 				if (sessionFile && resolve(sessionFile) === targetPath) {
-					await this.switchConversation(conv.id, opts);
+					await this.performSwitchConversation(conv.id, opts, seq);
 					return;
 				}
 			}
@@ -10068,7 +10141,7 @@ export class ClientSession {
 					text: `该对话正在另一处运行中（「${owner.title}」），为避免两个 agent 同时写同一份记录，已停止打开。请等它结束后再试，或回到原窗口继续。`,
 					textEn: `This conversation is running in another window ("${owner.title}"). Opening it here would create a second writer for the same transcript, so it was blocked. Wait for it to finish, or continue in the original window.`,
 				});
-				this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3 } : null);
+				this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3 } : null, ack(false));
 				return;
 			}
 			if (owner) {
@@ -10099,6 +10172,16 @@ export class ClientSession {
 				},
 			);
 			t3 = traceId ? performance.now() : 0;
+
+			// A newer navigation request arrived while this runtime was opening:
+			// release it instead of letting an obsolete open overwrite the active chat.
+			if (!this.isLatestNavigation(seq)) {
+				openedTerminals.killAll();
+				await openedRuntime.dispose().catch(() => {});
+				openedRuntime = null;
+				openedTerminals = null;
+				return;
+			}
 
 			// Only displace the old active conversation after the replacement runtime
 			// is known-good. This keeps a failed history open entirely non-destructive.
@@ -10148,6 +10231,7 @@ export class ClientSession {
 			void this.pushSlashCommands();
 			// 切历史会话成功 → 插件重拉（轨迹视图立即显示该会话时间线）。
 			this.notifyConversationChanged();
+			switchOk = true;
 		} catch (err) {
 			openedTerminals?.killAll();
 			if (openedRuntime) await openedRuntime.dispose().catch(() => {});
@@ -10158,7 +10242,7 @@ export class ClientSession {
 				textEn: `Failed to switch session: ${(err as Error).message}`,
 			});
 		}
-		this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3 } : null);
+		this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3 } : null, ack(switchOk));
 	}
 
 	/**

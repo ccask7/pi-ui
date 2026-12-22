@@ -958,8 +958,8 @@ export interface DispatchSession {
 	dismissFinishedSubagents(parentId?: string): Promise<void>;
 	handoffSubagent?(fromRunId: string, toRunId: string, payload: string): Promise<void>;
 	persistConversation?(id: string): Promise<void>;
-	switchSession(path: string, opts?: { traceId?: string }): Promise<void>;
-	switchConversation(id: string, opts?: { traceId?: string }): Promise<void>;
+	switchSession(path: string, opts?: { traceId?: string; requestId?: number }): Promise<void>;
+	switchConversation(id: string, opts?: { traceId?: string; requestId?: number }): Promise<void>;
 	listFiles(path?: string): Promise<void>;
 	searchFiles(query: string, reqId: number): Promise<void>;
 	searchSessions(query: string, reqId: number): Promise<void>;
@@ -2035,10 +2035,16 @@ wss.on("connection", (ws) => {
 				void cs.handoffSubagent?.(msg.fromRunId, msg.toRunId, msg.payload);
 				break;
 			case "switch_session":
-				void cs.switchSession(msg.path, msg.traceId ? { traceId: msg.traceId } : undefined);
+				void cs.switchSession(
+					msg.path,
+					msg.traceId || msg.requestId !== undefined ? { traceId: msg.traceId, requestId: msg.requestId } : undefined,
+				);
 				break;
 			case "switch_conversation":
-				void cs.switchConversation(msg.id, msg.traceId ? { traceId: msg.traceId } : undefined);
+				void cs.switchConversation(
+					msg.id,
+					msg.traceId || msg.requestId !== undefined ? { traceId: msg.traceId, requestId: msg.requestId } : undefined,
+				);
 				break;
 			case "take_over_conversation":
 				if (typeof service.takeOverConversation === "function") {

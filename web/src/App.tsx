@@ -1513,6 +1513,7 @@ export function App() {
 								projects={chat.projects}
 								pathCompletions={chat.pathCompletions}
 								activeConversationId={chat.activeConversationId}
+								pendingSessionPath={chat.pendingSessionPath}
 								pluginsActive={pluginsOpen}
 								onOpenPlugins={openPlugins}
 								onOpenSettings={openSettings}
@@ -1994,6 +1995,7 @@ export function App() {
 									agentPresets={chat.agentPresets?.presets ?? undefined}
 									presetDefault={chat.agentPresets?.defaultPreset}
 									presetBlank={(chat.state?.messages?.length ?? 0) === 0}
+									switchPending={!!(chat.pendingSessionPath || chat.pendingConversationId)}
 									conversationId={chat.activeConversationId || chat.state?.conversationId || ""}
 									sessionDraft={chat.state?.draft ?? null}
 									sessionId={newTaskOpen ? "" : (chat.state?.sessionId ?? "")}

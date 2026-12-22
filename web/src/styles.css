@@ -1413,6 +1413,37 @@ body.rp-resizing .rp-sash.dragging::after {
 	border: 1px solid rgba(139, 92, 246, 0.3);
 	padding: 7px 9px;
 }
+/* 点击历史会话立即给出目标反馈（已确认 active 状态等快照成功后再切换）。 */
+.session-item.pending {
+	background: color-mix(in srgb, var(--accent) 12%, transparent);
+	color: var(--text);
+	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.session-pending-spinner {
+	display: inline-block;
+	width: 12px;
+	height: 12px;
+	margin-left: auto;
+	border: 2px solid color-mix(in srgb, var(--accent) 25%, transparent);
+	border-top-color: var(--accent);
+	border-radius: 50%;
+	animation:
+		session-pending-fade 120ms ease 120ms both,
+		session-pending-spin 800ms linear infinite;
+}
+@keyframes session-pending-fade {
+	from {
+		opacity: 0;
+	}
+	to {
+		opacity: 1;
+	}
+}
+@keyframes session-pending-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
 /* issue #145：另一处运行行为只读行 —— 不可点，去掉 hover 高亮与手形光标 */
 .session-item.elsewhere-item {
 	cursor: default;

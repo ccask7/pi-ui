@@ -368,6 +368,15 @@ export interface PromptAttachment {
 }
 
 /** 会话切换性能追踪（开发配置开启时才带；默认不采集）。 */
+export interface SwitchAck {
+	/** Client-supplied navigation request id this authoritative snapshot answers. */
+	requestId: number;
+	ok: boolean;
+	kind: "session" | "conversation";
+	/** Target session path or conversation id. */
+	target: string;
+}
+
 export interface SwitchPerfTrace {
 	/** Client-generated trace id. */
 	id: string;
@@ -554,8 +563,8 @@ export type ClientMessage =
 	| { type: "get_tool_info"; name: string }
 	| { type: "list_sessions" }
 	| { type: "list_project_sessions"; path: string }
-	| { type: "switch_session"; path: string; traceId?: string }
-	| { type: "switch_conversation"; id: string; traceId?: string }
+	| { type: "switch_session"; path: string; requestId?: number; traceId?: string }
+	| { type: "switch_conversation"; id: string; requestId?: number; traceId?: string }
 	/** 手动过户：把另一处（elsewhere 行，owner/convId 标识）的对话整体搬到本页
 	 *  （含等答复的问卷/页调用），搬完自动切过去. */
 	| { type: "take_over_conversation"; owner: string; id: string }
@@ -2282,7 +2291,7 @@ export type ServerMessage =
 			 *  their messages (server/tabs.ts). */
 			tabs?: string[];
 	  }
-	| { type: "snapshot"; state: UiState; perf?: SwitchPerfTrace }
+	| { type: "snapshot"; state: UiState; perf?: SwitchPerfTrace; switchAck?: SwitchAck }
 	| {
 			/** Incremental snapshot: everything EXCEPT `messages` travels in
 			 *  `state`, and only messages appended since baseRev ride in

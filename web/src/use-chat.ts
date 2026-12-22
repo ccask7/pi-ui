@@ -114,8 +114,14 @@ export interface ChatState {
 	conversations: ConversationSummary[];
 	/** issue #145：在其他客户端（标签页/设备）上正在跑的对话（只读感知，不可点）。 */
 	elsewhere: ElsewhereRunning[];
-	/** Id of the conversation the current snapshot belongs to. */
+	/** Id of the conversation the current snapshot belongs to (server-confirmed). */
 	activeConversationId: string;
+	/** Target history session path while a switch request is pending (click feedback only). */
+	pendingSessionPath: string | null;
+	/** Target running conversation id while a switch request is pending. */
+	pendingConversationId: string | null;
+	/** Monotonic id of the latest switch request sent by this tab. */
+	switchRequestId: number;
 	/** Recent workspaces this client opened (left panel project picker). */
 	projects: ProjectSummary[];
 	/** Workspace file listing for the right panel. */
@@ -306,6 +312,7 @@ type Action =
 	| { type: "message_delta"; msg: MessageDeltaMsg }
 	| { type: "notice"; notice: Notice }
 	| { type: "dismiss_notice"; id: number }
+	| { type: "switch_begin"; requestId: number; kind: "session" | "conversation"; target: string }
 	| Extract<
 			ServerMessage,
 			{
@@ -563,6 +570,16 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
 				// the browser views so xterm writers remount when the server replays them.
 				terminals: action.status === "closed" ? [] : state.terminals,
 				hostMetrics: action.status === "closed" ? null : state.hostMetrics,
+				// Connection loss cancels in-flight click feedback; confirmed state stays.
+				pendingSessionPath: action.status === "closed" ? null : state.pendingSessionPath,
+				pendingConversationId: action.status === "closed" ? null : state.pendingConversationId,
+			};
+		case "switch_begin":
+			return {
+				...state,
+				pendingSessionPath: action.kind === "session" ? action.target : null,
+				pendingConversationId: action.kind === "conversation" ? action.target : null,
+				switchRequestId: action.requestId,
 			};
 		case "host_metrics":
 			return {
@@ -580,15 +597,31 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
 				// WS handling on either side may be stale — banner asks for refresh.
 				protocolMismatch: action.protocolVersion !== undefined && action.protocolVersion !== PROTOCOL_VERSION,
 			};
-		case "snapshot":
+		case "snapshot": {
+			const ack = action.switchAck;
+			// 服务端按顺序处理导航；较早请求的快照不得覆盖最新请求的等待态。
+			if (ack && ack.requestId < state.switchRequestId) return state;
+			let pendingSessionPath = state.pendingSessionPath;
+			let pendingConversationId = state.pendingConversationId;
+			if (ack) {
+				pendingSessionPath = null;
+				pendingConversationId = null;
+			} else {
+				if (pendingSessionPath && action.state.sessionFile === pendingSessionPath) pendingSessionPath = null;
+				if (pendingConversationId && action.state.conversationId === pendingConversationId)
+					pendingConversationId = null;
+			}
 			return {
 				...state,
 				ready: true,
 				state: action.state,
 				approval: action.state.pendingApproval ?? null,
 				activeConversationId: action.state.conversationId,
+				pendingSessionPath,
+				pendingConversationId,
 				tools: pruneToolState(state.tools, action.state.conversationId, action.state.messages),
 			};
+		}
 		case "snapshot_delta": {
 			// Incremental checkpoint from the server. Apply ONLY when it chains
 			// cleanly onto our current rev; a mismatch (dropped message under
@@ -651,12 +684,14 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
 			for (const id of tools.keys()) {
 				if (id !== action.activeId && !action.conversations.some((c) => c.id === id)) tools.delete(id);
 			}
+			// 切换请求等待确认期间保留原确认会话，避免列表广播先行改掉选中态。
+			const switching = state.pendingSessionPath !== null || state.pendingConversationId !== null;
 			return {
 				...state,
 				tools,
 				conversations: action.conversations,
 				elsewhere: action.elsewhere ?? [],
-				activeConversationId: action.activeId,
+				activeConversationId: switching ? state.activeConversationId : action.activeId,
 			};
 		}
 		case "projects":
@@ -891,6 +926,9 @@ export function initialChatState(): ChatState {
 		conversations: [],
 		elsewhere: [],
 		activeConversationId: "",
+		pendingSessionPath: null,
+		pendingConversationId: null,
+		switchRequestId: 0,
 		projects: [],
 		files: null,
 
@@ -968,6 +1006,8 @@ export function useChat() {
 	 *  via snapshot when switched to. */
 	const lastDeltaSeqRef = useRef<Map<string, number>>(new Map());
 	const resyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+	/** Monotonic switch request id for server ordering + client stale-ack filtering. */
+	const switchReqRef = useRef(0);
 
 	/** 跨重启工作目录记忆：restoreRef 只允许首帧快照发起一次恢复；lastCwdRef
 	 *  避免对同一目录重复写 localStorage。 */
@@ -1019,7 +1059,23 @@ export function useChat() {
 	const send = useCallback((msg: ClientMessage) => {
 		const ws = wsRef.current;
 		if (ws && ws.readyState === WebSocket.OPEN) {
-			const outgoing = instrumentSwitchMessage(msg);
+			// 切换确认前不把输入投到旧/新任一未确认会话，避免串会话。
+			const switching = chatRef.current.pendingSessionPath !== null || chatRef.current.pendingConversationId !== null;
+			if (switching && (msg.type === "prompt" || msg.type === "new_task" || msg.type === "edit_message")) {
+				return false;
+			}
+			let outgoing: ClientMessage = msg;
+			if (msg.type === "switch_session" || msg.type === "switch_conversation") {
+				const requestId = ++switchReqRef.current;
+				outgoing = msg.type === "switch_session" ? { ...msg, requestId } : { ...msg, requestId };
+				dispatch({
+					type: "switch_begin",
+					requestId,
+					kind: msg.type === "switch_session" ? "session" : "conversation",
+					target: msg.type === "switch_session" ? msg.path : msg.id,
+				});
+			}
+			outgoing = instrumentSwitchMessage(outgoing);
 			ws.send(JSON.stringify(outgoing));
 			// 提交/取消模型提问后立即收起对话框：服务端只 resolve 模型侧 Promise，
 			// 不会发任何回执清除前端面板（否则会出现“回答后不消失、取消无效”）。
@@ -1150,6 +1206,8 @@ export function useChat() {
 					break;
 				}
 				case "snapshot":
+					// 旧请求的迟到快照直接丢弃，不标记首屏提交/不触发问卷恢复。
+					if (msg.switchAck && msg.switchAck.requestId < chatRef.current.switchRequestId) break;
 					// Snapshot is authoritative — delta sequence tracking restarts.
 					lastDeltaSeqRef.current = new Map();
 					markSwitchSnapshotReceived(msg.perf, rawData.length, msg.state);
