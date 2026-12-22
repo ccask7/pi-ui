@@ -151,29 +151,40 @@ function hasDocumentScopedNode(root: unknown): boolean {
 	return false;
 }
 
+export const MARKDOWN_SPLIT_CACHE_VERSION = "split-v1";
+
 /**
  * 超长历史正文按 Markdown 顶层 AST 节点边界切成若干块，配合渐进渲染把单次长解析摊开。
  * 边界只落在完整顶层块之间（不会切开列表/表格/围栏/引用/公式块）。文档包含引用链接、
  * 脚注或链接定义等文档级语法时无法安全独立分块，直接回退为完整解析。
+ * 分块结果复用有界 LRU 缓存（以完整原文校验命中），跨会话重新挂载不再重复跑 AST 解析。
  */
 export function splitMarkdownForProgressive(text: string, targetChars = 6000): string[] {
 	if (text.length <= targetChars * 1.5) return [text];
+	const cacheKey = `${MARKDOWN_SPLIT_CACHE_VERSION}|${targetChars}|${hashText(text)}`;
+	const cached = getMarkdownCache(cacheKey, text);
+	if (cached.hit) return cached.value as string[];
+	const store = (chunks: string[]) => {
+		// 保存的完整原文 + 分块数组里的字符串副本 + 结构开销，一并计入估算容量。
+		setMarkdownCache(cacheKey, chunks, text.length * 4 + 1024, text);
+		return chunks;
+	};
 	let root: unknown;
 	try {
 		root = progressiveParser.parse(text);
 	} catch {
-		return [text];
+		return store([text]);
 	}
 	const children = (root as { children?: unknown } | null)?.children;
-	if (!Array.isArray(children) || children.length <= 1) return [text];
-	if (hasDocumentScopedNode(root)) return [text];
+	if (!Array.isArray(children) || children.length <= 1) return store([text]);
+	if (hasDocumentScopedNode(root)) return store([text]);
 	const chunks: string[] = [];
 	let chunkStart = 0;
 	for (let i = 0; i < children.length; i++) {
 		const node = children[i] as MarkdownAstNode;
 		const end = node?.position?.end?.offset;
 		const start = node?.position?.start?.offset;
-		if (typeof start !== "number" || typeof end !== "number" || end <= start) return [text];
+		if (typeof start !== "number" || typeof end !== "number" || end <= start) return store([text]);
 		const isLast = i === children.length - 1;
 		const span = end - chunkStart;
 		if (!isLast && span >= targetChars) {
@@ -182,6 +193,6 @@ export function splitMarkdownForProgressive(text: string, targetChars = 6000): s
 		}
 	}
 	if (chunkStart < text.length) chunks.push(text.slice(chunkStart));
-	if (chunks.length <= 1 || chunks.join("") !== text) return [text];
-	return chunks;
+	if (chunks.length <= 1 || chunks.join("") !== text) return store([text]);
+	return store(chunks);
 }

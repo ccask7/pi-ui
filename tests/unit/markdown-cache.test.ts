@@ -107,6 +107,20 @@ describe("splitMarkdownForProgressive", () => {
 		expect(splitMarkdownForProgressive(footnote, 100)).toEqual([footnote]);
 	});
 
+	it("分块结果复用有界缓存并计入原文容量，重复挂载不再重跑 AST 分块", () => {
+		const text = Array.from(
+			{ length: 8 },
+			(_, i) => `## Cache ${i}\n\nParagraph ${i} with **bold** and \`code\`.`,
+		).join("\n\n");
+		const first = splitMarkdownForProgressive(text, 120);
+		expect(first.length).toBeGreaterThan(1);
+		const hitsBefore = getMarkdownCacheStats().hits;
+		const second = splitMarkdownForProgressive(text, 120);
+		expect(second).toBe(first);
+		expect(getMarkdownCacheStats().hits).toBe(hitsBefore + 1);
+		expect(getMarkdownCacheStats().estimatedBytes).toBeGreaterThanOrEqual(text.length * 4);
+	});
+
 	it("安全分块的最终渲染结果与完整解析一致", () => {
 		const text = Array.from(
 			{ length: 8 },
