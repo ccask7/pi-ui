@@ -3189,6 +3189,8 @@ export class ClientSession {
 		kind: "session" | "conversation";
 		target: string;
 	} | null = null;
+	/** Last request id already answered by an ack snapshot (prevents duplicate fallback ack). */
+	private lastSwitchAckRequestId: number | null = null;
 	/** Monotonic navigation sequence: newer requests supersede queued/opening old ones. */
 	private navigationSeq = 0;
 	private navigationChain: Promise<void> = Promise.resolve();
@@ -6449,7 +6451,10 @@ export class ClientSession {
 		ack?: { requestId: number; ok: boolean; kind: "session" | "conversation"; target: string } | null,
 	): void {
 		if (trace) this.pendingSwitchTrace = trace;
-		if (ack) this.pendingSwitchAck = ack;
+		if (ack) {
+			this.pendingSwitchAck = ack;
+			this.lastSwitchAckRequestId = ack.requestId;
+		}
 		this.flushSnapshot();
 	}
 
@@ -6469,6 +6474,28 @@ export class ClientSession {
 		});
 		this.navigationChain = run.catch(() => {});
 		return run;
+	}
+
+	/**
+	 * Run one navigation task and guarantee that the latest valid request always ends
+	 * with an ack snapshot — success, early-return failure, or unexpected exception.
+	 */
+	private runNavigation(
+		seq: number,
+		requestId: number | undefined,
+		kind: "session" | "conversation",
+		target: string,
+		task: () => Promise<void>,
+	): Promise<void> {
+		return this.enqueueNavigation(seq, async () => {
+			try {
+				await task();
+			} finally {
+				if (requestId !== undefined && this.isLatestNavigation(seq) && this.lastSwitchAckRequestId !== requestId) {
+					this.flushSwitchSnapshot(null, { requestId, ok: false, kind, target });
+				}
+			}
+		});
 	}
 
 	/**
@@ -8950,7 +8977,9 @@ export class ClientSession {
 	/** Switch the ACTIVE conversation without interrupting any other chat. */
 	switchConversation(id: string, opts?: { traceId?: string; requestId?: number }): Promise<void> {
 		const seq = this.nextNavigationSeq();
-		return this.enqueueNavigation(seq, () => this.performSwitchConversation(id, opts, seq));
+		return this.runNavigation(seq, opts?.requestId, "conversation", id, () =>
+			this.performSwitchConversation(id, opts, seq),
+		);
 	}
 
 	private async performSwitchConversation(
@@ -10085,7 +10114,7 @@ export class ClientSession {
 	 */
 	switchSession(path: string, opts?: { traceId?: string; requestId?: number }): Promise<void> {
 		const seq = this.nextNavigationSeq();
-		return this.enqueueNavigation(seq, () => this.performSwitchSession(path, opts, seq));
+		return this.runNavigation(seq, opts?.requestId, "session", path, () => this.performSwitchSession(path, opts, seq));
 	}
 
 	private async performSwitchSession(
@@ -10206,6 +10235,7 @@ export class ClientSession {
 					text: `当前项目运行的对话已达上限（${MAX_OPEN_CONVERSATIONS} 个），请先打开某个对话并离开（不继续对话）以移出列表`,
 					textEn: `This project already has the max open conversations (${MAX_OPEN_CONVERSATIONS}). Open one and leave it (without continuing) to remove it from the list.`,
 				});
+				this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3 } : null, ack(false));
 				return;
 			}
 
