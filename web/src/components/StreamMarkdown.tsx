@@ -26,7 +26,7 @@ import { MarkdownBody } from "./Markdown";
 const FrozenSegment = memo(function FrozenSegment({ text }: { text: string }) {
 	// Must go through MarkdownBody — the shared pipeline config (codeblock chrome +
 	// mermaid interception). A bare <ReactMarkdown> here silently skipped mermaid.
-	return <MarkdownBody text={text} />;
+	return <MarkdownBody text={text} cache={false} />;
 });
 
 const TAIL_INTERVAL_MS = 200;
@@ -68,7 +68,7 @@ function ActiveTail({ text, inFence }: { text: string; inFence: boolean }) {
 			</div>
 		);
 	}
-	return <MarkdownBody text={rendered} />;
+	return <MarkdownBody text={rendered} cache={false} />;
 }
 
 export const StreamMarkdown = memo(function StreamMarkdown({ text }: { text: string }) {

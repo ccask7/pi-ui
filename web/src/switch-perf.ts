@@ -1,4 +1,5 @@
 import type { ClientMessage, SwitchPerfTrace, UiMessage, UiState } from "./types";
+import { getMarkdownCacheStats } from "./markdown/markdown-cache";
 
 /**
  * 会话切换性能追踪（默认关闭）。
@@ -40,6 +41,12 @@ export interface SwitchPerfLog {
 		longTaskCount?: number;
 		longTaskTotalMs?: number;
 		longTaskMaxMs?: number;
+		markdownCacheHits?: number;
+		markdownCacheMisses?: number;
+		markdownCacheHitRate?: number;
+		markdownCacheEntries?: number;
+		markdownCacheBytes?: number;
+		markdownCacheEvictions?: number;
 	};
 }
 
@@ -274,6 +281,13 @@ function finishTrace(traceId: string): void {
 	trace.metrics.longTaskCount = overlapping.length;
 	trace.metrics.longTaskTotalMs = overlapping.reduce((sum, t) => sum + t.duration, 0);
 	trace.metrics.longTaskMaxMs = overlapping.reduce((max, t) => Math.max(max, t.duration), 0);
+	const cache = getMarkdownCacheStats();
+	trace.metrics.markdownCacheHits = cache.hits;
+	trace.metrics.markdownCacheMisses = cache.misses;
+	trace.metrics.markdownCacheHitRate = Number(cache.hitRate.toFixed(4));
+	trace.metrics.markdownCacheEntries = cache.entries;
+	trace.metrics.markdownCacheBytes = cache.estimatedBytes;
+	trace.metrics.markdownCacheEvictions = cache.evictions;
 	const output = {
 		traceId: trace.traceId,
 		source: trace.source,
@@ -293,9 +307,14 @@ function finishTrace(traceId: string): void {
 	logs.push(serialized);
 	if (logs.length > 200) logs.shift();
 	try {
-		const w = window as unknown as { __ccuiPerfLogs?: string[]; __ccuiLastSwitchPerf?: unknown };
+		const w = window as unknown as {
+			__ccuiPerfLogs?: string[];
+			__ccuiLastSwitchPerf?: unknown;
+			__ccuiMarkdownCacheStats?: unknown;
+		};
 		w.__ccuiPerfLogs = logs;
 		w.__ccuiLastSwitchPerf = output;
+		w.__ccuiMarkdownCacheStats = cache;
 	} catch {
 		/* ignore */
 	}

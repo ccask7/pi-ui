@@ -1,15 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import type { JSX } from "react";
-import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
-import { localFileLink, quoteWindowsLinks } from "../local-file-link";
-import type { PluggableList } from "unified";
-import remarkGfm from "remark-gfm";
-import remarkBreaks from "remark-breaks";
-import remarkMath from "remark-math";
-import rehypeHighlight from "rehype-highlight";
-import rehypeKatex from "rehype-katex";
-import rehypeRaw from "rehype-raw";
-import "katex/dist/katex.min.css";
 import { CopyButton } from "./copy-button";
 import { splitCodeLines } from "../code-lines";
 import { childrenText, fenceLanguage } from "./mermaid";
@@ -24,54 +14,56 @@ import {
 import type { FenceRenderContext } from "../plugin-loader";
 import { PluginFenceBlock } from "./PluginFenceBlock";
 import { openFilePreview } from "../file-preview-bridge";
+import { localFileLink } from "../local-file-link";
+import {
+	linkifyFileMentions,
+	renderMarkdownTree,
+	rehypePlugins,
+	remarkPlugins,
+	remarkPluginsHardBreaks,
+	splitMarkdownForProgressive,
+} from "../markdown/markdown-processor";
+import { scheduleIdle } from "../markdown/markdown-scheduler";
+import "katex/dist/katex.min.css";
+
+export { linkifyFileMentions, rehypePlugins, remarkPlugins, remarkPluginsHardBreaks };
 
 interface MarkdownProps {
 	text: string;
 	/** 渲染原始 HTML（嵌在 markdown 里）。默认关闭：聊天消息的 markdown 镜像会
 	 *  转义 HTML，提问对话框等信任模型的地方可开启以支持 HTML + markdown 混排。 */
 	rawHtml?: boolean;
-	/** 保留单个换行（\n → <br>）。CommonMark 的软换行在 <p> 里会被浏览器折叠成
+	/** 保留单个换行（
+ → <br>）。CommonMark 的软换行在 <p> 里会被浏览器折叠成
 	 *  空格，用户自己输入/粘贴的多行纯文本因此显示成一整串。默认关闭（助手输出
 	 *  走标准 markdown 段落语义）；用户气泡开启以忠实呈现用户原文的换行。 */
 	hardBreaks?: boolean;
-}
-
-/** Shared markdown pipeline + codeblock chrome (copy button). Exported so
- *  StreamMarkdown's per-segment renderers reuse the exact same configuration
- *  as this full-document renderer — streaming preview and final render must
- *  be visually identical. */
-export const remarkPlugins = [remarkGfm, remarkMath];
-/** Same pipeline + hard line breaks — used for USER bubbles so typed/pasted
- *  multi-line text keeps every line break (see MarkdownProps.hardBreaks). */
-export const remarkPluginsHardBreaks = [remarkGfm, remarkBreaks, remarkMath];
-export const rehypePlugins: PluggableList = [
-	// KaTeX 在 highlight 之前：两者目标节点不相交（.math vs pre code），
-	// 公式解析失败时只显示红色源码（throwOnError: false），不打断整条消息。
-	[rehypeKatex, { strict: false, throwOnError: false }],
-	[rehypeHighlight, { detect: true, ignoreMissing: true }],
-];
-
-/**
- * 把正文中的 @file.ext 提及安全转换为 pi-file:// 链接，供 MdLink 渲染为小药丸微标。
- * - 仅在非代码段生效（严格跳过 ``` 代码围栏与 ` 行内代码）；
- * - 排除邮箱（a@b.com）与推特类无扩展名用户名（@alice）；
- * - 支持工作区相对路径，如 @src/App.tsx、@package.json。
- */
-export function linkifyFileMentions(text: string): string {
-	if (!text || (!text.includes("@") && !text.includes("]("))) return text;
-	const segments = text.split(new RegExp("(```[\\s\\S]*?```|`[^`\\r\\n]+`)", "g"));
-	const fileRegex = /(^|[\s(（“"'[])@((?:[\w.-]+\/)*[\w.-]+\.(?:[a-zA-Z0-9]{1,10}))(?=[)\s\],.;:!?，。！？’”"']|$)/g;
-	for (let i = 0; i < segments.length; i += 2) {
-		if (segments[i]) {
-			segments[i] = quoteWindowsLinks(segments[i]).replace(fileRegex, (match, prefix, path) => {
-				return prefix + "[" + "@" + path + "](pi-file://" + encodeURIComponent(path) + ")";
-			});
-		}
-	}
-	return segments.join("");
+	/** 超长历史正文按顶层块渐进解析（首屏只解析第一批，其余空闲分批补齐）。 */
+	progressive?: boolean;
 }
 
 export function MarkdownBody({
+	text,
+	rawHtml = false,
+	hardBreaks = false,
+	cache = true,
+}: {
+	text: string;
+	rawHtml?: boolean;
+	hardBreaks?: boolean;
+	/** 流式可变内容传 false，避免进入跨会话长期缓存。 */
+	cache?: boolean;
+}) {
+	const tree = useMemo(
+		() => renderMarkdownTree(text, { rawHtml, hardBreaks, cache, components: MARKDOWN_COMPONENTS }),
+		[text, rawHtml, hardBreaks, cache],
+	);
+	return <>{tree}</>;
+}
+
+const PROGRESSIVE_THRESHOLD = 16000;
+
+function ProgressiveMarkdown({
 	text,
 	rawHtml = false,
 	hardBreaks = false,
@@ -80,29 +72,40 @@ export function MarkdownBody({
 	rawHtml?: boolean;
 	hardBreaks?: boolean;
 }) {
-	// rawHtml 时在 highlight 之前插入 rehype-raw：先把它内嵌的原始 HTML 解析成
-	// hast 节点，再统一交给 highlight 做代码高亮，顺序不可颠倒。
-	const rh: PluggableList = rawHtml ? [rehypeRaw, ...rehypePlugins] : rehypePlugins;
-	const processedText = useMemo(() => linkifyFileMentions(text), [text]);
+	const chunks = useMemo(() => splitMarkdownForProgressive(text), [text]);
+	const [count, setCount] = useState(1);
+	useEffect(() => {
+		setCount(1);
+	}, [text]);
+	useEffect(() => {
+		if (count >= chunks.length) return;
+		return scheduleIdle(() => setCount((value) => Math.min(chunks.length, value + 1)), 120);
+	}, [count, chunks.length, text]);
 	return (
-		<ReactMarkdown
-			remarkPlugins={hardBreaks ? remarkPluginsHardBreaks : remarkPlugins}
-			rehypePlugins={rh}
-			urlTransform={(url, key, node) =>
-				key === "href" && node.tagName === "a" && localFileLink(url) ? url : defaultUrlTransform(url)
-			}
-			components={{ pre: PreWithCopy, a: MdLink }}
-		>
-			{processedText}
-		</ReactMarkdown>
+		<div className="md-progressive" aria-busy={count < chunks.length}>
+			{chunks.slice(0, count).map((chunk, index) => (
+				<MarkdownBody key={`${index}-${chunk.length}`} text={chunk} rawHtml={rawHtml} hardBreaks={hardBreaks} />
+			))}
+		</div>
 	);
 }
 
+const MARKDOWN_COMPONENTS = { pre: PreWithCopy, a: MdLink };
+
 /** GFM markdown with syntax highlighting; code blocks get a copy button. */
-export const Markdown = memo(function Markdown({ text, rawHtml = false, hardBreaks = false }: MarkdownProps) {
+export const Markdown = memo(function Markdown({
+	text,
+	rawHtml = false,
+	hardBreaks = false,
+	progressive = false,
+}: MarkdownProps) {
 	return (
 		<div className="md">
-			<MarkdownBody text={text} rawHtml={rawHtml} hardBreaks={hardBreaks} />
+			{progressive && text.length > PROGRESSIVE_THRESHOLD ? (
+				<ProgressiveMarkdown text={text} rawHtml={rawHtml} hardBreaks={hardBreaks} />
+			) : (
+				<MarkdownBody text={text} rawHtml={rawHtml} hardBreaks={hardBreaks} />
+			)}
 		</div>
 	);
 });

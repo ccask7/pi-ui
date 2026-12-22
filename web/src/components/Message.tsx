@@ -766,6 +766,7 @@ export const Message = memo(function Message({
 					forceThinking={exportForceThinking}
 					forceTools={exportForceTools}
 					role={message.role}
+					progressiveText={!isMessageStreaming && !searchActive && !exportImage.open}
 					showCopy={copyAllowed && (!mergeBlockCopy || asText(block)?.text !== wholeMarkdown)}
 					uiContextToolCall={uiContextToolCall}
 					onUiAction={onUiAction}
@@ -1313,6 +1314,7 @@ function Block({
 	forceThinking,
 	forceTools,
 	role,
+	progressiveText,
 	showCopy,
 	uiContextToolCall,
 	onUiAction,
@@ -1338,6 +1340,8 @@ function Block({
 	forceTools?: boolean;
 	/** 消息角色 — assistant/user 的纯文本块显示复制按钮。 */
 	role?: UiMessage["role"];
+	/** 超长历史正文渐进解析（搜索/导出/流式期间关闭，保证内容完整可查）。 */
+	progressiveText?: boolean;
 	/** 是否画文本块上的复制键（false = 宿主在布局里隐藏了 `host:msg-copy`）。 */
 	showCopy?: boolean;
 	/** `contextmenu.toolcall` 槽位的条目（工具卡右键菜单），原样透传给 ToolCallBlock。 */
@@ -1359,11 +1363,11 @@ function Block({
 			role === "user" ? (
 				// 用户自己的气泡：保留输入/粘贴时的单个换行（CommonMark 软换行会把
 				// 多行纯文本折叠成连续文字）。助手消息仍走标准 markdown 段落语义。
-				<Markdown text={text.text} hardBreaks />
+				<Markdown text={text.text} hardBreaks progressive={progressiveText} />
 			) : live ? (
 				<StreamMarkdown text={text.text} />
 			) : (
-				<Markdown text={text.text} />
+				<Markdown text={text.text} progressive={progressiveText} />
 			);
 		return (
 			<div className={`msg-text${oneLiner ? " single" : ""}`}>
