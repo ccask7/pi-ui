@@ -254,12 +254,12 @@ export function markSwitchCommitted(
 		);
 	}
 	const id = pick.traceId;
-	const paint = () => {
-		if (typeof requestAnimationFrame === "function")
-			requestAnimationFrame(() => requestAnimationFrame(() => finishTrace(id)));
-		else finishTrace(id);
-	};
-	paint();
+	if (typeof requestAnimationFrame === "function") {
+		// rAF 回调在下一帧绘制前执行；再排一个宏任务，记录首屏已经获得绘制机会之后的时间点。
+		requestAnimationFrame(() => setTimeout(() => finishTrace(id), 0));
+	} else {
+		finishTrace(id);
+	}
 }
 
 function finishTrace(traceId: string): void {

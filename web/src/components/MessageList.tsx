@@ -47,8 +47,9 @@ const EMPTY_LIVE = new Map<string, LiveOutput>();
  *  re-assert timer, so the grace runs until ~600+250 = ~850ms. */
 const PROGRAMMATIC_SCROLL_GRACE_MS = 250;
 
-/** 首屏动态填充目标：一屏 + 约 0.75 屏缓冲历史。 */
-const FIRST_SCREEN_HEIGHT_RATIO = 1.75;
+/** 首屏同步填充只补满可视区域；额外约 0.75 屏缓冲在首帧绘制后异步补。 */
+const FIRST_SCREEN_HEIGHT_RATIO = 1;
+const FIRST_SCREEN_BUFFER_RATIO = 1.75;
 
 /** 压缩进行中的常驻进度条：toast 会自动消失，而摘要 LLM 调用可能持续
  *  数十秒——这里跟随快照 compaction 字段常驻显示，并用 startedAt 滴答
@@ -217,6 +218,8 @@ export function MessageList({
 	const contentRef = useRef<HTMLDivElement>(null);
 	const resizeRafRef = useRef(0);
 	const scrollFollowupRafRef = useRef(0);
+	/** 同步首屏填充是否还在本帧排队：T6 等填充稳定后再记提交。 */
+	const syncFillPendingRef = useRef(false);
 	/** Timestamp until which scroll events are treated as programmatic. */
 	const progUntilRef = useRef(0);
 	/** 会话内搜索栏（Ctrl+F / Cmd+F）。 */
@@ -373,33 +376,6 @@ export function MessageList({
 	useEffect(() => {
 		setExportMessageSource(state.messages);
 	}, [state.messages]);
-
-	// T6：React 完成目标会话首屏提交（仅开发性能配置开启时测量；默认零开销）。
-	// 动态填充会在同一帧内追加几批历史；等填充稳定后再记提交时间，避免只量到第一轮。
-	useLayoutEffect(() => {
-		if (!isSwitchPerfEnabled()) return;
-		const root = scrollRef.current;
-		if (root && startIndex > 0 && stickRef.current && !escapedRef.current) {
-			if (root.clientHeight > 0 && root.scrollHeight < root.clientHeight * FIRST_SCREEN_HEIGHT_RATIO) return;
-		}
-		const mounted = root?.querySelectorAll("[data-msg-id]").length ?? 0;
-		let chars = 0;
-		for (const m of windowMessages) {
-			for (const b of m.content) {
-				if (b?.type === "text" && typeof (b as { text?: unknown }).text === "string") {
-					chars += (b as { text: string }).text.length;
-				}
-			}
-		}
-		markSwitchCommitted(state.conversationId, mounted, chars);
-	}, [state.conversationId, state.messages, visibleStreamingMessage, windowMessages, startIndex]);
-
-	useEffect(() => {
-		if (!exportImage.open) return;
-		// 导出目录已按会话顺序排列，最早一条可见时，其后的选中消息也都已加载。
-		const earliest = exportImage.selectedIds[0];
-		if (earliest) ensureMessageVisible(earliest);
-	}, [exportImage.open, exportImage.selectedIds, ensureMessageVisible]);
 
 	// Ctrl+F / Cmd+F 打开搜索（可编辑元素内不抢占）
 	useEffect(() => {
@@ -571,7 +547,8 @@ export function MessageList({
 		if (!root || !target || !hasEarlierMessages || typeof IntersectionObserver === "undefined") return;
 		const observer = new IntersectionObserver(
 			(entries) => {
-				if (entries.some((entry) => entry.isIntersecting)) loadEarlierMessages();
+				// 初始贴底自动填充/缓冲期间不把顶部哨兵当成用户上翻意图。
+				if (entries.some((entry) => entry.isIntersecting) && !stickRef.current) loadEarlierMessages();
 			},
 			{ root, rootMargin: "240px 0px 0px", threshold: 0 },
 		);
@@ -579,9 +556,9 @@ export function MessageList({
 		return () => observer.disconnect();
 	}, [hasEarlierMessages, loadEarlierMessages]);
 
-	// 动态首屏填充：首次提交后若一屏仍未填满，按当前平均回合高度逐批向前补历史；
-	// 填满可视区域 + 约 0.75 屏缓冲后立即停止。用户已上滚/脱离贴底时不再补。
+	// 同步首屏填充：只补满可视区域，避免 useLayoutEffect 阻塞首帧绘制。
 	useLayoutEffect(() => {
+		syncFillPendingRef.current = false;
 		const el = scrollRef.current;
 		if (!el || startIndex <= 0 || pagingRef.current || escapedRef.current || !stickRef.current) return;
 		const viewport = el.clientHeight;
@@ -596,7 +573,76 @@ export function MessageList({
 		if (nextStart >= startIndex) return;
 		const nextId = state.messages[nextStart]?.id;
 		if (!nextId) return;
+		syncFillPendingRef.current = true;
 		setWindowStartId(nextId);
+	}, [startIndex, state.messages, state.conversationId, visibleStreamingMessage?.id]);
+
+	// T6：React 完成目标会话首屏提交（仅开发性能配置开启时测量；默认零开销）。
+	// 动态填充会在同一帧内追加几批历史；等填充稳定后再记提交时间，避免只量到第一轮。
+	useLayoutEffect(() => {
+		if (!isSwitchPerfEnabled() || syncFillPendingRef.current) return;
+		const root = scrollRef.current;
+		if (root && startIndex > 0 && stickRef.current && !escapedRef.current) {
+			if (root.clientHeight > 0 && root.scrollHeight < root.clientHeight * FIRST_SCREEN_HEIGHT_RATIO) return;
+		}
+		const mounted = root?.querySelectorAll("[data-msg-id]").length ?? 0;
+		let chars = 0;
+		for (const m of windowMessages) {
+			for (const b of m.content) {
+				if (b?.type === "text" && typeof (b as { text?: unknown }).text === "string") {
+					chars += (b as { text: string }).text.length;
+				}
+			}
+		}
+		markSwitchCommitted(state.conversationId, mounted, chars);
+	}, [state.conversationId, state.messages, visibleStreamingMessage, windowMessages, startIndex]);
+
+	useEffect(() => {
+		if (!exportImage.open) return;
+		// 导出目录已按会话顺序排列，最早一条可见时，其后的选中消息也都已加载。
+		const earliest = exportImage.selectedIds[0];
+		if (earliest) ensureMessageVisible(earliest);
+	}, [exportImage.open, exportImage.selectedIds, ensureMessageVisible]);
+
+	// 首屏绘制后的异步缓冲填充：再补约 0.75 屏额外历史；卸载/切换会话/用户上滚立即取消。
+	useEffect(() => {
+		if (startIndex <= 0) return;
+		let cancelled = false;
+		let raf1 = 0;
+		let raf2 = 0;
+		let timer: ReturnType<typeof setTimeout> | null = null;
+		const run = () => {
+			if (cancelled) return;
+			const el = scrollRef.current;
+			if (!el || pagingRef.current || escapedRef.current || !stickRef.current) return;
+			const viewport = el.clientHeight;
+			if (viewport <= 0) return;
+			const targetHeight = viewport * FIRST_SCREEN_BUFFER_RATIO;
+			const currentHeight = el.scrollHeight;
+			if (currentHeight >= targetHeight) return;
+			const loadedTurns = Math.max(1, countUserTurns(state.messages, startIndex));
+			const perTurn = Math.max(120, currentHeight / loadedTurns);
+			const addTurns = Math.max(1, Math.min(2, Math.ceil((targetHeight - currentHeight) / perTurn)));
+			const nextStart = extendMessageWindowStart(state.messages, startIndex, addTurns);
+			if (nextStart >= startIndex) return;
+			const nextId = state.messages[nextStart]?.id;
+			if (!nextId) return;
+			setWindowStartId(nextId);
+		};
+		// 双 rAF + setTimeout：确保首屏已获得绘制机会后再补缓冲，不挤占首帧提交。
+		raf1 = requestAnimationFrame(() => {
+			if (cancelled) return;
+			raf2 = requestAnimationFrame(() => {
+				if (cancelled) return;
+				timer = setTimeout(run, 0);
+			});
+		});
+		return () => {
+			cancelled = true;
+			if (raf1) cancelAnimationFrame(raf1);
+			if (raf2) cancelAnimationFrame(raf2);
+			if (timer !== null) clearTimeout(timer);
+		};
 	}, [startIndex, state.messages, state.conversationId, visibleStreamingMessage?.id]);
 
 	// 内容高度变化（图片/代码块/公式/折叠展开）修正滚动位置：同帧合并，最多一次校正。
@@ -708,7 +754,7 @@ export function MessageList({
 				}
 			});
 		}
-		if (el.scrollTop < 400 && hasEarlierMessages) loadEarlierMessages();
+		if (el.scrollTop < 400 && hasEarlierMessages && !stickRef.current) loadEarlierMessages();
 	}, [updateActiveFromScroll, hasEarlierMessages, loadEarlierMessages]);
 
 	useEffect(
@@ -744,7 +790,7 @@ export function MessageList({
 		if (el && stickRef.current && !pagingRef.current) {
 			el.scrollTop = el.scrollHeight;
 		}
-	}, [state.messages, visibleStreamingMessage, state.isStreaming, liveOutputs]);
+	}, [state.messages, visibleStreamingMessage, state.isStreaming, liveOutputs, startIndex]);
 
 	// Queued prompts (插队/排队) render as pending bubbles at the list bottom —
 	// include them in the stick-to-bottom deps so a newly queued message is
