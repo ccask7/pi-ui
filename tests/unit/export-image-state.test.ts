@@ -6,6 +6,7 @@ import {
 	resetExportImage,
 	setExportImageIncludes,
 	setExportMessageCatalog,
+	setExportMessageSource,
 	sortIdsByCatalog,
 	toggleExportImageSelect,
 	type ExportableMsg,
@@ -65,6 +66,32 @@ describe("openExportImage", () => {
 		toggleExportImageSelect("u1");
 		openExportImage("a2");
 		expect(getExportImage().selectedIds).toEqual(["u1", "a2", "a3"]);
+	});
+});
+
+describe("lazy export catalog", () => {
+	it("注册消息源时不扫描全文，打开导出时才构建目录", () => {
+		let reads = 0;
+		const lazy: ExportableMsg[] = [
+			{
+				id: "u1",
+				role: "user",
+				content: [
+					{
+						type: "text",
+						get text() {
+							reads++;
+							return "hello";
+						},
+					},
+				],
+			},
+		];
+		setExportMessageSource(lazy);
+		expect(reads).toBe(0);
+		openExportImage("u1");
+		expect(reads).toBeGreaterThan(0);
+		expect(getExportImage().open).toBe(true);
 	});
 });
 

@@ -31,7 +31,9 @@ const EMPTY: ExportImageState = {
 };
 
 let cached: ExportImageState = EMPTY;
-let catalog: ExportableMsg[] = [];
+/** 完整导出目录按需构建（只在打开导出/勾选时扫描），避免首屏 useLayoutEffect 全量计算。 */
+let sourceMessages: readonly ExportableMsg[] | null = null;
+let catalog: ExportableMsg[] | null = null;
 const listeners = new Set<() => void>();
 
 function notify(): void {
@@ -42,13 +44,40 @@ export function isExportableMessage(m: ExportableMsg): boolean {
 	return (m.role === "user" || m.role === "assistant") && messageMarkdown(m.content).length > 0;
 }
 
+function ensureExportCatalog(): ExportableMsg[] {
+	if (catalog !== null) return catalog;
+	catalog = sourceMessages
+		? sourceMessages.filter(isExportableMessage).map((m) => ({ id: m.id, role: m.role, content: m.content }))
+		: [];
+	return catalog;
+}
+
 /** 按 catalog 时间线排序并去重；不在 catalog 里的丢掉。 */
-export function sortIdsByCatalog(ids: readonly string[], messages: readonly ExportableMsg[] = catalog): string[] {
+export function sortIdsByCatalog(
+	ids: readonly string[],
+	messages: readonly ExportableMsg[] = ensureExportCatalog(),
+): string[] {
 	const order = new Map(messages.map((m, i) => [m.id, i]));
 	return [...new Set(ids)].filter((id) => order.has(id)).sort((a, b) => (order.get(a) ?? 0) - (order.get(b) ?? 0));
 }
 
+/** 注册当前消息数组（O(1) 引用保存；真正过滤/复制目录延迟到打开导出时）。 */
+export function setExportMessageSource(messages: readonly ExportableMsg[]): void {
+	if (sourceMessages === messages && catalog !== null) return;
+	sourceMessages = messages;
+	catalog = null;
+	if (cached.open) {
+		const next = sortIdsByCatalog(cached.selectedIds, ensureExportCatalog());
+		if (next.join("\0") !== cached.selectedIds.join("\0")) {
+			cached = { ...cached, selectedIds: next };
+			notify();
+		}
+	}
+}
+
+/** 兼容测试/直接注入：显式设置已过滤的导出目录。 */
 export function setExportMessageCatalog(msgs: ExportableMsg[]): void {
+	sourceMessages = null;
 	catalog = msgs;
 	if (cached.open) {
 		const next = sortIdsByCatalog(cached.selectedIds, catalog);
@@ -60,7 +89,7 @@ export function setExportMessageCatalog(msgs: ExportableMsg[]): void {
 }
 
 export function getExportMessageCatalog(): ExportableMsg[] {
-	return catalog;
+	return ensureExportCatalog();
 }
 
 export function getExportImage(): ExportImageState {
@@ -85,13 +114,14 @@ export function closeExportImage(): void {
 }
 
 export function openExportImage(triggerId: string): void {
-	const trigger = catalog.find((m) => m.id === triggerId);
+	const currentCatalog = ensureExportCatalog();
+	const trigger = currentCatalog.find((m) => m.id === triggerId);
 	if (!trigger || !isExportableMessage(trigger)) return;
 
 	if (cached.open) {
 		cached = {
 			...cached,
-			selectedIds: sortIdsByCatalog([...cached.selectedIds, triggerId]),
+			selectedIds: sortIdsByCatalog([...cached.selectedIds, triggerId], currentCatalog),
 		};
 		notify();
 		return;
@@ -119,7 +149,7 @@ export function setExportImageIncludes(partial: { includeTools?: boolean; includ
 
 export function toggleExportImageSelect(id: string): void {
 	if (!cached.open) return;
-	const ordered = catalog.filter(isExportableMessage).map((m) => m.id);
+	const ordered = ensureExportCatalog().map((m) => m.id);
 	if (!ordered.includes(id)) return;
 
 	const next = cached.selectedIds.includes(id)
@@ -133,5 +163,6 @@ export function toggleExportImageSelect(id: string): void {
 /** 单测用：清空状态，不通知。 */
 export function resetExportImage(): void {
 	cached = EMPTY;
-	catalog = [];
+	catalog = null;
+	sourceMessages = null;
 }

@@ -470,16 +470,33 @@ export const Message = memo(function Message({
 	const [copyState, setCopyState] = useState<{ id: string; ok: boolean } | null>(null);
 	const exportImage = useExportImage();
 	const copyTimer = useRef(0);
-	const wholeMarkdown = messageMarkdown(message.content);
 	/** 只有人/助手消息的文本才值得整条复制（工具卡片、附件卡各有自己的复制键）。 */
 	const canCopyWhole =
-		(message.role === "assistant" || message.role === "user") && wholeMarkdown.length > 0 && !isMessageStreaming;
-	// 单段原文和整条 Markdown 完全相同时只保留一个快捷复制入口。
+		(message.role === "assistant" || message.role === "user") &&
+		message.content.some(
+			(b) =>
+				b?.type === "text" &&
+				typeof (b as { text?: unknown }).text === "string" &&
+				(b as { text: string }).text.length > 0,
+		) &&
+		!isMessageStreaming;
+	// 单段原文和整条 Markdown 完全相同时只保留一个快捷复制入口；文本转换延迟到点击时。
 	const mergeBlockCopy = canCopyWhole && actionVisible("host:msg-copy-text") && actionVisible("host:msg-copy-markdown");
+	const textBlockCount = message.content.reduce(
+		(n, b) =>
+			n +
+			(b?.type === "text" &&
+			typeof (b as { text?: unknown }).text === "string" &&
+			(b as { text: string }).text.length > 0
+				? 1
+				: 0),
+		0,
+	);
+	const singleBlockCopy = mergeBlockCopy && textBlockCount === 1;
 	const doWholeCopy = async (id: string) => {
 		try {
 			if (id === "host:msg-copy-text") await navigator.clipboard.writeText(messagePlainText(message.content));
-			else if (id === "host:msg-copy-markdown") await navigator.clipboard.writeText(wholeMarkdown);
+			else if (id === "host:msg-copy-markdown") await navigator.clipboard.writeText(messageMarkdown(message.content));
 			else {
 				openExportImage(message.id);
 				return;
@@ -494,16 +511,13 @@ export const Message = memo(function Message({
 		}
 	};
 
-	/** 右键目标的可读名：消息纯文本截到 40 字；纯工具调用的助手消息没有文本，
-	 *  回落角色名 —— 菜单的定位信息（读屏 aria-label、宿主排障）不该是空的。 */
-	const ctxLabel = truncateText(messagePlainText(message.content), 40) || roleLabel(message.role, t);
-	/** 消息级插件动作的目标：纯文本 ID + 可读名，供记忆等插件定位整条消息与来源。 */
-	const messageTarget: UiActionTarget = {
+	/** 右键目标的可读名按需计算（纯文本去标记较贵，不能放在每条消息首屏渲染路径）。 */
+	const buildMessageTarget = (): UiActionTarget => ({
 		id: message.id,
 		kind: "message",
-		label: ctxLabel,
+		label: truncateText(messagePlainText(message.content), 40) || roleLabel(message.role, t),
 		...(conversationId ? { conversationId } : {}),
-	};
+	});
 
 	/** 该槽位当前有没有可显示的东西：一条都没有就别抢浏览器菜单
 	 *  （弹个空菜单比不弹更糟，还会顺手废掉「检查元素 / 复制」）。
@@ -531,7 +545,7 @@ export const Message = memo(function Message({
 			x: e.clientX,
 			y: e.clientY,
 			slot: "contextmenu.message",
-			target: messageTarget,
+			target: buildMessageTarget(),
 			entries: uiContextMessage ?? [],
 		});
 	};
@@ -606,7 +620,7 @@ export const Message = memo(function Message({
 						title={label}
 						aria-label={label}
 						value={entry.options.some((o) => o.value === entry.value) ? entry.value : entry.options[0].value}
-						onChange={(e) => onUiAction?.(entry, e.target.value, messageTarget)}
+						onChange={(e) => onUiAction?.(entry, e.target.value, buildMessageTarget())}
 					>
 						{entry.options.map((o) => (
 							<option key={o.value} value={o.value}>
@@ -630,7 +644,7 @@ export const Message = memo(function Message({
 						void doWholeCopy(id);
 						break;
 					default:
-						if (entry) onUiAction?.(entry, undefined, messageTarget);
+						if (entry) onUiAction?.(entry, undefined, buildMessageTarget());
 				}
 			};
 			const hint =
@@ -767,7 +781,7 @@ export const Message = memo(function Message({
 					forceTools={exportForceTools}
 					role={message.role}
 					progressiveText={!isMessageStreaming && !searchActive && !exportImage.open}
-					showCopy={copyAllowed && (!mergeBlockCopy || asText(block)?.text !== wholeMarkdown)}
+					showCopy={copyAllowed && !singleBlockCopy}
 					uiContextToolCall={uiContextToolCall}
 					onUiAction={onUiAction}
 				/>,

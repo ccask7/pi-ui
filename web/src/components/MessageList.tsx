@@ -16,7 +16,7 @@ import { classifyScroll, isNestedWheelScroll } from "./scroll-classify";
 import { EmptyTemplateCards } from "./PromptTemplates";
 import { renderSlotToolbar } from "../slot-toolbar";
 import { useT } from "../i18n";
-import { isExportableMessage, setExportMessageCatalog, useExportImage } from "../export-image-state";
+import { setExportMessageSource, useExportImage } from "../export-image-state";
 import { SaveImageDialog } from "./SaveImageDialog";
 import { asToolCall, collectTurnActivities } from "../activity-turns";
 import {
@@ -289,7 +289,10 @@ export function MessageList({
 	 * attachment asides that follow the question. Pure logic lives in
 	 * question-attachments.ts (unit-tested).
 	 */
-	const questionAttachments = useMemo(() => collectQuestionAttachments(state.messages), [state.messages]);
+	const questionAttachments = useMemo(
+		() => collectQuestionAttachments(state.messages.slice(startIndex)),
+		[state.messages, startIndex],
+	);
 	// 末尾的 system 消息不参与渲染。
 	const lastId = useMemo(() => {
 		if (visibleStreamingMessage && visibleStreamingMessage.role !== "system") return visibleStreamingMessage.id;
@@ -366,10 +369,9 @@ export function MessageList({
 		[state.messages, startIndex],
 	);
 
-	useLayoutEffect(() => {
-		setExportMessageCatalog(
-			state.messages.filter(isExportableMessage).map((m) => ({ id: m.id, role: m.role, content: m.content })),
-		);
+	// 导出目录改为按需构建：这里只保存消息数组引用（O(1)），不扫描全文/不复制文本。
+	useEffect(() => {
+		setExportMessageSource(state.messages);
 	}, [state.messages]);
 
 	// T6：React 完成目标会话首屏提交（仅开发性能配置开启时测量；默认零开销）。
