@@ -3180,6 +3180,8 @@ export class ClientSession {
 	private version = 0;
 	/** Snapshot revision counter (see emitSnapshotNow / protocol snapshot_delta). */
 	private snapRev = 0;
+	/** Next full snapshot carries the switch timing trace when dev tracing is on. */
+	private pendingSwitchTrace: { id: string; t2: number; t3: number } | null = null;
 	/** Messages array as of the last emitted snapshot/delta — identity-walked
 	 *  against the current array to detect append-only growth. */
 	private emittedMessages: UiMessage[] | null = null;
@@ -5625,7 +5627,10 @@ export class ClientSession {
 		if (this.disposed) return;
 		const cur = this.currentMessages();
 		const prev = this.emittedMessages;
-		let incremental = !forceFull && prev !== null && this.emittedConvId === this.activeId && prev.length <= cur.length;
+		const trace = this.pendingSwitchTrace;
+		this.pendingSwitchTrace = null;
+		let incremental =
+			!forceFull && !trace && prev !== null && this.emittedConvId === this.activeId && prev.length <= cur.length;
 		if (incremental && prev) {
 			for (let i = 0; i < prev.length; i++) {
 				if (prev[i] !== cur[i]) {
@@ -5652,11 +5657,28 @@ export class ClientSession {
 			this.emittedMessages = cur;
 			this.emittedConvId = this.activeId;
 			this.emittedRev = rev;
+			const perf = trace
+				? (() => {
+						const t4 = performance.now();
+						const value = {
+							id: trace.id,
+							t2: trace.t2,
+							t3: trace.t3,
+							t4,
+							readyMs: trace.t3 - trace.t2,
+							emitMs: t4 - trace.t3,
+							totalMs: t4 - trace.t2,
+						};
+						console.log("[switch-perf:server]", JSON.stringify(value));
+						return value;
+					})()
+				: undefined;
 			this.emit({
 				type: "snapshot",
 				// 全量快照一律带草稿（切会话/new_chat/改写分支/重连 get_state 全走这里）；
 				// 60ms 热帧是上面的 snapshot_delta，本来就不带。
 				state: { ...this.buildLightState(rev, true), messages: cur },
+				...(perf ? { perf } : {}),
 			});
 		}
 	}
@@ -6402,6 +6424,11 @@ export class ClientSession {
 			this.snapshotTimer = null;
 		}
 		this.emitSnapshotNow(forceFull);
+	}
+
+	private flushSwitchSnapshot(trace: { id: string; t2: number; t3: number } | null): void {
+		if (trace) this.pendingSwitchTrace = trace;
+		this.flushSnapshot();
 	}
 
 	/**
@@ -8881,8 +8908,10 @@ export class ClientSession {
 	}
 
 	/** Switch the ACTIVE conversation without interrupting any other chat. */
-	async switchConversation(id: string): Promise<void> {
+	async switchConversation(id: string, opts?: { traceId?: string }): Promise<void> {
 		if (!this.convs.has(id) || id === this.activeId) return;
+		const traceId = opts?.traceId;
+		const t2 = traceId ? performance.now() : 0;
 		const displaced = this.displaceActive();
 		this.activeId = id;
 		const newCwd = this.conv.cwd;
@@ -8935,7 +8964,7 @@ export class ClientSession {
 		}
 		// 当前打开对话变了 → 插件重拉（轨迹视图切会话后即刷新，不等轮询）。
 		this.notifyConversationChanged();
-		this.flushSnapshot();
+		this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3: performance.now() } : null);
 	}
 
 	/** 左栏「运行的对话」的展示口径（issue #140）。
@@ -9997,8 +10026,11 @@ export class ClientSession {
 	 * current runtime, which would otherwise stop a response merely because the
 	 * user opened history while it was streaming.
 	 */
-	async switchSession(path: string): Promise<void> {
+	async switchSession(path: string, opts?: { traceId?: string }): Promise<void> {
 		if (this.quiesceBlocked()) return;
+		const traceId = opts?.traceId;
+		const t2 = traceId ? performance.now() : 0;
+		let t3 = t2;
 		let openedRuntime: AgentSessionRuntime | null = null;
 		let openedTerminals: TerminalManager | null = null;
 		try {
@@ -10010,7 +10042,7 @@ export class ClientSession {
 					text: "只能打开会话目录中的对话记录",
 					textEn: "Only transcripts inside the session directory can be opened",
 				});
-				this.flushSnapshot();
+				this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3 } : null);
 				return;
 			}
 
@@ -10019,7 +10051,7 @@ export class ClientSession {
 			for (const conv of this.convs.values()) {
 				const sessionFile = conv.session.sessionFile;
 				if (sessionFile && resolve(sessionFile) === targetPath) {
-					await this.switchConversation(conv.id);
+					await this.switchConversation(conv.id, opts);
 					return;
 				}
 			}
@@ -10036,7 +10068,7 @@ export class ClientSession {
 					text: `该对话正在另一处运行中（「${owner.title}」），为避免两个 agent 同时写同一份记录，已停止打开。请等它结束后再试，或回到原窗口继续。`,
 					textEn: `This conversation is running in another window ("${owner.title}"). Opening it here would create a second writer for the same transcript, so it was blocked. Wait for it to finish, or continue in the original window.`,
 				});
-				this.flushSnapshot();
+				this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3 } : null);
 				return;
 			}
 			if (owner) {
@@ -10066,6 +10098,7 @@ export class ClientSession {
 					sessionManager,
 				},
 			);
+			t3 = traceId ? performance.now() : 0;
 
 			// Only displace the old active conversation after the replacement runtime
 			// is known-good. This keeps a failed history open entirely non-destructive.
@@ -10125,7 +10158,7 @@ export class ClientSession {
 				textEn: `Failed to switch session: ${(err as Error).message}`,
 			});
 		}
-		this.flushSnapshot();
+		this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3 } : null);
 	}
 
 	/**

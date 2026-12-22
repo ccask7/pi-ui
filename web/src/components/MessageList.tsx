@@ -21,6 +21,7 @@ import { SaveImageDialog } from "./SaveImageDialog";
 import { asToolCall, collectTurnActivities } from "../activity-turns";
 import { computeMessageWindowStart, ensureMessageInWindow, extendMessageWindowStart } from "../message-window";
 import { reconcileStreamingMessage } from "../stream-reconcile";
+import { isSwitchPerfEnabled, markSwitchCommitted } from "../switch-perf";
 
 /** Stable shared empty map — passing this (instead of a fresh Map) lets
  *  React.memo skip messages that have no live tool output to show. */
@@ -357,6 +358,21 @@ export function MessageList({
 			state.messages.filter(isExportableMessage).map((m) => ({ id: m.id, role: m.role, content: m.content })),
 		);
 	}, [state.messages]);
+
+	// T6：React 完成目标会话首屏提交（仅开发性能配置开启时测量；默认零开销）。
+	useLayoutEffect(() => {
+		if (!isSwitchPerfEnabled()) return;
+		const mounted = scrollRef.current?.querySelectorAll("[data-msg-id]").length ?? 0;
+		let chars = 0;
+		for (const m of windowMessages) {
+			for (const b of m.content) {
+				if (b?.type === "text" && typeof (b as { text?: unknown }).text === "string") {
+					chars += (b as { text: string }).text.length;
+				}
+			}
+		}
+		markSwitchCommitted(state.conversationId, mounted, chars);
+	}, [state.conversationId, state.messages, visibleStreamingMessage, windowMessages]);
 
 	useEffect(() => {
 		if (!exportImage.open) return;

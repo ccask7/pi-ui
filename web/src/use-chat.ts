@@ -53,6 +53,7 @@ import {
 	type ProviderOAuthServerMessage,
 } from "./provider-oauth-state";
 import type { SchedulerTaskView } from "./types";
+import { instrumentSwitchMessage, markSwitchSnapshotReceived } from "./switch-perf";
 
 export type ConnStatus = "connecting" | "open" | "closed";
 
@@ -1018,7 +1019,8 @@ export function useChat() {
 	const send = useCallback((msg: ClientMessage) => {
 		const ws = wsRef.current;
 		if (ws && ws.readyState === WebSocket.OPEN) {
-			ws.send(JSON.stringify(msg));
+			const outgoing = instrumentSwitchMessage(msg);
+			ws.send(JSON.stringify(outgoing));
 			// 提交/取消模型提问后立即收起对话框：服务端只 resolve 模型侧 Promise，
 			// 不会发任何回执清除前端面板（否则会出现“回答后不消失、取消无效”）。
 			// 模型再次 ask_user_question 时会重新 question_pending，面板自动回来。
@@ -1097,8 +1099,9 @@ export function useChat() {
 			if (wsRef.current !== ws) return; // stale socket
 			lastBeatRef.current = Date.now(); // any traffic proves the connection is alive
 			let msg: ServerMessage;
+			const rawData = typeof ev.data === "string" ? ev.data : String(ev.data);
 			try {
-				msg = JSON.parse(ev.data as string) as ServerMessage;
+				msg = JSON.parse(rawData) as ServerMessage;
 			} catch {
 				return;
 			}
@@ -1149,6 +1152,7 @@ export function useChat() {
 				case "snapshot":
 					// Snapshot is authoritative — delta sequence tracking restarts.
 					lastDeltaSeqRef.current = new Map();
+					markSwitchSnapshotReceived(msg.perf, rawData.length, msg.state);
 					dispatch(msg);
 					// 重连/刷新后从这里把待答问卷恢复出来（见 syncPendingQuestion）。
 					syncPendingQuestion(msg.state.pendingQuestion, msg.state.conversationId);

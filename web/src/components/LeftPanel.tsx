@@ -30,6 +30,7 @@ import { contextMenuItems, openContextMenu, type ContextMenuRequest } from "../c
 import { composeToComposer, focusComposer } from "../composer-bridge";
 import { PluginIcon } from "../plugin-icon";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { beginSwitchTrace } from "../switch-perf";
 
 /** Props are deliberately NARROW (no whole-ChatState object): every field is
  *  stable while tokens stream in, so the shallow-compared memo() below skips
@@ -772,7 +773,10 @@ export const LeftPanel = memo(function LeftPanel({
 					onClick={() => {
 						if (renaming) return;
 						if (active) onReturnToChat?.();
-						else panelSend({ type: "switch_session", path: s.path });
+						else {
+							beginSwitchTrace({ source: "left-panel", targetPath: s.path });
+							panelSend({ type: "switch_session", path: s.path });
+						}
 					}}
 				>
 					<span className="session-info">

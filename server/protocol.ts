@@ -367,6 +367,20 @@ export interface PromptAttachment {
 	size?: number;
 }
 
+/** 会话切换性能追踪（开发配置开启时才带；默认不采集）。 */
+export interface SwitchPerfTrace {
+	/** Client-generated trace id. */
+	id: string;
+	/** Server-side performance.now() timestamps (same clock within server only). */
+	t2: number;
+	t3: number;
+	t4: number;
+	/** Server-computed durations so clients never subtract cross-origin clocks. */
+	readyMs: number;
+	emitMs: number;
+	totalMs: number;
+}
+
 export type ClientMessage =
 	| { type: "hello"; clientId: string; protocolVersion?: number; locale?: string }
 	/** Browser UI language changed (or first report after hello) — server
@@ -540,8 +554,8 @@ export type ClientMessage =
 	| { type: "get_tool_info"; name: string }
 	| { type: "list_sessions" }
 	| { type: "list_project_sessions"; path: string }
-	| { type: "switch_session"; path: string }
-	| { type: "switch_conversation"; id: string }
+	| { type: "switch_session"; path: string; traceId?: string }
+	| { type: "switch_conversation"; id: string; traceId?: string }
 	/** 手动过户：把另一处（elsewhere 行，owner/convId 标识）的对话整体搬到本页
 	 *  （含等答复的问卷/页调用），搬完自动切过去. */
 	| { type: "take_over_conversation"; owner: string; id: string }
@@ -2268,7 +2282,7 @@ export type ServerMessage =
 			 *  their messages (server/tabs.ts). */
 			tabs?: string[];
 	  }
-	| { type: "snapshot"; state: UiState }
+	| { type: "snapshot"; state: UiState; perf?: SwitchPerfTrace }
 	| {
 			/** Incremental snapshot: everything EXCEPT `messages` travels in
 			 *  `state`, and only messages appended since baseRev ride in
