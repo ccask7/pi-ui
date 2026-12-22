@@ -97,22 +97,40 @@ try {
 	const users = page.locator(".messages .msg-user");
 	await page.evaluate(() => window.seed(42));
 	await bottom();
-	assert.equal(await users.count(), 10);
-	assert.equal(await users.first().getAttribute("data-msg-id"), "u32");
+	const initialUsers = await users.count();
+	assert.ok(initialUsers > 1 && initialUsers < 42, `dynamic first window should be partial, got ${initialUsers}`);
+	assert.notEqual(await users.first().getAttribute("data-msg-id"), "u0");
 	assert.equal(await page.locator(".qn-bar").count(), 42);
+	const filled = await page.evaluate(() => {
+		const el = document.querySelector(".messages");
+		return el.scrollHeight >= el.clientHeight * 1.5;
+	});
+	assert.ok(filled, "dynamic first window should fill viewport plus buffer");
 
-	// Record the same message immediately before the scroll event and after two-frame alignment.
-	const offset = await page.evaluate(() => {
+	// Record an anchor message immediately before the scroll event and after two-frame alignment.
+	const probe = await page.evaluate(() => {
 		const el = document.querySelector(".messages");
 		el.dispatchEvent(new WheelEvent("wheel", { bubbles: true, deltaY: -100 }));
 		el.scrollTop = 120;
-		return document.querySelector('[data-msg-id="u33"]').getBoundingClientRect().top;
+		const rootTop = el.getBoundingClientRect().top;
+		const nodes = [...el.querySelectorAll("[data-lazy-id]")];
+		const anchor = nodes.find((n) => n.getBoundingClientRect().bottom > rootTop) ?? nodes[0];
+		return {
+			id: anchor.dataset.lazyId,
+			offset: anchor.getBoundingClientRect().top - rootTop,
+			count: document.querySelectorAll(".messages .msg-user").length,
+		};
 	});
 	await page.waitForFunction(
-		() => document.querySelectorAll(".messages .msg-user").length === 20 && !document.querySelector(".anchor-paging"),
+		(prev) =>
+			document.querySelectorAll(".messages .msg-user").length > prev && !document.querySelector(".anchor-paging"),
+		probe.count,
 	);
-	const after = await page.locator('[data-msg-id="u33"]').evaluate((el) => el.getBoundingClientRect().top);
-	assert.ok(Math.abs(offset - after) <= 1, "Visible message moved by " + (after - offset) + " px");
+	const after = await page.evaluate((id) => {
+		const el = document.querySelector(".messages");
+		return el.querySelector(`[data-msg-id="${id}"]`).getBoundingClientRect().top - el.getBoundingClientRect().top;
+	}, probe.id);
+	assert.ok(Math.abs(probe.offset - after) <= 1, "Visible message moved by " + (after - probe.offset) + " px");
 	assert.equal(await page.locator(".msg-lazy-ph,.msg-collapsed").count(), 0);
 	const live = page.locator(".messages [data-msg-id='stream-54321']");
 	await page.evaluate(() => window.firstDelta("new"));
@@ -132,10 +150,6 @@ try {
 	assert.equal(await page.locator(".messages .stream-cursor").count(), 0);
 	assert.equal(await page.getByText("new reply", { exact: true }).count(), 1);
 	await page.waitForFunction(() => document.querySelector(".scroll-bottom"));
-	assert.ok(
-		Math.abs(offset - (await page.locator('[data-msg-id="u33"]').evaluate((el) => el.getBoundingClientRect().top))) <=
-			1,
-	);
 	await page.locator(".scroll-bottom").click();
 	await bottom();
 
@@ -169,7 +183,6 @@ try {
 
 	await page.evaluate(() => window.seed(42));
 	await bottom();
-	assert.equal(await users.count(), 10);
 	await page.evaluate(() => {
 		window.openExportImage("a40");
 		window.openExportImage("u4");

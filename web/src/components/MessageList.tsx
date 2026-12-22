@@ -19,7 +19,12 @@ import { useT } from "../i18n";
 import { isExportableMessage, setExportMessageCatalog, useExportImage } from "../export-image-state";
 import { SaveImageDialog } from "./SaveImageDialog";
 import { asToolCall, collectTurnActivities } from "../activity-turns";
-import { computeMessageWindowStart, ensureMessageInWindow, extendMessageWindowStart } from "../message-window";
+import {
+	countUserTurns,
+	ensureMessageInWindow,
+	extendMessageWindowStart,
+	initialMessageWindowStart,
+} from "../message-window";
 import { reconcileStreamingMessage } from "../stream-reconcile";
 import { isSwitchPerfEnabled, markSwitchCommitted } from "../switch-perf";
 
@@ -41,6 +46,9 @@ const EMPTY_LIVE = new Map<string, LiveOutput>();
  *  progUntilRef to fireTime+250ms, and snaps keep firing through the 600ms
  *  re-assert timer, so the grace runs until ~600+250 = ~850ms. */
 const PROGRAMMATIC_SCROLL_GRACE_MS = 250;
+
+/** 首屏动态填充目标：一屏 + 约 0.75 屏缓冲历史。 */
+const FIRST_SCREEN_HEIGHT_RATIO = 1.75;
 
 /** 压缩进行中的常驻进度条：toast 会自动消失，而摘要 LLM 调用可能持续
  *  数十秒——这里跟随快照 compaction 字段常驻显示，并用 startedAt 滴答
@@ -204,6 +212,11 @@ export function MessageList({
 	const escapedRef = useRef(false);
 	const pagingRef = useRef(false);
 	const [paging, setPaging] = useState(false);
+	/** 向上加载/高度变化期间保持视口锚点（消息 ID + 相对容器顶部偏移）。 */
+	const anchorRef = useRef<{ id: string; offset: number } | null>(null);
+	const contentRef = useRef<HTMLDivElement>(null);
+	const resizeRafRef = useRef(0);
+	const scrollFollowupRafRef = useRef(0);
 	/** Timestamp until which scroll events are treated as programmatic. */
 	const progUntilRef = useRef(0);
 	/** 会话内搜索栏（Ctrl+F / Cmd+F）。 */
@@ -218,8 +231,8 @@ export function MessageList({
 		() => (searchOpen && visibleStreamingMessage ? [...state.messages, visibleStreamingMessage] : state.messages),
 		[searchOpen, state.messages, visibleStreamingMessage],
 	);
-	/** 首屏只渲染最近 10 个用户回合。起点用消息 ID 锚定，流式追加时不滑动。 */
-	const defaultWindowStart = useMemo(() => computeMessageWindowStart(state.messages), [state.messages]);
+	/** 动态首屏窗口：先只挂载最新回合，再按容器实际高度分批向前补齐（DOM 高度决定工作量）。 */
+	const defaultWindowStart = useMemo(() => initialMessageWindowStart(state.messages), [state.messages]);
 	const [windowStartId, setWindowStartId] = useState<string | null>(
 		() => state.messages[defaultWindowStart]?.id ?? null,
 	);
@@ -360,9 +373,14 @@ export function MessageList({
 	}, [state.messages]);
 
 	// T6：React 完成目标会话首屏提交（仅开发性能配置开启时测量；默认零开销）。
+	// 动态填充会在同一帧内追加几批历史；等填充稳定后再记提交时间，避免只量到第一轮。
 	useLayoutEffect(() => {
 		if (!isSwitchPerfEnabled()) return;
-		const mounted = scrollRef.current?.querySelectorAll("[data-msg-id]").length ?? 0;
+		const root = scrollRef.current;
+		if (root && startIndex > 0 && stickRef.current && !escapedRef.current) {
+			if (root.clientHeight > 0 && root.scrollHeight < root.clientHeight * FIRST_SCREEN_HEIGHT_RATIO) return;
+		}
+		const mounted = root?.querySelectorAll("[data-msg-id]").length ?? 0;
 		let chars = 0;
 		for (const m of windowMessages) {
 			for (const b of m.content) {
@@ -372,7 +390,7 @@ export function MessageList({
 			}
 		}
 		markSwitchCommitted(state.conversationId, mounted, chars);
-	}, [state.conversationId, state.messages, visibleStreamingMessage, windowMessages]);
+	}, [state.conversationId, state.messages, visibleStreamingMessage, windowMessages, startIndex]);
 
 	useEffect(() => {
 		if (!exportImage.open) return;
@@ -507,7 +525,7 @@ export function MessageList({
 	const loadEarlierMessages = useCallback(() => {
 		const root = scrollRef.current;
 		if (!root || pagingRef.current || startIndex <= 0) return;
-		const nextStart = extendMessageWindowStart(state.messages, startIndex);
+		const nextStart = extendMessageWindowStart(state.messages, startIndex, 2);
 		const nextId = state.messages[nextStart]?.id;
 		if (nextStart >= startIndex || !nextId) return;
 		const rootTop = root.getBoundingClientRect().top;
@@ -515,6 +533,7 @@ export function MessageList({
 		const anchor = candidates.find((element) => element.getBoundingClientRect().bottom > rootTop) ?? candidates[0];
 		const anchorId = anchor?.dataset.lazyId;
 		const anchorOffset = anchor ? anchor.getBoundingClientRect().top - rootTop : 0;
+		anchorRef.current = anchorId ? { id: anchorId, offset: anchorOffset } : null;
 		pagingRef.current = true;
 		setPaging(true);
 		escapedRef.current = true;
@@ -557,6 +576,66 @@ export function MessageList({
 		observer.observe(target);
 		return () => observer.disconnect();
 	}, [hasEarlierMessages, loadEarlierMessages]);
+
+	// 动态首屏填充：首次提交后若一屏仍未填满，按当前平均回合高度逐批向前补历史；
+	// 填满可视区域 + 约 0.75 屏缓冲后立即停止。用户已上滚/脱离贴底时不再补。
+	useLayoutEffect(() => {
+		const el = scrollRef.current;
+		if (!el || startIndex <= 0 || pagingRef.current || escapedRef.current || !stickRef.current) return;
+		const viewport = el.clientHeight;
+		if (viewport <= 0) return;
+		const targetHeight = viewport * FIRST_SCREEN_HEIGHT_RATIO;
+		const currentHeight = el.scrollHeight;
+		if (currentHeight >= targetHeight) return;
+		const loadedTurns = Math.max(1, countUserTurns(state.messages, startIndex));
+		const perTurn = Math.max(120, currentHeight / loadedTurns);
+		const addTurns = Math.max(1, Math.min(4, Math.ceil((targetHeight - currentHeight) / perTurn)));
+		const nextStart = extendMessageWindowStart(state.messages, startIndex, addTurns);
+		if (nextStart >= startIndex) return;
+		const nextId = state.messages[nextStart]?.id;
+		if (!nextId) return;
+		setWindowStartId(nextId);
+	}, [startIndex, state.messages, state.conversationId, visibleStreamingMessage?.id]);
+
+	// 内容高度变化（图片/代码块/公式/折叠展开）修正滚动位置：同帧合并，最多一次校正。
+	useEffect(() => {
+		const el = scrollRef.current;
+		const content = contentRef.current;
+		if (!el || !content || typeof ResizeObserver === "undefined") return;
+		const ro = new ResizeObserver(() => {
+			if (resizeRafRef.current) return;
+			resizeRafRef.current = requestAnimationFrame(() => {
+				resizeRafRef.current = 0;
+				const root = scrollRef.current;
+				if (!root || pagingRef.current) return;
+				if (stickRef.current && !escapedRef.current) {
+					root.scrollTop = root.scrollHeight;
+					return;
+				}
+				const anchor = anchorRef.current;
+				if (!anchor) return;
+				const nodes = root.querySelectorAll<HTMLElement>("[data-lazy-id]");
+				let target: HTMLElement | undefined;
+				for (const node of nodes) {
+					if (node.dataset.lazyId === anchor.id) {
+						target = node;
+						break;
+					}
+				}
+				if (!target) return;
+				const delta = target.getBoundingClientRect().top - root.getBoundingClientRect().top - anchor.offset;
+				if (Math.abs(delta) > 0.5) root.scrollTop += delta;
+			});
+		});
+		ro.observe(content);
+		return () => {
+			ro.disconnect();
+			if (resizeRafRef.current) {
+				cancelAnimationFrame(resizeRafRef.current);
+				resizeRafRef.current = 0;
+			}
+		};
+	}, []);
 
 	const onScroll = useCallback(() => {
 		const el = scrollRef.current;
@@ -604,9 +683,38 @@ export function MessageList({
 			// re-pins can close the gap.
 		}
 		setStickBottom(stickRef.current);
-		updateActiveFromScroll();
+		// 合并同一帧里重复的滚动事件：问题导航高亮 + 阅读锚点捕获只做一次。
+		if (!scrollFollowupRafRef.current) {
+			scrollFollowupRafRef.current = requestAnimationFrame(() => {
+				scrollFollowupRafRef.current = 0;
+				const root = scrollRef.current;
+				if (!root) return;
+				updateActiveFromScroll();
+				if (!stickRef.current) {
+					const rootTop = root.getBoundingClientRect().top;
+					const candidates = root.querySelectorAll<HTMLElement>("[data-lazy-id]");
+					let anchor: HTMLElement | undefined;
+					for (const node of candidates) {
+						if (node.getBoundingClientRect().bottom > rootTop) {
+							anchor = node;
+							break;
+						}
+					}
+					anchorRef.current = anchor?.dataset.lazyId
+						? { id: anchor.dataset.lazyId, offset: anchor.getBoundingClientRect().top - rootTop }
+						: null;
+				}
+			});
+		}
 		if (el.scrollTop < 400 && hasEarlierMessages) loadEarlierMessages();
 	}, [updateActiveFromScroll, hasEarlierMessages, loadEarlierMessages]);
+
+	useEffect(
+		() => () => {
+			if (scrollFollowupRafRef.current) cancelAnimationFrame(scrollFollowupRafRef.current);
+		},
+		[],
+	);
 
 	// 流结束兜底：finalize 瞬间 streaming→persisted 切换可能让内容高度塌缩一帧，
 	// 浏览器把视口 clamp 到半路；若用户并未主动离开（!escaped），等布局稳定后吸回底部。
@@ -832,126 +940,128 @@ export function MessageList({
 				onTouchMove={onTouchMove}
 				onKeyDown={onListKeyDown}
 			>
-				{hasEarlierMessages && (
-					<button
-						ref={loadEarlierRef}
-						type="button"
-						className="msg-load-earlier"
-						disabled={paging}
-						onClick={loadEarlierMessages}
-					>
-						{paging ? t("loadingEarlierSessions") : t("loadEarlierSessions")}
-					</button>
-				)}
-				{state.messages.length === 0 && !visibleStreamingMessage && (
-					<div className="empty-state">
-						<EmptyTemplateCards />
-						{uiChatEmpty && uiChatEmpty.length > 0 && (
-							<div className="chat-empty-slots">{renderSlotToolbar(uiChatEmpty, onUiAction)}</div>
-						)}
-					</div>
-				)}
-				{windowMessages.map((m) => {
-					if (m.role === "system") return null;
-					const isLive = m === visibleStreamingMessage;
-					const turn = turnActivities.get(m.id) ?? earlierActivities.get(m.id);
-					// 纯过程消息并入工作记录。流式首帧尚无内容时保留等待提示。
-					if (
-						m.role === "assistant" &&
-						turn &&
-						turn.ownerId !== m.id &&
-						!m.errorMessage &&
-						(!isLive || m.content.some((block) => block.type === "thinking" || block.type === "toolCall")) &&
-						!m.content.some((block) => !!asText(block)?.text.trim())
-					) {
-						return null;
-					}
-					// A turn can display tools from several assistant messages on one owner.
-					const blocks = turn ? (turn.ownerId === m.id ? turn.blocks : undefined) : m.content;
-					const hasLive =
-						liveOutputs.size > 0 &&
-						blocks?.some((block) => {
-							const tool = asToolCall(block);
-							return tool && liveOutputs.has(tool.id);
-						});
-					const qIdx = m.role === "user" ? qnIndex.get(m.id) : undefined;
-					return (
-						<div key={m.id} data-lazy-id={m.id}>
-							<div>
-								<Message
-									uiMessageActions={uiMessageActions}
-									uiContextMessage={uiContextMessage}
-									uiContextToolCall={uiContextToolCall}
-									onUiAction={onUiAction}
-									message={m}
-									conversationId={state.conversationId}
-									turnActivity={turn}
-									qnIndex={qIdx}
-									qnActive={qIdx !== undefined ? qIdx === activeIdx : undefined}
-									onJump={jumpTo}
-									toolResults={toolResults}
-									liveOutputs={hasLive ? liveOutputs : EMPTY_LIVE}
-									toolStatuses={toolStatuses}
-									isConversationStreaming={latestStreaming}
-									isMessageStreaming={isLive}
-									onKillBash={onKillBash}
-									onRetry={m.id === lastId && m.errorMessage ? onRetry : undefined}
-									toolsWrap={toolsWrap}
-									toolImages={toolImages}
-									thinkingWrap={thinkingWrap}
-									isLast={m.id === lastId}
-									onEdit={onEdit}
-									questionAttachments={questionAttachments.get(m.id)}
-									searchActive={searchOpen}
-									autoExpand={m.id === freshCompactionId}
-								/>
-							</div>
+				<div className="messages-content" ref={contentRef}>
+					{hasEarlierMessages && (
+						<button
+							ref={loadEarlierRef}
+							type="button"
+							className="msg-load-earlier"
+							disabled={paging}
+							onClick={loadEarlierMessages}
+						>
+							{paging ? t("loadingEarlierSessions") : t("loadEarlierSessions")}
+						</button>
+					)}
+					{state.messages.length === 0 && !visibleStreamingMessage && (
+						<div className="empty-state">
+							<EmptyTemplateCards />
+							{uiChatEmpty && uiChatEmpty.length > 0 && (
+								<div className="chat-empty-slots">{renderSlotToolbar(uiChatEmpty, onUiAction)}</div>
+							)}
 						</div>
-					);
-				})}
-				{/* 仅流式中显示：isStreaming 为 false 说明运行已结算，此时若 retry
+					)}
+					{windowMessages.map((m) => {
+						if (m.role === "system") return null;
+						const isLive = m === visibleStreamingMessage;
+						const turn = turnActivities.get(m.id) ?? earlierActivities.get(m.id);
+						// 纯过程消息并入工作记录。流式首帧尚无内容时保留等待提示。
+						if (
+							m.role === "assistant" &&
+							turn &&
+							turn.ownerId !== m.id &&
+							!m.errorMessage &&
+							(!isLive || m.content.some((block) => block.type === "thinking" || block.type === "toolCall")) &&
+							!m.content.some((block) => !!asText(block)?.text.trim())
+						) {
+							return null;
+						}
+						// A turn can display tools from several assistant messages on one owner.
+						const blocks = turn ? (turn.ownerId === m.id ? turn.blocks : undefined) : m.content;
+						const hasLive =
+							liveOutputs.size > 0 &&
+							blocks?.some((block) => {
+								const tool = asToolCall(block);
+								return tool && liveOutputs.has(tool.id);
+							});
+						const qIdx = m.role === "user" ? qnIndex.get(m.id) : undefined;
+						return (
+							<div key={m.id} data-lazy-id={m.id}>
+								<div>
+									<Message
+										uiMessageActions={uiMessageActions}
+										uiContextMessage={uiContextMessage}
+										uiContextToolCall={uiContextToolCall}
+										onUiAction={onUiAction}
+										message={m}
+										conversationId={state.conversationId}
+										turnActivity={turn}
+										qnIndex={qIdx}
+										qnActive={qIdx !== undefined ? qIdx === activeIdx : undefined}
+										onJump={jumpTo}
+										toolResults={toolResults}
+										liveOutputs={hasLive ? liveOutputs : EMPTY_LIVE}
+										toolStatuses={toolStatuses}
+										isConversationStreaming={latestStreaming}
+										isMessageStreaming={isLive}
+										onKillBash={onKillBash}
+										onRetry={m.id === lastId && m.errorMessage ? onRetry : undefined}
+										toolsWrap={toolsWrap}
+										toolImages={toolImages}
+										thinkingWrap={thinkingWrap}
+										isLast={m.id === lastId}
+										onEdit={onEdit}
+										questionAttachments={questionAttachments.get(m.id)}
+										searchActive={searchOpen}
+										autoExpand={m.id === freshCompactionId}
+									/>
+								</div>
+							</div>
+						);
+					})}
+					{/* 仅流式中显示：isStreaming 为 false 说明运行已结算，此时若 retry
 					残留必是过期 flag（结束信号丢失），不显示，后续成功消息/agent_end
 					会把它清掉 */}
-				{state.retry && state.isStreaming && (
-					<div className="retry-notice" role="status" title={state.retry.errorMessage || undefined}>
-						<span className="retry-pulse" />
-						<span className="retry-text">
-							{state.retry.maxAttempts > 0
-								? t("retryingApi", {
-										attempt: Math.max(1, state.retry.attempt),
-										max: state.retry.maxAttempts,
-										error: state.retry.errorMessage,
-									})
-								: t("retryingApiSoon", { error: state.retry.errorMessage })}
-						</span>
-					</div>
-				)}
-				{/* 压缩中常驻进度：不依赖 isStreaming（压缩本身也算 streaming，
+					{state.retry && state.isStreaming && (
+						<div className="retry-notice" role="status" title={state.retry.errorMessage || undefined}>
+							<span className="retry-pulse" />
+							<span className="retry-text">
+								{state.retry.maxAttempts > 0
+									? t("retryingApi", {
+											attempt: Math.max(1, state.retry.attempt),
+											max: state.retry.maxAttempts,
+											error: state.retry.errorMessage,
+										})
+									: t("retryingApiSoon", { error: state.retry.errorMessage })}
+							</span>
+						</div>
+					)}
+					{/* 压缩中常驻进度：不依赖 isStreaming（压缩本身也算 streaming，
 					但即使结束信号丢失也要凭 compaction 字段显示，直到 compaction_end） */}
-				{state.compaction && <CompactionBanner compaction={state.compaction} />}
-				{state.isStreaming && windowMessages.length === 0 && (
-					<div className="streaming-wait">{t("waitingResponse")}</div>
-				)}
-				{state.queue.steering.map((text, i) => (
-					<QueuedMessage
-						key={`q-steer-${i}`}
-						kind="steer"
-						text={text}
-						index={i}
-						onRemoveQueued={onRemoveQueued}
-						onRecallQueued={onRecallQueued}
-					/>
-				))}
-				{state.queue.followUp.map((text, i) => (
-					<QueuedMessage
-						key={`q-fu-${i}`}
-						kind="followUp"
-						text={text}
-						index={i}
-						onRemoveQueued={onRemoveQueued}
-						onRecallQueued={onRecallQueued}
-					/>
-				))}
+					{state.compaction && <CompactionBanner compaction={state.compaction} />}
+					{state.isStreaming && windowMessages.length === 0 && (
+						<div className="streaming-wait">{t("waitingResponse")}</div>
+					)}
+					{state.queue.steering.map((text, i) => (
+						<QueuedMessage
+							key={`q-steer-${i}`}
+							kind="steer"
+							text={text}
+							index={i}
+							onRemoveQueued={onRemoveQueued}
+							onRecallQueued={onRecallQueued}
+						/>
+					))}
+					{state.queue.followUp.map((text, i) => (
+						<QueuedMessage
+							key={`q-fu-${i}`}
+							kind="followUp"
+							text={text}
+							index={i}
+							onRemoveQueued={onRemoveQueued}
+							onRecallQueued={onRecallQueued}
+						/>
+					))}
+				</div>
 			</div>
 			{!stickBottom && (
 				<button type="button" className="scroll-bottom" onClick={scrollToBottom}>

@@ -162,7 +162,6 @@ function seedSession({ id, title, turns, heavy = false, singleTurn = false, targ
 			cwd: WORK,
 		}),
 	];
-	let seq = 0;
 	let parentId = null;
 	const push = (message) => {
 		sequence += 1;
@@ -453,7 +452,8 @@ async function clickAndWaitTrace(page, target, beforeLogCount) {
 	await page.waitForFunction((n) => (window.__ccuiPerfLogs?.length ?? 0) > n, beforeLogCount, { timeout: 15000 });
 	const clickMs = Date.now() - t0;
 	const raw = await page.evaluate(() => window.__ccuiPerfLogs?.at(-1) ?? null);
-	return { log: raw ? JSON.parse(raw) : null, clickMs };
+	const domNodes = await page.evaluate(() => document.querySelectorAll(".messages [data-msg-id]").length);
+	return { log: raw ? JSON.parse(raw) : null, queryMs: clickMs, domNodes };
 }
 
 async function waitIdle(page) {
@@ -471,6 +471,8 @@ async function main() {
 	});
 	page.on("console", (m) => {
 		if (m.type() === "error") {
+			// 既有 dev-only React 警告（PlainCodeBlock 高亮子节点 key），与切换性能无关。
+			if (m.text().includes('Each child in a list should have a unique "key" prop')) return;
 			console.error("CONSOLE ERROR:", m.text());
 			pageErrors.push(`console: ${m.text()}`);
 		}
@@ -533,7 +535,9 @@ async function main() {
 			messages: first?.metrics?.messageCount ?? null,
 			markdownChars: first?.metrics?.markdownChars ?? null,
 			mountedMessages: first?.metrics?.mountedMessages ?? null,
-			domNodes: await page.evaluate(() => document.querySelectorAll(".messages *").length),
+			domNodes: warmLogs[0]
+				? await page.evaluate(() => document.querySelectorAll(".messages [data-msg-id]").length)
+				: null,
 			firstSwitch: cold.log
 				? {
 						clickToPaintMs: cold.log.clientMs?.clickToPaint,

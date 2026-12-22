@@ -125,7 +125,8 @@ it("分页窗口在追加和定稿时保持起点，锚点失效时回落到最�
 	const first = () => box.querySelector(".msg-user")?.getAttribute("data-msg-id");
 	const history = Array.from({ length: 25 }, (_, i) => message("u" + i, "user"));
 	render(history);
-	expect(first()).toBe("u15");
+	// jsdom 没有布局高度：动态首屏先挂最近一个用户回合（u24）。
+	expect(first()).toBe("u24");
 	expect(box.querySelectorAll(".qn-bar")).toHaveLength(25);
 	const list = box.querySelector<HTMLElement>(".messages")!;
 	const query = vi.spyOn(list, "querySelector");
@@ -134,23 +135,23 @@ it("分页窗口在追加和定稿时保持起点，锚点失效时回落到最�
 	expect(query.mock.calls.filter(([s]) => s.startsWith("[data-msg-id=")).length).toBeLessThanOrEqual(10);
 	expect(box.querySelector(".qn-bar.active")?.textContent).toContain("25. u24");
 	query.mockRestore();
-	const previous = box.querySelector('[data-msg-id="u15"]');
+	const previous = box.querySelector('[data-msg-id="u24"]');
 	const appended = [...history, message("u25", "user")];
 	const live = { ...message("stream-10", "assistant"), timestamp: 10 };
 	render(appended, live);
 	expect(box.querySelectorAll('[data-msg-id="stream-10"]')).toHaveLength(1);
 	expect(box.querySelectorAll(".stream-cursor")).toHaveLength(1);
-	expect(first()).toBe("u15");
-	expect(box.querySelector('[data-msg-id="u15"]')).toBe(previous);
+	expect(first()).toBe("u24");
+	expect(box.querySelector('[data-msg-id="u24"]')).toBe(previous);
 	expect(box.querySelectorAll(".qn-bar")).toHaveLength(26);
 	render([...appended, { ...live, id: "final" }], live);
 	expect(box.querySelectorAll(".msg-assistant")).toHaveLength(1);
 	expect(box.querySelector('[data-msg-id="final"]')).not.toBeNull();
 	render(history.slice(0, 12));
-	expect(first()).toBe("u2");
+	expect(first()).toBe("u11");
 	act(() => box.querySelector<HTMLButtonElement>(".msg-load-earlier")!.click());
-	expect(first()).toBe("u0");
-	expect(box.querySelectorAll(".msg-user")).toHaveLength(12);
+	expect(first()).toBe("u9");
+	expect(box.querySelectorAll(".msg-user")).toHaveLength(3);
 });
 
 it("新正文只将同轮较早的正文转成阶段回复", () => {
