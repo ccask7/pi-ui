@@ -24,6 +24,8 @@ type CacheValue = unknown;
 interface Entry {
 	key: string;
 	value: CacheValue;
+	/** Complete original source text kept for collision-safe hit verification. */
+	source: string;
 	size: number;
 }
 
@@ -35,9 +37,17 @@ let misses = 0;
 let evictions = 0;
 const entries = new Map<string, Entry>();
 
-export function getMarkdownCache(key: string): { hit: true; value: CacheValue } | { hit: false } {
+export function getMarkdownCache(
+	key: string,
+	expectedSource?: string,
+): { hit: true; value: CacheValue } | { hit: false } {
 	const entry = entries.get(key);
 	if (!entry) {
+		misses++;
+		return { hit: false };
+	}
+	// Hash/key collisions must never return another message's content.
+	if (expectedSource !== undefined && entry.source !== expectedSource) {
 		misses++;
 		return { hit: false };
 	}
@@ -48,7 +58,7 @@ export function getMarkdownCache(key: string): { hit: true; value: CacheValue } 
 	return { hit: true, value: entry.value };
 }
 
-export function setMarkdownCache(key: string, value: CacheValue, size: number): void {
+export function setMarkdownCache(key: string, value: CacheValue, size: number, source = ""): void {
 	if (!Number.isFinite(size) || size <= 0) return;
 	if (size > maxBytes) return;
 	const prev = entries.get(key);
@@ -65,7 +75,7 @@ export function setMarkdownCache(key: string, value: CacheValue, size: number): 
 		estimatedBytes -= victim.size;
 		evictions++;
 	}
-	entries.set(key, { key, value, size });
+	entries.set(key, { key, value, source, size });
 	estimatedBytes += size;
 }
 

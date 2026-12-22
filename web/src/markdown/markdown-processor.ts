@@ -1,12 +1,13 @@
 import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkParse from "remark-parse";
 import remarkBreaks from "remark-breaks";
 import remarkMath from "remark-math";
 import rehypeHighlight from "rehype-highlight";
 import rehypeKatex from "rehype-katex";
 import rehypeRaw from "rehype-raw";
 import { localFileLink, quoteWindowsLinks } from "../local-file-link";
-import type { PluggableList } from "unified";
+import { unified, type PluggableList } from "unified";
 import { getMarkdownCache, setMarkdownCache } from "./markdown-cache";
 
 /** Bump when remark/rehype plugins or post-processing changes cached output shape. */
@@ -95,7 +96,7 @@ export function renderMarkdownTree(text: string, options: RenderMarkdownOptions 
 	const { rawHtml = false, hardBreaks = false, cache = true } = options;
 	const key = cache ? markdownCacheKey(text, options) : "";
 	if (cache) {
-		const hit = getMarkdownCache(key);
+		const hit = getMarkdownCache(key, text);
 		if (hit.hit) return hit.value as ReturnType<typeof ReactMarkdown>;
 	}
 	const processedText = linkifyFileMentions(text);
@@ -112,49 +113,75 @@ export function renderMarkdownTree(text: string, options: RenderMarkdownOptions 
 		children: processedText,
 	});
 	if (cache) {
-		// React element trees are much larger than source text; conservative estimate.
-		setMarkdownCache(key, tree, text.length * 4 + 2048);
+		// React element trees + retained original text; conservative estimate.
+		setMarkdownCache(key, tree, text.length * 5 + 2048, text);
 	}
 	return tree;
 }
 
+interface MarkdownAstNode {
+	type?: unknown;
+	children?: unknown;
+	position?: {
+		start?: { offset?: number };
+		end?: { offset?: number };
+	};
+}
+
+const progressiveParser = unified().use(remarkParse).use(remarkGfm).use(remarkMath);
+/** 文档级语义节点：跨块引用/脚注/定义一旦出现，无法保证独立分块等价，整体回退。 */
+const DOCUMENT_SCOPED_NODE_TYPES = new Set([
+	"definition",
+	"footnoteDefinition",
+	"footnoteReference",
+	"linkReference",
+	"imageReference",
+]);
+
+function hasDocumentScopedNode(root: unknown): boolean {
+	const stack: unknown[] = [root];
+	while (stack.length > 0) {
+		const node = stack.pop() as MarkdownAstNode | null | undefined;
+		if (!node || typeof node !== "object") continue;
+		if (typeof node.type === "string" && DOCUMENT_SCOPED_NODE_TYPES.has(node.type)) return true;
+		if (Array.isArray(node.children)) {
+			for (const child of node.children) stack.push(child);
+		}
+	}
+	return false;
+}
+
 /**
- * 超长历史正文按顶层空行/围栏边界切成若干块，配合渐进渲染把单次长解析摊开。
- * 围栏代码块内部不会切分，避免破坏代码高亮。
+ * 超长历史正文按 Markdown 顶层 AST 节点边界切成若干块，配合渐进渲染把单次长解析摊开。
+ * 边界只落在完整顶层块之间（不会切开列表/表格/围栏/引用/公式块）。文档包含引用链接、
+ * 脚注或链接定义等文档级语法时无法安全独立分块，直接回退为完整解析。
  */
 export function splitMarkdownForProgressive(text: string, targetChars = 6000): string[] {
 	if (text.length <= targetChars * 1.5) return [text];
-	const lines = text.split("\n");
-	const chunks: string[] = [];
-	let current: string[] = [];
-	let currentLen = 0;
-	let inFence = false;
-	let fenceMarker = "";
-	const flush = () => {
-		if (current.length === 0) return;
-		chunks.push(current.join("\n"));
-		current = [];
-		currentLen = 0;
-	};
-	for (const line of lines) {
-		const fenceMatch = /^\s*(```+|~~~+)/.exec(line);
-		if (fenceMatch) {
-			const marker = fenceMatch[1][0];
-			if (!inFence) {
-				inFence = true;
-				fenceMarker = marker;
-			} else if (line.trim().startsWith(fenceMarker.repeat(3))) {
-				inFence = false;
-			}
-		}
-		const wouldSplit = !inFence && currentLen >= targetChars && line.trim() === "" && current.length > 0;
-		if (wouldSplit) {
-			flush();
-			continue;
-		}
-		current.push(line);
-		currentLen += line.length + 1;
+	let root: unknown;
+	try {
+		root = progressiveParser.parse(text);
+	} catch {
+		return [text];
 	}
-	flush();
-	return chunks.length > 0 ? chunks : [text];
+	const children = (root as { children?: unknown } | null)?.children;
+	if (!Array.isArray(children) || children.length <= 1) return [text];
+	if (hasDocumentScopedNode(root)) return [text];
+	const chunks: string[] = [];
+	let chunkStart = 0;
+	for (let i = 0; i < children.length; i++) {
+		const node = children[i] as MarkdownAstNode;
+		const end = node?.position?.end?.offset;
+		const start = node?.position?.start?.offset;
+		if (typeof start !== "number" || typeof end !== "number" || end <= start) return [text];
+		const isLast = i === children.length - 1;
+		const span = end - chunkStart;
+		if (!isLast && span >= targetChars) {
+			chunks.push(text.slice(chunkStart, end));
+			chunkStart = end;
+		}
+	}
+	if (chunkStart < text.length) chunks.push(text.slice(chunkStart));
+	if (chunks.length <= 1 || chunks.join("") !== text) return [text];
+	return chunks;
 }
