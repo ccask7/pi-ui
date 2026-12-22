@@ -51,9 +51,11 @@ async function switchConversation(
 		pushSlashCommands: async () => {},
 		notifyConversationChanged: () => {},
 		flushSnapshot: () => {},
+		isLatestNavigation: () => true,
+		flushSwitchSnapshot: () => {},
 	};
 	Object.defineProperty(context, "conv", { get: () => convs.get(context.activeId) });
-	await Reflect.apply(ClientSession.prototype["switchConversation"], context, [target.id]);
+	await Reflect.apply(ClientSession.prototype["performSwitchConversation"], context, [target.id, undefined, 1]);
 }
 
 async function dismissConversation(conversation: ReturnType<typeof makeConversation>) {

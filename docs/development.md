@@ -17,6 +17,7 @@ npm test             # vitest 纯函数单测（tests/unit/，毫秒级零 token
 npm run test:smoke   # 零 token 协议冒烟聚合跑器（tests/run-smoke.mjs，62 个自包含测试）
 npm run test:plugins # 仓库内插件的 node:test 单测（plugins/memory/test/，148 个；性能基准 `npm run bench:memory`）
 npm run test:freeze  # 冻结/重连回归测试（Playwright，需要本机 chromium headless）
+node tests/session-switch-perf-test.mjs --mode=dev --suite=core --runs=30  # 会话切换性能回归（suite: core/large/single/rapid/memory；--out=json 落盘）
 ```
 
 ## 提交前检查

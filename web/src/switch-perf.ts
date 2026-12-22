@@ -62,6 +62,7 @@ const traces = new Map<string, PendingTrace>();
 const logs: string[] = [];
 let pendingTraceId: string | null = null;
 let traceSeq = 0;
+let perfCount = 0;
 
 function now(): number {
 	return typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now();
@@ -304,15 +305,18 @@ function finishTrace(traceId: string): void {
 		metrics: trace.metrics,
 	};
 	const serialized = JSON.stringify(output);
+	perfCount++;
 	logs.push(serialized);
 	if (logs.length > 200) logs.shift();
 	try {
 		const w = window as unknown as {
 			__ccuiPerfLogs?: string[];
+			__ccuiPerfCount?: number;
 			__ccuiLastSwitchPerf?: unknown;
 			__ccuiMarkdownCacheStats?: unknown;
 		};
 		w.__ccuiPerfLogs = logs;
+		w.__ccuiPerfCount = perfCount;
 		w.__ccuiLastSwitchPerf = output;
 		w.__ccuiMarkdownCacheStats = cache;
 	} catch {
@@ -326,11 +330,17 @@ function finishTrace(traceId: string): void {
 export function resetSwitchPerf(): void {
 	traces.clear();
 	pendingTraceId = null;
+	perfCount = 0;
 	longTasks.length = 0;
 	logs.length = 0;
 	try {
-		const w = window as unknown as { __ccuiPerfLogs?: string[]; __ccuiLastSwitchPerf?: unknown };
+		const w = window as unknown as {
+			__ccuiPerfLogs?: string[];
+			__ccuiPerfCount?: number;
+			__ccuiLastSwitchPerf?: unknown;
+		};
 		w.__ccuiPerfLogs = logs;
+		w.__ccuiPerfCount = 0;
 		w.__ccuiLastSwitchPerf = undefined;
 	} catch {
 		/* ignore */

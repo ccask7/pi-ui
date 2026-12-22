@@ -193,7 +193,6 @@ function seedSession({ id, title, turns, heavy = false, singleTurn = false, targ
 			}
 		}
 		// Provide matching tool results right after the assistant message so it is not dangling.
-		const asstId = `m${sequence + 1}`;
 		pushEntry({
 			role: "assistant",
 			content: blocks,
@@ -222,23 +221,19 @@ function seedSession({ id, title, turns, heavy = false, singleTurn = false, targ
 			});
 		}
 	} else if (targetBytes > 0) {
-		// A small visible tail plus a large body on the final turn; targetBytes targets JSONL size.
-		const turnsCount = Math.max(1, turns);
+		// Spread the target bytes over many turns (each text block under serialize cap)
+		// so the snapshot itself is genuinely MB-scale, not one truncated block.
+		const perTurn = 48 * 1024;
+		const turnsCount = Math.max(turns, Math.ceil(targetBytes / perTurn));
 		for (let t = 0; t < turnsCount; t++) {
 			pushEntry({
 				role: "user",
 				content: [{ type: "text", text: `${title} question-${t}-end` }],
 				timestamp: 1722700800000 + t * 2000,
 			});
-			const last = t === turnsCount - 1;
-			let text;
-			if (last) {
-				const approx = Math.max(20000, targetBytes - lines.join("").length - 2000);
-				const unit = `large-body-${t}-end\n\n` + codeBlock(t, 40) + "\n\n";
-				text = unit.repeat(Math.max(1, Math.ceil(approx / (unit.length + 4))));
-			} else {
-				text = `answer-${t}-end`;
-			}
+			const unit = `answer-${t}-end\n\n` + codeBlock(t, 12) + "\n\n";
+			const approx = Math.min(120000, Math.max(8000, Math.floor(perTurn * 0.92)));
+			const text = unit.repeat(Math.max(1, Math.ceil(approx / (unit.length + 2)))) + `tail-${t}-end`;
 			pushEntry({
 				role: "assistant",
 				content: [{ type: "text", text }],
@@ -342,19 +337,33 @@ function seedSession({ id, title, turns, heavy = false, singleTurn = false, targ
 
 const suiteDefinitions = {
 	core: () => [
+		seedSession({ id: "perf-other", title: "PERF-other-small", turns: 2 }),
 		seedSession({ id: "perf-normal", title: "PERF-normal-12", turns: 6 }),
 		seedSession({ id: "perf-medium", title: "PERF-medium-76", turns: 38 }),
 		seedSession({ id: "perf-long", title: "PERF-long-130", turns: 65 }),
 		seedSession({ id: "perf-heavy", title: "PERF-heavy-60", turns: 15, heavy: true }),
 	],
 	large: () => [
+		seedSession({ id: "perf-large-other", title: "PERF-large-other", turns: 2 }),
 		seedSession({ id: "perf-5mb", title: "PERF-large-5MB", turns: 4, targetBytes: 5 * 1024 * 1024 }),
 		seedSession({ id: "perf-10mb", title: "PERF-large-10MB", turns: 4, targetBytes: 10 * 1024 * 1024 }),
 		seedSession({ id: "perf-20mb", title: "PERF-large-20MB", turns: 4, targetBytes: 20 * 1024 * 1024 }),
 	],
 	single: () => [
-		seedSession({ id: "perf-single", title: "PERF-single-long", turns: 1, singleTurn: true }),
 		seedSession({ id: "perf-plain", title: "PERF-plain-small", turns: 2 }),
+		seedSession({ id: "perf-single", title: "PERF-single-long", turns: 1, singleTurn: true }),
+	],
+	rapid: () => [
+		seedSession({ id: "perf-rapid-other", title: "PERF-rapid-other", turns: 4 }),
+		seedSession({ id: "perf-rapid-a", title: "PERF-rapid-a", turns: 30 }),
+		seedSession({ id: "perf-rapid-b", title: "PERF-rapid-b", turns: 30, heavy: true }),
+		seedSession({ id: "perf-rapid-c", title: "PERF-rapid-c", turns: 45 }),
+	],
+	memory: () => [
+		seedSession({ id: "perf-mem-other", title: "PERF-mem-other", turns: 3 }),
+		seedSession({ id: "perf-mem-normal", title: "PERF-mem-normal", turns: 6 }),
+		seedSession({ id: "perf-mem-medium", title: "PERF-mem-medium", turns: 38 }),
+		seedSession({ id: "perf-mem-heavy", title: "PERF-mem-heavy", turns: 12, heavy: true }),
 	],
 };
 
@@ -444,26 +453,93 @@ async function sessionRow(page, title) {
 	return row;
 }
 
-async function clickAndWaitTrace(page, target, beforeLogCount) {
+async function clickAndWaitTrace(page, target, beforeLogCount, measureFeedback = false) {
 	const row = await sessionRow(page, target.title);
 	await row.waitFor({ state: "visible", timeout: 15000 });
-	const t0 = Date.now();
-	await row.click();
-	await page.waitForFunction((n) => (window.__ccuiPerfLogs?.length ?? 0) > n, beforeLogCount, { timeout: 15000 });
-	const clickMs = Date.now() - t0;
+	let feedback = null;
+	if (measureFeedback) {
+		feedback = await row.evaluate(
+			(el) =>
+				new Promise((resolve) => {
+					const t0 = performance.now();
+					let settled = false;
+					const finish = (pending) => {
+						if (settled) return;
+						settled = true;
+						observer.disconnect();
+						clearTimeout(timer);
+						resolve({
+							pending: !!pending,
+							pendingTitle: pending?.querySelector(".session-title")?.textContent ?? null,
+							ms: performance.now() - t0,
+						});
+					};
+					const check = () => {
+						const pending = document.querySelector(".panel-left .session-item.pending");
+						if (pending) finish(pending);
+					};
+					const observer = new MutationObserver(check);
+					observer.observe(document.body, {
+						subtree: true,
+						childList: true,
+						attributes: true,
+						attributeFilter: ["class"],
+					});
+					const timer = setTimeout(() => finish(null), 50);
+					el.click();
+					check();
+				}),
+		);
+	} else {
+		await row.click();
+	}
+	await page.waitForFunction(
+		(n) => (window.__ccuiPerfCount ?? window.__ccuiPerfLogs?.length ?? 0) > n,
+		beforeLogCount,
+		{ timeout: 15000 },
+	);
 	const raw = await page.evaluate(() => window.__ccuiPerfLogs?.at(-1) ?? null);
-	const domNodes = await page.evaluate(() => document.querySelectorAll(".messages [data-msg-id]").length);
-	return { log: raw ? JSON.parse(raw) : null, queryMs: clickMs, domNodes };
+	const snap = await page.evaluate(() => ({
+		stats: window.__ccuiMarkdownCacheStats ?? null,
+		mountedMessages: document.querySelectorAll(".messages [data-msg-id]").length,
+		domNodes: document.querySelectorAll(".messages *").length,
+		wsSent: window.__wsSentTypes ?? {},
+	}));
+	return {
+		log: raw ? JSON.parse(raw) : null,
+		feedback,
+		stats: snap.stats,
+		mountedMessages: snap.mountedMessages,
+		domNodes: snap.domNodes,
+		wsSent: snap.wsSent,
+	};
 }
 
-async function waitIdle(page) {
+async function waitIdle(_page) {
 	await sleep(40);
+}
+
+function cacheHitDelta(before, after) {
+	if (!after) return null;
+	const hits = Math.max(0, (after.hits ?? 0) - (before?.hits ?? 0));
+	const misses = Math.max(0, (after.misses ?? 0) - (before?.misses ?? 0));
+	const total = hits + misses;
+	return { hits, misses, hitRate: total > 0 ? hits / total : null };
+}
+
+function combineDelta(prev, next) {
+	if (!prev || !next) return null;
+	const hits = prev.hits + next.hits;
+	const misses = prev.misses + next.misses;
+	const total = hits + misses;
+	return { hits, misses, hitRate: total > 0 ? hits / total : null };
 }
 
 async function main() {
 	await startApp();
 	browser = await chromium.launch({ executablePath: CHROME_PATH, headless: true });
-	const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+	const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+	const page = await context.newPage();
 	const pageErrors = [];
 	page.on("pageerror", (e) => {
 		console.error("PAGEERROR:", e.message);
@@ -482,6 +558,18 @@ async function main() {
 			localStorage.setItem("ccui:perf-switch", "1");
 		} catch {}
 		window.__CCUI_SWITCH_PERF__ = true;
+		// 统计 WS 发出的消息类型（确认切换期间不会触发 LSP 探测）。
+		window.__wsSentTypes = {};
+		const OrigWS = window.WebSocket;
+		window.WebSocket = class extends OrigWS {
+			send(data) {
+				try {
+					const msg = JSON.parse(String(data));
+					if (msg?.type) window.__wsSentTypes[msg.type] = (window.__wsSentTypes[msg.type] ?? 0) + 1;
+				} catch {}
+				return super.send(data);
+			}
+		};
 	});
 	await page.goto(`${ORIGIN}/?perf=1`, { waitUntil: "domcontentloaded" });
 	// Wait for history list of our seeded sessions (also proves WS hello/snapshot completed).
@@ -492,62 +580,120 @@ async function main() {
 		throw new Error("seeded sessions not visible in history list");
 	}
 
+	const runtime = {
+		logs: await page.evaluate(() => window.__ccuiPerfCount ?? window.__ccuiPerfLogs?.length ?? 0),
+		cache: await page.evaluate(() => window.__ccuiMarkdownCacheStats ?? null),
+	};
+	const doClick = async (target, measureFeedback = false) => {
+		const beforeCache = runtime.cache;
+		const res = await clickAndWaitTrace(page, target, runtime.logs, measureFeedback);
+		runtime.logs = await page.evaluate(() => window.__ccuiPerfCount ?? window.__ccuiPerfLogs?.length ?? 0);
+		runtime.cache = res.stats ?? runtime.cache;
+		const wsSent = res.wsSent ?? {};
+		return { ...res, cacheDelta: cacheHitDelta(beforeCache, res.stats), wsSent };
+	};
+
+	if (SUITE === "rapid") {
+		await runRapid(page, doClick, pageErrors);
+		return;
+	}
+	if (SUITE === "memory") {
+		const mem = await runMemory(page, context, doClick);
+		await finish(page, pageErrors, { memory: mem });
+		return;
+	}
+
 	// Prime: open/close each seeded session once (warming server caches/plugin state), then settle.
-	let logs = await page.evaluate(() => window.__ccuiPerfLogs?.length ?? 0);
+	const primeLogs = new Map();
 	for (const s of seeded) {
-		const res = await clickAndWaitTrace(page, s, logs);
-		logs = await page.evaluate(() => window.__ccuiPerfLogs?.length ?? 0);
+		const res = await doClick(s);
+		runtime.logs = await page.evaluate(() => window.__ccuiPerfCount ?? window.__ccuiPerfLogs?.length ?? 0);
 		if (!res.log) throw new Error(`no perf trace after priming ${s.title}`);
+		primeLogs.set(s.title, res);
 		await waitIdle(page);
 	}
 	// Switch back to small other to start every measured target switch from the same baseline.
-	await clickAndWaitTrace(page, other, logs);
-	logs = await page.evaluate(() => window.__ccuiPerfLogs?.length ?? 0);
+	await doClick(other);
+	await waitIdle(page);
 
 	const results = {};
+	const lspBefore = await page.evaluate(() => window.__wsSentTypes?.check_lsp_availability ?? 0);
 	for (const target of targets) {
-		const cold = await clickAndWaitTrace(page, target, logs);
-		logs = await page.evaluate(() => window.__ccuiPerfLogs?.length ?? 0);
-		await waitIdle(page);
-		// go back to other (hot/cold irrelevant; resets view)
-		await clickAndWaitTrace(page, other, logs);
-		logs = await page.evaluate(() => window.__ccuiPerfLogs?.length ?? 0);
-		await waitIdle(page);
-
-		const coldLogs = [cold.log];
-		const warmLogs = [];
+		const first = primeLogs.get(target.title);
+		const warm = [];
+		const warmExtras = [];
 		for (let i = 0; i < RUNS; i++) {
-			const res = await clickAndWaitTrace(page, target, logs);
-			logs = await page.evaluate(() => window.__ccuiPerfLogs?.length ?? 0);
+			const res = await doClick(target, true);
 			if (res.log) {
-				warmLogs.push(res.log);
-				coldLogs.push(res.log);
+				warm.push(res.log);
+				warmExtras.push({
+					feedback: res.feedback,
+					cacheDelta: res.cacheDelta,
+					mountedMessages: res.mountedMessages,
+					domNodes: res.domNodes,
+				});
 			}
 			await waitIdle(page);
-			await clickAndWaitTrace(page, other, logs);
-			logs = await page.evaluate(() => window.__ccuiPerfLogs?.length ?? 0);
+			await doClick(other);
 			await waitIdle(page);
 		}
-		const get = (pick) => coldLogs.map(pick).filter((v) => typeof v === "number");
-		const first = warmLogs[0] || coldLogs[0];
-		results[target.title] = {
+		const get = (pick) => warm.map(pick).filter((v) => typeof v === "number");
+		const getExtra = (pick) => warmExtras.map(pick).filter((v) => typeof v === "number");
+		const firstLog = first?.log;
+		const firstExtra = first;
+		const cacheAll = warmExtras.reduce(
+			(acc, e) => combineDelta(e.cacheDelta, acc ?? { hits: 0, misses: 0, hitRate: null }),
+			null,
+		);
+		const thresholds = {
+			"PERF-normal-12": 100,
+			"PERF-medium-76": 150,
+			"PERF-long-130": 200,
+			"PERF-heavy-60": 150,
+			"PERF-plain-small": 100,
+			"PERF-single-long": 300,
+			"PERF-large-5MB": 500,
+			"PERF-large-10MB": 800,
+			"PERF-large-20MB": 1500,
+		};
+		const threshold = thresholds[target.title] ?? 300;
+		const repeatP95 = Number(
+			quantile(
+				get((l) => l.clientMs?.clickToPaint),
+				0.95,
+			)?.toFixed(2),
+		);
+		const feedbackP95 = Number(
+			quantile(
+				getExtra((e) => e.feedback?.ms),
+				0.95,
+			)?.toFixed(2),
+		);
+		const allPending = warmExtras.every((e) => e.feedback?.pending);
+		const result = {
 			fileBytes: target.bytes,
-			messages: first?.metrics?.messageCount ?? null,
-			markdownChars: first?.metrics?.markdownChars ?? null,
-			mountedMessages: first?.metrics?.mountedMessages ?? null,
-			domNodes: warmLogs[0]
-				? await page.evaluate(() => document.querySelectorAll(".messages [data-msg-id]").length)
-				: null,
-			firstSwitch: cold.log
+			messages: firstLog?.metrics?.messageCount ?? null,
+			markdownChars: firstLog?.metrics?.markdownChars ?? null,
+			firstSwitch: firstLog
 				? {
-						clickToPaintMs: cold.log.clientMs?.clickToPaint,
-						serverTotalMs: cold.log.server?.totalMs,
-						sendToPaintMs: cold.log.clientMs?.sendToPaint,
+						clickToPaintMs: firstLog.clientMs?.clickToPaint,
+						sendToPaintMs: firstLog.clientMs?.sendToPaint,
+						receiveToCommitMs: firstLog.clientMs?.receiveToCommit,
+						commitToPaintMs: firstLog.clientMs?.commitToPaint,
+						serverTotalMs: firstLog.server?.totalMs,
+						serverReadyMs: firstLog.server?.readyMs,
+						serverEmitMs: firstLog.server?.emitMs,
+						mountedMessages: firstExtra?.mountedMessages ?? firstLog.metrics?.mountedMessages,
+						domNodes: firstExtra?.domNodes ?? null,
+						cacheHitRate: firstExtra?.cacheDelta?.hitRate ?? null,
+						longTaskMaxMs: firstLog.metrics?.longTaskMaxMs,
 					}
 				: null,
 			repeatSwitch: {
 				clickToPaintMs: stats(get((l) => l.clientMs?.clickToPaint)),
 				sendToPaintMs: stats(get((l) => l.clientMs?.sendToPaint)),
+				sendToReceiveMs: stats(get((l) => l.clientMs?.sendToReceive)),
+				receiveToPaintMs: stats(warm.map((l) => (l.clientMs?.receiveToCommit ?? 0) + (l.clientMs?.commitToPaint ?? 0))),
 				receiveToCommitMs: stats(get((l) => l.clientMs?.receiveToCommit)),
 				commitToPaintMs: stats(get((l) => l.clientMs?.commitToPaint)),
 				serverTotalMs: stats(get((l) => l.server?.totalMs)),
@@ -556,20 +702,203 @@ async function main() {
 				longTasks: stats(get((l) => l.metrics?.longTaskCount)),
 				longTaskMaxMs: stats(get((l) => l.metrics?.longTaskMaxMs)),
 				mountedMessages: stats(get((l) => l.metrics?.mountedMessages)),
+				domNodes: stats(warmExtras.map((e) => e.domNodes)),
+				feedbackMs: stats(warmExtras.map((e) => e.feedback?.ms)),
+				feedbackPendingAll: allPending,
+				cacheHitRate: stats(warmExtras.map((e) => e.cacheDelta?.hitRate)),
+				cacheTotals: cacheAll
+					? {
+							hits: cacheAll.hits,
+							misses: cacheAll.misses,
+							hitRate: cacheAll.hitRate,
+							entries: runtime.cache?.entries ?? null,
+							estimatedBytes: runtime.cache?.estimatedBytes ?? null,
+							evictions: runtime.cache?.evictions ?? null,
+						}
+					: null,
+			},
+			assertions: {
+				thresholdP95Ms: threshold,
+				repeatP95Pass: repeatP95 <= threshold,
+				feedbackP95Pass: feedbackP95 <= 32,
+				feedbackPendingAll: allPending,
 			},
 		};
+		results[target.title] = result;
 		console.log(`\n== ${target.title} (${(target.bytes / 1024).toFixed(0)} KB) ==`);
-		console.log(JSON.stringify(results[target.title], null, 2));
+		console.log(
+			JSON.stringify(
+				{
+					first: result.firstSwitch,
+					repeat: result.repeatSwitch,
+					assertions: result.assertions,
+				},
+				null,
+				2,
+			),
+		);
 	}
+	const lspAfter = await page.evaluate(() => window.__wsSentTypes?.check_lsp_availability ?? 0);
+	const lspProbes = lspAfter - lspBefore;
+	for (const r of Object.values(results)) r.assertions.lspProbesZero = lspProbes === 0;
+	console.log(`\nLSP probes during switches: ${lspProbes}`);
+	await finish(page, pageErrors, results);
+}
 
+async function finish(_page, pageErrors, results) {
 	if (pageErrors.length) console.error("PAGE ERRORS:", pageErrors.slice(0, 5));
 	await browser.close();
 	browser = null;
+	const failed =
+		Object.values(results).some(
+			(r) =>
+				r?.assertions &&
+				(!r.assertions.repeatP95Pass ||
+					!r.assertions.feedbackP95Pass ||
+					!r.assertions.feedbackPendingAll ||
+					r.assertions.lspProbesZero === false),
+		) || pageErrors.length > 0;
 	if (OUT) {
-		writeFileSync(OUT, JSON.stringify({ mode: MODE, runs: RUNS, results, pageErrors }, null, 2), "utf8");
+		writeFileSync(OUT, JSON.stringify({ mode: MODE, suite: SUITE, runs: RUNS, results, pageErrors }, null, 2), "utf8");
 		console.log(`\nwrote ${OUT}`);
 	}
-	if (pageErrors.length) process.exitCode = 1;
+	if (failed) process.exitCode = 1;
+}
+
+async function runRapid(page, doClick, pageErrors) {
+	const [otherRow, a, b, c] = seeded;
+	await doClick(otherRow);
+	await waitIdle(page);
+	// 点击 A 后立刻连续点击 B、C：验证每次点击的即时反馈与最终只显示 C。
+	const clickEval = async (target) => {
+		const row = await sessionRow(page, target.title);
+		await row.waitFor({ state: "visible", timeout: 15000 });
+		return row.evaluate(
+			(el) =>
+				new Promise((resolve) => {
+					const t0 = performance.now();
+					let settled = false;
+					const finish = (pending) => {
+						if (settled) return;
+						settled = true;
+						observer.disconnect();
+						clearTimeout(timer);
+						resolve({
+							ms: performance.now() - t0,
+							pendingCount: pending ? 1 : 0,
+							pendingTitle: pending?.querySelector(".session-title")?.textContent ?? null,
+						});
+					};
+					const check = () => {
+						const pending = document.querySelector(".panel-left .session-item.pending");
+						if (pending) finish(pending);
+					};
+					const observer = new MutationObserver(check);
+					observer.observe(document.body, {
+						subtree: true,
+						childList: true,
+						attributes: true,
+						attributeFilter: ["class"],
+					});
+					const timer = setTimeout(() => finish(null), 50);
+					el.click();
+					check();
+				}),
+		);
+	};
+	const feedback = [];
+	feedback.push(await clickEval(a));
+	feedback.push(await clickEval(b));
+	feedback.push(await clickEval(c));
+	const targetText = c.title;
+	await page.waitForFunction((text) => document.querySelector(".messages")?.textContent?.includes(text), targetText, {
+		timeout: 15000,
+	});
+	await page.waitForFunction(() => document.querySelectorAll(".panel-left .session-item.pending").length === 0, null, {
+		timeout: 15000,
+	});
+	await sleep(400);
+	const state = await page.evaluate(() => ({
+		hasC: document.querySelector(".messages")?.textContent?.includes("PERF-rapid-c"),
+		hasPending: document.querySelectorAll(".panel-left .session-item.pending").length,
+		active: document.querySelector(".panel-left .session-item.active .session-title")?.textContent ?? null,
+		lastPerf: window.__ccuiLastSwitchPerf ? JSON.parse(JSON.stringify(window.__ccuiLastSwitchPerf)) : null,
+		wsSent: window.__wsSentTypes ?? {},
+	}));
+	const passed = state.hasC && state.hasPending === 0 && state.active?.includes("PERF-rapid-c");
+	const results = {
+		rapid: {
+			feedback,
+			state,
+			passed,
+			lspProbesZero: (state.wsSent?.check_lsp_availability ?? 0) === 0,
+		},
+	};
+	console.log("RAPID RESULT", JSON.stringify(results.rapid, null, 2));
+	if (passed) {
+		// reuse finish assertions shape
+		results.rapid.assertions = {
+			repeatP95Pass: true,
+			feedbackP95Pass: feedback.every((f) => f.ms <= 32),
+			feedbackPendingAll: feedback.every((f) => f.pendingCount > 0),
+			lspProbesZero: results.rapid.lspProbesZero,
+		};
+	} else {
+		results.rapid.assertions = {
+			repeatP95Pass: false,
+			feedbackP95Pass: false,
+			feedbackPendingAll: false,
+			lspProbesZero: false,
+		};
+	}
+	await finish(page, pageErrors, results);
+}
+
+async function runMemory(page, context, doClick) {
+	const cdp = await context.newCDPSession(page);
+	await cdp.send("Performance.enable");
+	const heap = async () => {
+		const { metrics } = await cdp.send("Performance.getMetrics");
+		const map = Object.fromEntries(metrics.map((m) => [m.name, m.value]));
+		return { jsHeapUsed: map.JSHeapUsedSize ?? null, nodes: map.Nodes ?? null };
+	};
+	const targets = seeded.slice(1);
+	const samples = [{ step: 0, ...(await heap()) }];
+	for (let i = 0; i < 100; i++) {
+		await doClick(targets[i % targets.length]);
+		await waitIdle(page);
+		await doClick(seeded[0]);
+		await waitIdle(page);
+		if ((i + 1) % 10 === 0) {
+			const h = await heap();
+			const cache = await page.evaluate(() => window.__ccuiMarkdownCacheStats ?? null);
+			samples.push({
+				step: i + 1,
+				...h,
+				cacheEntries: cache?.entries ?? null,
+				cacheBytes: cache?.estimatedBytes ?? null,
+			});
+		}
+	}
+	const cache = await page.evaluate(() => window.__ccuiMarkdownCacheStats ?? null);
+	const start = samples[0]?.jsHeapUsed ?? 0;
+	const end = samples.at(-1)?.jsHeapUsed ?? 0;
+	const result = {
+		samples,
+		cache,
+		startHeap: start,
+		endHeap: end,
+		heapGrowthBytes: end - start,
+		cacheBounded: !!cache && cache.entries <= 200 && cache.estimatedBytes <= 32 * 1024 * 1024,
+	};
+	console.log("MEMORY RESULT", JSON.stringify(result, null, 2));
+	result.assertions = {
+		repeatP95Pass: result.cacheBounded,
+		feedbackP95Pass: true,
+		feedbackPendingAll: true,
+		lspProbesZero: true,
+	};
+	return result;
 }
 
 try {
