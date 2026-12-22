@@ -31,6 +31,9 @@ export interface SwitchPerfLog {
 		commitToPaint?: number;
 		sendToPaint?: number;
 		clickToPaint?: number;
+		/** Time from click/send to the first screen actually filling the visible content area. */
+		clickToScreenFilled?: number;
+		sendToScreenFilled?: number;
 	};
 	metrics: {
 		messageCount?: number;
@@ -38,6 +41,10 @@ export interface SwitchPerfLog {
 		markdownChars?: number;
 		mountedMessages?: number;
 		mountedMarkdownChars?: number;
+		firstScreenFilled?: boolean;
+		contentHeight?: number;
+		visibleHeight?: number;
+		firstScreenFillRatio?: number;
 		longTaskCount?: number;
 		longTaskTotalMs?: number;
 		longTaskMaxMs?: number;
@@ -100,6 +107,20 @@ function perfMeasure(name: string, startMark: string, endMark: string): void {
 	if (typeof performance === "undefined" || typeof performance.measure !== "function") return;
 	try {
 		performance.measure(name, startMark, endMark);
+	} catch {
+		/* ignore */
+	}
+}
+
+/** Drop this trace's timeline entries so long runs do not accumulate marks/measures. */
+function cleanupTraceTimeline(traceId: string): void {
+	if (typeof performance === "undefined") return;
+	const prefix = `ccui:switch:${traceId}:`;
+	const marks = ["t0", "t1", "t5", "t6", "t7"];
+	const measures = ["click-send", "send-receive", "receive-commit", "commit-paint", "click-paint"];
+	try {
+		for (const suffix of marks) performance.clearMarks?.(prefix + suffix);
+		for (const suffix of measures) performance.clearMeasures?.(prefix + suffix);
 	} catch {
 		/* ignore */
 	}
@@ -232,6 +253,7 @@ export function markSwitchCommitted(
 	conversationId: string | undefined,
 	mountedMessages: number,
 	mountedMarkdownChars = 0,
+	layout?: { contentHeight: number; visibleHeight: number; filled: boolean },
 ): void {
 	if (!isSwitchPerfEnabled() || !conversationId) return;
 	let pick: PendingTrace | null = null;
@@ -244,6 +266,15 @@ export function markSwitchCommitted(
 	pick.t6 = now();
 	pick.metrics.mountedMessages = mountedMessages;
 	pick.metrics.mountedMarkdownChars = mountedMarkdownChars;
+	if (layout) {
+		pick.metrics.contentHeight = Math.round(layout.contentHeight);
+		pick.metrics.visibleHeight = Math.round(layout.visibleHeight);
+		pick.metrics.firstScreenFillRatio =
+			layout.visibleHeight > 0 ? Number((layout.contentHeight / layout.visibleHeight).toFixed(3)) : 1;
+		pick.metrics.firstScreenFilled = layout.filled;
+		if (pick.t0 !== undefined) pick.clientMs.clickToScreenFilled = pick.t6 - pick.t0;
+		if (pick.t1 !== undefined) pick.clientMs.sendToScreenFilled = pick.t6 - pick.t1;
+	}
 	perfMark(`ccui:switch:${pick.traceId}:t6`);
 	if (pick.t5 !== undefined) {
 		pick.clientMs.receiveToCommit = pick.t6 - pick.t5;
@@ -323,6 +354,7 @@ function finishTrace(traceId: string): void {
 		/* ignore */
 	}
 	console.log(`[switch-perf] ${serialized}`);
+	cleanupTraceTimeline(traceId);
 	traces.delete(traceId);
 }
 

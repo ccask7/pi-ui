@@ -6543,6 +6543,11 @@ body:not(.has-wallpaper)::after {
  * 把它设成 color-mix 半透明即可随整体透图，仍可独立覆盖回实色保可读。
  * 无壁纸时 body 两层 display:none，半透明变量叠在纯色上色差极小。 */
 
+.messages-content {
+	/* 建立独立 BFC：让内容包装元素的高度完整包含子消息外边距，供首屏高度判断。 */
+	display: flow-root;
+}
+
 .messages {
 	flex: 1;
 	overflow-y: auto;

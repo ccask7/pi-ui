@@ -51,6 +51,21 @@ const PROGRAMMATIC_SCROLL_GRACE_MS = 250;
 const FIRST_SCREEN_HEIGHT_RATIO = 1;
 const FIRST_SCREEN_BUFFER_RATIO = 1.75;
 
+/** 实际内容高度与扣除上下内边距后的可视高度（scrollHeight 不足一屏时会等于 clientHeight）。 */
+function measureScrollLayout(
+	root: HTMLElement,
+	content: HTMLElement | null,
+): { contentHeight: number; visibleHeight: number } {
+	const style = getComputedStyle(root);
+	const paddingTop = Number.parseFloat(style.paddingTop) || 0;
+	const paddingBottom = Number.parseFloat(style.paddingBottom) || 0;
+	const visibleHeight = Math.max(0, root.clientHeight - paddingTop - paddingBottom);
+	const contentHeight = content
+		? Math.max(0, content.getBoundingClientRect().height)
+		: Math.max(0, root.scrollHeight - paddingTop - paddingBottom);
+	return { contentHeight, visibleHeight };
+}
+
 /** 压缩进行中的常驻进度条：toast 会自动消失，而摘要 LLM 调用可能持续
  *  数十秒——这里跟随快照 compaction 字段常驻显示，并用 startedAt 滴答
  *  累计耗时，让用户知道压缩正在进行而不是卡死。 */
@@ -561,14 +576,13 @@ export function MessageList({
 		syncFillPendingRef.current = false;
 		const el = scrollRef.current;
 		if (!el || startIndex <= 0 || pagingRef.current || escapedRef.current || !stickRef.current) return;
-		const viewport = el.clientHeight;
-		if (viewport <= 0) return;
-		const targetHeight = viewport * FIRST_SCREEN_HEIGHT_RATIO;
-		const currentHeight = el.scrollHeight;
-		if (currentHeight >= targetHeight) return;
+		const { contentHeight, visibleHeight } = measureScrollLayout(el, contentRef.current);
+		if (visibleHeight <= 0) return;
+		const targetHeight = visibleHeight * FIRST_SCREEN_HEIGHT_RATIO;
+		if (contentHeight >= targetHeight) return;
 		const loadedTurns = Math.max(1, countUserTurns(state.messages, startIndex));
-		const perTurn = Math.max(120, currentHeight / loadedTurns);
-		const addTurns = Math.max(1, Math.min(4, Math.ceil((targetHeight - currentHeight) / perTurn)));
+		const perTurn = Math.max(120, contentHeight / loadedTurns);
+		const addTurns = Math.max(1, Math.min(4, Math.ceil((targetHeight - contentHeight) / perTurn)));
 		const nextStart = extendMessageWindowStart(state.messages, startIndex, addTurns);
 		if (nextStart >= startIndex) return;
 		const nextId = state.messages[nextStart]?.id;
@@ -582,8 +596,9 @@ export function MessageList({
 	useLayoutEffect(() => {
 		if (!isSwitchPerfEnabled() || syncFillPendingRef.current) return;
 		const root = scrollRef.current;
-		if (root && startIndex > 0 && stickRef.current && !escapedRef.current) {
-			if (root.clientHeight > 0 && root.scrollHeight < root.clientHeight * FIRST_SCREEN_HEIGHT_RATIO) return;
+		const layout = root ? measureScrollLayout(root, contentRef.current) : { contentHeight: 0, visibleHeight: 0 };
+		if (root && contentRef.current && startIndex > 0 && stickRef.current && !escapedRef.current) {
+			if (layout.visibleHeight > 0 && layout.contentHeight < layout.visibleHeight - 1) return;
 		}
 		const mounted = root?.querySelectorAll("[data-msg-id]").length ?? 0;
 		let chars = 0;
@@ -594,7 +609,11 @@ export function MessageList({
 				}
 			}
 		}
-		markSwitchCommitted(state.conversationId, mounted, chars);
+		markSwitchCommitted(state.conversationId, mounted, chars, {
+			contentHeight: layout.contentHeight,
+			visibleHeight: layout.visibleHeight,
+			filled: startIndex <= 0 || (layout.visibleHeight > 0 && layout.contentHeight >= layout.visibleHeight - 1),
+		});
 	}, [state.conversationId, state.messages, visibleStreamingMessage, windowMessages, startIndex]);
 
 	useEffect(() => {
@@ -615,14 +634,13 @@ export function MessageList({
 			if (cancelled) return;
 			const el = scrollRef.current;
 			if (!el || pagingRef.current || escapedRef.current || !stickRef.current) return;
-			const viewport = el.clientHeight;
-			if (viewport <= 0) return;
-			const targetHeight = viewport * FIRST_SCREEN_BUFFER_RATIO;
-			const currentHeight = el.scrollHeight;
-			if (currentHeight >= targetHeight) return;
+			const { contentHeight, visibleHeight } = measureScrollLayout(el, contentRef.current);
+			if (visibleHeight <= 0) return;
+			const targetHeight = visibleHeight * FIRST_SCREEN_BUFFER_RATIO;
+			if (contentHeight >= targetHeight) return;
 			const loadedTurns = Math.max(1, countUserTurns(state.messages, startIndex));
-			const perTurn = Math.max(120, currentHeight / loadedTurns);
-			const addTurns = Math.max(1, Math.min(2, Math.ceil((targetHeight - currentHeight) / perTurn)));
+			const perTurn = Math.max(120, contentHeight / loadedTurns);
+			const addTurns = Math.max(1, Math.min(2, Math.ceil((targetHeight - contentHeight) / perTurn)));
 			const nextStart = extendMessageWindowStart(state.messages, startIndex, addTurns);
 			if (nextStart >= startIndex) return;
 			const nextId = state.messages[nextStart]?.id;

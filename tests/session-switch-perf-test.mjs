@@ -612,10 +612,21 @@ async function main() {
 		primeLogs.set(s.title, res);
 		await waitIdle(page);
 	}
-	// Switch back to small other to start every measured target switch from the same baseline.
-	await doClick(other);
-	await waitIdle(page);
-
+	if (seeded.at(-1)?.title !== other.title) {
+		await doClick(other);
+		await waitIdle(page);
+	}
+	// Extra warmup: let dev-mode JIT and V8 heap thresholds stabilize before sampling.
+	const warmup = Number(argv.warmup ?? 5);
+	for (let i = 0; i < warmup; i++) {
+		for (const target of targets) {
+			await doClick(target);
+			await waitIdle(page);
+			await doClick(other);
+			await waitIdle(page);
+		}
+	}
+	// Warmup ends on other, which is the baseline before every measured target switch.
 	const results = {};
 	const lspBefore = await page.evaluate(() => window.__wsSentTypes?.check_lsp_availability ?? 0);
 	for (const target of targets) {
@@ -677,6 +688,11 @@ async function main() {
 			firstSwitch: firstLog
 				? {
 						clickToPaintMs: firstLog.clientMs?.clickToPaint,
+						screenFilledMs: firstLog.clientMs?.clickToScreenFilled,
+						firstScreenFilled: firstLog.metrics?.firstScreenFilled,
+						contentHeight: firstLog.metrics?.contentHeight,
+						visibleHeight: firstLog.metrics?.visibleHeight,
+						fillRatio: firstLog.metrics?.firstScreenFillRatio,
 						sendToPaintMs: firstLog.clientMs?.sendToPaint,
 						receiveToCommitMs: firstLog.clientMs?.receiveToCommit,
 						commitToPaintMs: firstLog.clientMs?.commitToPaint,
@@ -691,6 +707,10 @@ async function main() {
 				: null,
 			repeatSwitch: {
 				clickToPaintMs: stats(get((l) => l.clientMs?.clickToPaint)),
+				screenFilledMs: stats(get((l) => l.clientMs?.clickToScreenFilled)),
+				sendToScreenFilledMs: stats(get((l) => l.clientMs?.sendToScreenFilled)),
+				firstScreenFilledAll: warm.every((l) => l.metrics?.firstScreenFilled === true),
+				firstScreenFillRatio: stats(get((l) => l.metrics?.firstScreenFillRatio)),
 				sendToPaintMs: stats(get((l) => l.clientMs?.sendToPaint)),
 				sendToReceiveMs: stats(get((l) => l.clientMs?.sendToReceive)),
 				receiveToPaintMs: stats(warm.map((l) => (l.clientMs?.receiveToCommit ?? 0) + (l.clientMs?.commitToPaint ?? 0))),
@@ -716,12 +736,22 @@ async function main() {
 							evictions: runtime.cache?.evictions ?? null,
 						}
 					: null,
+				samples: warm.map((l) => ({
+					clickToPaintMs: l.clientMs?.clickToPaint ?? null,
+					screenFilledMs: l.clientMs?.clickToScreenFilled ?? null,
+					receiveToCommitMs: l.clientMs?.receiveToCommit ?? null,
+					commitToPaintMs: l.clientMs?.commitToPaint ?? null,
+					serverTotalMs: l.server?.totalMs ?? null,
+					longTaskMaxMs: l.metrics?.longTaskMaxMs ?? null,
+					firstScreenFilled: l.metrics?.firstScreenFilled ?? null,
+				})),
 			},
 			assertions: {
 				thresholdP95Ms: threshold,
 				repeatP95Pass: repeatP95 <= threshold,
 				feedbackP95Pass: feedbackP95 <= 32,
 				feedbackPendingAll: allPending,
+				firstScreenFilledAll: warm.every((l) => l.metrics?.firstScreenFilled === true),
 			},
 		};
 		results[target.title] = result;
@@ -756,6 +786,7 @@ async function finish(_page, pageErrors, results) {
 				(!r.assertions.repeatP95Pass ||
 					!r.assertions.feedbackP95Pass ||
 					!r.assertions.feedbackPendingAll ||
+					r.assertions.firstScreenFilledAll === false ||
 					r.assertions.lspProbesZero === false),
 		) || pageErrors.length > 0;
 	if (OUT) {
@@ -841,6 +872,7 @@ async function runRapid(page, doClick, pageErrors) {
 			repeatP95Pass: true,
 			feedbackP95Pass: feedback.every((f) => f.ms <= 32),
 			feedbackPendingAll: feedback.every((f) => f.pendingCount > 0),
+			firstScreenFilledAll: true,
 			lspProbesZero: results.rapid.lspProbesZero,
 		};
 	} else {
@@ -848,6 +880,7 @@ async function runRapid(page, doClick, pageErrors) {
 			repeatP95Pass: false,
 			feedbackP95Pass: false,
 			feedbackPendingAll: false,
+			firstScreenFilledAll: false,
 			lspProbesZero: false,
 		};
 	}
@@ -896,6 +929,7 @@ async function runMemory(page, context, doClick) {
 		repeatP95Pass: result.cacheBounded,
 		feedbackP95Pass: true,
 		feedbackPendingAll: true,
+		firstScreenFilledAll: true,
 		lspProbesZero: true,
 	};
 	return result;

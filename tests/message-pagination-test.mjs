@@ -96,6 +96,20 @@ try {
 		});
 	const users = page.locator(".messages .msg-user");
 	await page.evaluate(() => window.seed(42));
+	// 同步首屏必须已用实际内容高度填满可视内容区（不能等异步缓冲）。
+	const syncFill = await page.evaluate(() => {
+		const root = document.querySelector(".messages");
+		const content = document.querySelector(".messages-content");
+		const style = getComputedStyle(root);
+		const padding = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+		const visible = root.clientHeight - padding;
+		const height = content.getBoundingClientRect().height;
+		return { height, visible, filled: height >= visible - 1 };
+	});
+	assert.ok(
+		syncFill.filled,
+		`sync first screen not filled: content=${syncFill.height.toFixed(1)} visible=${syncFill.visible.toFixed(1)}`,
+	);
 	await bottom();
 	const initialUsers = await users.count();
 	assert.ok(initialUsers > 1 && initialUsers < 42, `dynamic first window should be partial, got ${initialUsers}`);
