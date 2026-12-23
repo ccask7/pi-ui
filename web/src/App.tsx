@@ -260,7 +260,7 @@ function addPluginPathGrant(path: string): void {
 export function App() {
 	const t = useT();
 	const { locale } = useI18n();
-	const { chat, send, dismissNotice, pushNotice, terminal } = useChat();
+	const { chat, send, dismissNotice, pushNotice, terminal, collabRequest } = useChat();
 	// 快捷短语 seeding：首次看到空列表 → 按界面语言填一批内置常用短语，之后即为用户
 	// 数据（增删改/恢复默认/关闭都在设置里）。「已 seed」标记存服务端全局
 	// （settings.quickPhrasesSeeded，非浏览器 localStorage）——clientId 在
@@ -744,10 +744,28 @@ export function App() {
 	// Background-task panel (AI-started servers — stop individually or all).
 	const [bgTasksOpen, setBgTasksOpen] = useState(false);
 	const [historyOpen, setHistoryOpen] = useState(false);
+	const [historyLoading, setHistoryLoading] = useState(false);
+	const archivedSessionsRef = useRef(chat.archivedSessions);
 	const openHistory = useCallback(() => {
+		setHistoryLoading(true);
 		setHistoryOpen(true);
 		send({ type: "list_archived_sessions" });
 	}, [send]);
+	const closeHistory = useCallback(() => {
+		setHistoryLoading(false);
+		setHistoryOpen(false);
+	}, []);
+	useEffect(() => {
+		if (historyOpen && historyLoading && chat.archivedSessions !== archivedSessionsRef.current) {
+			setHistoryLoading(false);
+		}
+		archivedSessionsRef.current = chat.archivedSessions;
+	}, [chat.archivedSessions, historyOpen, historyLoading]);
+	useEffect(() => {
+		if (!historyOpen || !historyLoading) return;
+		const timer = window.setTimeout(() => setHistoryLoading(false), 3000);
+		return () => window.clearTimeout(timer);
+	}, [historyOpen, historyLoading]);
 	const openSettings = useCallback(() => {
 		setSettingsInitialSection(undefined);
 		setView("chat");
@@ -1531,6 +1549,9 @@ export function App() {
 								uiLeftNav={uiLeftNav}
 								activeMainPanel={mainPanel}
 								onUiAction={onUiAction}
+								collab={chat.collab}
+								collabRequest={collabRequest}
+								collabPluginActive={chat.plugins.some((p) => p.id === "session-collab" && p.active === true)}
 							/>
 						</div>
 						<ResizeHandle side="left" width={leftWidth} onResize={resizeLeft} />
@@ -2182,10 +2203,11 @@ export function App() {
 			{historyOpen && (
 				<ArchivedHistoryModal
 					sessions={chat.archivedSessions}
-					onClose={() => setHistoryOpen(false)}
+					loading={historyLoading}
+					onClose={closeHistory}
 					onOpen={(path) => {
 						panelSend({ type: "switch_session", path });
-						setHistoryOpen(false);
+						closeHistory();
 					}}
 					onRestore={(path) => send({ type: "archive_session", path, archived: false })}
 					onDelete={(path) => send({ type: "delete_session", path })}

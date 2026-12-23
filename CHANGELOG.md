@@ -8,6 +8,55 @@
 每个版本的内容按"实际合入该版本发布的提交"归档（以 `package.json` 的 version 变更提交为准），
 而不是按提交日期聚类——连续快速发布的 patch 版本以此为准最准确。
 
+## [0.0.21] — 2026-12-24
+
+### Added
+
+- 内置插件 `session-collab`（会话协作）：同项目普通会话可组成一级协作关系，主会话派发/跟进/停止/取回每个任务各自的结果（按持久 entry id），成员仍可单独聊天；协议 v29 新增 `collab_command / collab_ack / collab_snapshot / collab_update`，`SessionSummary`/`ConversationSummary` 透传稳定 `sessionId`。
+- 宿主侧协作存储与执行：`server/collaboration/{store,service,runtime,projection}.ts`（项目状态 JSON 原子写 + revision、启动对账 `interrupted`、幂等 requestKey、后台按需打开普通会话并预占实例名额）。
+- 新插件权限族 `collaboration` 与受限 `host.collaboration` API；插件 `enableDispatch` 默认关闭，开启后注册 `collab_*` 工具。
+- 左栏协作树、右键菜单（新建/添加/查看任务/补充/停止/解除/返回主会话）与配套中英文案及 8 个语言包。
+- 左栏项目支持拖拽排序并持久化（协议 `reorder_projects`）；项目/目录选择支持浏览与新建目录，归档历史弹窗交互完善。
+- 桌面打包与发布优化：拆分为 `desktop:build` / `desktop:package`，新增 `desktop:bench` / `desktop:inspect` 与分阶段可恢复的 `release:desktop`；打包前校验构建元数据与必需产物，日志带时间戳并脱敏；默认排除非目标 esbuild、react-icons 与依赖 source map，安装包由约 249 MiB 降至 145 MiB（-41.6%）。
+
+### Fixed（验收整改）
+
+- 修复后台成员派发 `no active conversation`：后台事件不再访问前台对话；成员优先在发起客户端后台打开并保证单写者，派发立即返回 taskId；启动期停止不投递，迟到 `run_end` 不误收口新任务。
+- 修复 Windows 左栏协作组不显示：统一项目标识规范化（Windows 路径大小写/分隔符），快照/增量/前端同口径；200 条截断后补齐父级，父级缺失保留成员入口。
+- 修复启用 AI 后插件清单丢 `active` 与停用后工具仍可用：统一插件清单字段并接入停用回调；停用期间保留查看/停止/解除，禁止新执行。
+- 旧 `subagent_*` 工具按调用者会话复查协作归属；派发权限取发起者与目标交集，无法确定时拒绝。
+- 补齐修订连续广播、前端缺口重取快照、创建请求幂等预占与并发合并。
+
+### Fixed（第三轮复验）
+
+- 多窗口单写者：跨客户端 sessionId 写入权 claim 与原子预占，个人发送与协作派发共用冲突检查，多空闲副本需记录一致才选定实例；旧窗口陈旧副本发送被拦截。
+- 成员权限（agent/权限预设）完整备份与精确恢复，失败/停止/未开始/重开路径同样清理；等待问卷/审批时停止先取消目标会话的挂起交互并持久化终态，待处理状态实时推送。
+- 旧 `subagent_*` 工具不再能访问协作成员（含直属主会话、解除后的 former member）或普通会话；仅保留真正旧子代理/派生会话的父链访问。
+- 新建成员首轮未落盘即出现在左栏并可操作（按 sessionId 合并运行实例）；超过 200 条历史时补齐关系两端、选中成员保留所属根预览；并发同键不同参数创建返回 `INVALID`；任务详情展示按结果条目读取的结论。
+
+### Fixed（第四轮复验）
+
+- 旧副本写入：记录每个会话最新已确认 leaf，协作派发与个人发送在写入前核对持有者版本；只剩陈旧副本时安全从磁盘重载后再写入（重载失败拒绝且不调用模型），写入窗口关闭后不再产生历史分叉。
+- 成员个人预设持久化：按稳定 sessionId 保存工具预设/权限/锁定状态；关闭成员、服务重启或修改全局默认预设后重新派发时先恢复个人约束再取任务交集，模型实际工具列表与个人设置保持一致。
+- 修复多预设会话并存时插件工具移除记录被非 standard 会话覆盖的问题（按会话跟踪已注入工具集合），停用插件后下一轮模型请求必定不再包含协作工具。
+
+### Fixed（第五轮复验）
+
+- 修复发送期间切换会话时消息/附件误投到新活动会话：发送入口固定目标会话与 sessionId，异步重载后只从原会话取 SDK 实例并校验存活；目标失效时取消投递并恢复草稿，写入占用按原目标清理。
+- 成员个人设置按稳定 sessionId 在自动恢复最近会话、显式打开、后台重开、跨窗口发送与派发前统一恢复；不再允许旧实例把过期设置写回磁盘；`member-prefs.json` 损坏时保留原文件并 fail-closed（拒绝派发/发送，不调用模型）。
+- 修复多预设会话下插件工具移除记录被非 standard 会话覆盖导致的协作工具残留。
+
+### Fixed（独立子代理复验）
+
+- 旧实例个人发送不再把陈旧预设写回 `member-prefs.json`（预设锁定仅更新锁定字段）。
+- `member-prefs.json` 条目结构/字段类型/未知预设枚举损坏均按损坏 fail-closed（保留原文件）；`state.json` 不可读时同样 fail-closed；修正临时文件清理路径。
+- `setCwd` 冷恢复与 `forceResetConversation` 补充恢复成员个人设置。
+
+### Tests
+
+- 新增 `tests/unit/collaboration-store.test.ts`、`tests/unit/collaboration-service.test.ts`、`tests/unit/collaboration-guard.test.ts`、`tests/collaboration-test.mjs`、`tests/collaboration-flow-test.mjs`（已进 `run-smoke`）、`plugins/session-collab/test/collab.test.mjs`（已进 `test:plugins`）。
+- 新增桌面打包/发布脚本单测 `tests/unit/desktop-package.test.ts`、`tests/unit/release-desktop.test.ts`，并修复既有格式检查失败、清理仓库内过时的演示截图与预览文件。
+
 ## [0.0.20] — 2026-12-22
 
 ### Added

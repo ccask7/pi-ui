@@ -73,8 +73,14 @@ try {
 		await plugTab.click();
 	} else {
 		await page.locator('button.chip[data-tip*="设置"], button.chip[data-tip*="Settings"]').first().click();
-		await page.locator(".settings-tab", { hasText: /插件|Plugins/ }).first().click();
-		const openBtn = page.locator(".set-row", { hasText: /编辑器|Editor/ }).locator("button").first();
+		await page
+			.locator(".settings-tab", { hasText: /插件|Plugins/ })
+			.first()
+			.click();
+		const openBtn = page
+			.locator(".set-row", { hasText: /编辑器|Editor/ })
+			.locator("button")
+			.first();
 		await openBtn.waitFor({ timeout: 15000 });
 		check("设置 → 插件 → 插件视图 列出编辑器", (await openBtn.count()) > 0);
 		await openBtn.click();

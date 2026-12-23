@@ -5,8 +5,8 @@
  * 示例:  node scripts/prune-locale-keys.mjs updateDesktopNote browserControlDesktop
  *
  * 为什么需要它：web/src/i18n.tsx 的 zh/en 是"键的真相"，locales/*.json（8 个语言包）
- * 必须与 zh 键**一一对应且顺序一致**（tests/unit/locales.test.ts 校验）。
- * 所以从 i18n.tsx 删键之后，必须同步删除语言包里的同名键。
+ * 可只提供部分翻译，但已提供的键不能是未知键且相对顺序须与 zh 一致
+ *（tests/unit/locales.test.ts 校验）。所以从 i18n.tsx 删键之后，必须同步删除语言包里的同名键。
  *
  * 实现：按行处理，尽量保留原文件的缩进与格式；遇到跨行的值会整段跳过；
  * 删到对象最后一个键时会顺手去掉上一行的尾逗号，避免产出非法 JSON。

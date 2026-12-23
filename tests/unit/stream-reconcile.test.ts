@@ -17,7 +17,7 @@ describe("reconcileStreamingMessage", () => {
 		const final = assistant("a-10-1", 10, [
 			{ type: "thinking", thinking: "完整思考" },
 			{ type: "text", text: "完整回复" },
-			{ type: "toolCall", id: "call-1", name: "read", argumentsText: "{\"path\":\"a.ts\"}" },
+			{ type: "toolCall", id: "call-1", name: "read", argumentsText: '{"path":"a.ts"}' },
 		]);
 		const stream = assistant("stream-10", 10, [
 			{ type: "thinking", thinking: "完整" },
@@ -28,10 +28,10 @@ describe("reconcileStreamingMessage", () => {
 
 	it("工具参数快照比本地流式参数完整时也能完成交接", () => {
 		const final = assistant("a-10-1", 10, [
-			{ type: "toolCall", id: "call-1", name: "read", argumentsText: "{\"path\":\"a.ts\"}" },
+			{ type: "toolCall", id: "call-1", name: "read", argumentsText: '{"path":"a.ts"}' },
 		]);
 		const stream = assistant("stream-10", 10, [
-			{ type: "toolCall", id: "call-1", name: "read", argumentsText: "{\"path\":" },
+			{ type: "toolCall", id: "call-1", name: "read", argumentsText: '{"path":' },
 		]);
 		expect(reconcileStreamingMessage([final], stream)).toBeNull();
 	});

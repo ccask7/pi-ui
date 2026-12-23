@@ -5,6 +5,10 @@ import { appUrl } from "./base-url";
 import type {
 	ClientMessage,
 	BgServer,
+	CollabCommand,
+	CollabLink,
+	CollabProjectSnapshot,
+	CollabTaskSummary,
 	CommandDef,
 	ConversationSummary,
 	ElsewhereRunning,
@@ -54,6 +58,8 @@ import {
 } from "./provider-oauth-state";
 import type { SchedulerTaskView } from "./types";
 import { instrumentSwitchMessage, markSwitchSnapshotReceived } from "./switch-perf";
+import { applyProjectOrder, sameProjectOrder } from "./project-order";
+import { handleCollabAck, normalizeCollabCwd, requestCollab } from "./collab-client";
 
 export type ConnStatus = "connecting" | "open" | "closed";
 
@@ -199,6 +205,8 @@ export interface ChatState {
 	bgServers: BgServer[];
 	/** Built-in scheduled tasks (issue #184, global list, all projects). */
 	schedulerTasks: SchedulerTaskView[];
+	/** Session collaboration projections keyed by project cwd (lightweight only). */
+	collab: Record<string, { revision: number; links: CollabLink[]; tasks: CollabTaskSummary[] }>;
 	/** Last fetch_models probe result (custom-provider model list), matched by
 	 *  reqId in the model config modal. */
 	fetchModelsResult: {
@@ -313,6 +321,7 @@ type Action =
 	| { type: "notice"; notice: Notice }
 	| { type: "dismiss_notice"; id: number }
 	| { type: "switch_begin"; requestId: number; kind: "session" | "conversation"; target: string }
+	| { type: "projects_reorder"; paths: string[] }
 	| Extract<
 			ServerMessage,
 			{
@@ -427,6 +436,16 @@ type Action =
 	| { type: "lsp_availability"; reqId: number; cwd: string; status: "available" | "missing" | "error" }
 	| { type: "bg_servers"; servers: BgServer[] }
 	| { type: "scheduler_tasks"; tasks: SchedulerTaskView[] }
+	| { type: "collab_snapshot"; snap: CollabProjectSnapshot }
+	| {
+			type: "collab_update";
+			projectCwd: string;
+			baseRevision: number;
+			revision: number;
+			link?: CollabLink;
+			removedLinkId?: string;
+			task?: CollabTaskSummary;
+	  }
 	| { type: "plugins"; plugins: UiPluginInfo[]; epoch: number }
 	| { type: "mcp_servers"; servers: UiMcpServerInfo[]; configPath: string }
 	/** 插件目录授权表（服务端推）。 */
@@ -696,6 +715,8 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
 		}
 		case "projects":
 			return { ...state, projects: action.projects };
+		case "projects_reorder":
+			return { ...state, projects: applyProjectOrder(state.projects, action.paths) };
 		case "files":
 			return { ...state, files: action.files };
 		case "file_changed":
@@ -773,6 +794,41 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
 			return { ...state, bgServers: action.servers };
 		case "scheduler_tasks":
 			return { ...state, schedulerTasks: action.tasks };
+		case "collab_snapshot": {
+			const snap = action.snap;
+			const key = normalizeCollabCwd(snap.projectCwd);
+			return {
+				...state,
+				collab: {
+					...state.collab,
+					[key]: { revision: snap.revision, links: snap.links, tasks: snap.tasks },
+				},
+			};
+		}
+		case "collab_update": {
+			const key = normalizeCollabCwd(action.projectCwd);
+			const cur = state.collab[key];
+			if (!cur) return state;
+			if (action.revision <= cur.revision) return state; // stale incremental
+			if (action.baseRevision !== cur.revision) return state; // gap: keep last snapshot
+			let links = cur.links;
+			if (action.removedLinkId) links = links.filter((l) => l.linkId !== action.removedLinkId);
+			if (action.link) {
+				const idx = links.findIndex((l) => l.linkId === action.link!.linkId);
+				links =
+					idx >= 0 ? links.map((l) => (l.linkId === action.link!.linkId ? action.link! : l)) : [...links, action.link];
+			}
+			let tasks = cur.tasks;
+			if (action.task) {
+				const idx = tasks.findIndex((t) => t.taskId === action.task!.taskId);
+				tasks =
+					idx >= 0 ? tasks.map((t) => (t.taskId === action.task!.taskId ? action.task! : t)) : [...tasks, action.task];
+			}
+			return {
+				...state,
+				collab: { ...state.collab, [key]: { revision: action.revision, links, tasks } },
+			};
+		}
 		case "plugins":
 			return { ...state, plugins: action.plugins, pluginsEpoch: action.epoch };
 		case "mcp_servers":
@@ -958,6 +1014,7 @@ export function initialChatState(): ChatState {
 		goal: DEFAULT_GOAL,
 		bgServers: [],
 		schedulerTasks: [],
+		collab: {},
 		settings: null,
 		lspAvailability: null,
 		fetchModelsResult: null,
@@ -1008,6 +1065,9 @@ export function useChat() {
 	const resyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	/** Monotonic switch request id for server ordering + client stale-ack filtering. */
 	const switchReqRef = useRef(0);
+	/** 进行中的项目排序请求：count = 已发出尚未收到 projects 确认的次数；
+	 *  expectedPaths = 最后一次拖动后的本地乐观顺序（用于识别并忽略较旧的确认）。 */
+	const projectReorderPendingRef = useRef<{ count: number; expectedPaths: string[] } | null>(null);
 
 	/** 跨重启工作目录记忆：restoreRef 只允许首帧快照发起一次恢复；lastCwdRef
 	 *  避免对同一目录重复写 localStorage。 */
@@ -1032,6 +1092,24 @@ export function useChat() {
 			if (ws && ws.readyState === WebSocket.OPEN)
 				ws.send(JSON.stringify({ type: "get_state" } satisfies ClientMessage));
 		}, 300);
+	};
+
+	const collabResyncRef = useRef(new Map<string, number>());
+	/** Request one authoritative collaboration snapshot for a project (deduped). */
+	const requestCollabSnapshot = (projectCwd: string): void => {
+		const key = normalizeCollabCwd(projectCwd);
+		const now = Date.now();
+		if (now - (collabResyncRef.current.get(key) ?? 0) < 1500) return;
+		collabResyncRef.current.set(key, now);
+		const ws = wsRef.current;
+		if (!ws || ws.readyState !== WebSocket.OPEN) return;
+		ws.send(
+			JSON.stringify({
+				type: "collab_command",
+				requestId: `resync-${key}-${now}`,
+				command: { kind: "snapshot", projectCwd: key },
+			} satisfies ClientMessage),
+		);
 	};
 
 	const noteDeltaSeq = (conversationId: string, seq: number): void => {
@@ -1074,6 +1152,13 @@ export function useChat() {
 					kind: msg.type === "switch_session" ? "session" : "conversation",
 					target: msg.type === "switch_session" ? msg.path : msg.id,
 				});
+			}
+			if (msg.type === "reorder_projects" && Array.isArray(msg.paths)) {
+				// 乐观更新：松手立即重排；等服务器 projects 消息确认（失败时服务端回推旧序 + 错误提示）。
+				const expected = applyProjectOrder(chatRef.current.projects, msg.paths).map((p) => p.path);
+				const pending = projectReorderPendingRef.current;
+				projectReorderPendingRef.current = { count: (pending?.count ?? 0) + 1, expectedPaths: expected };
+				dispatch({ type: "projects_reorder", paths: msg.paths });
 			}
 			outgoing = instrumentSwitchMessage(outgoing);
 			ws.send(JSON.stringify(outgoing));
@@ -1137,6 +1222,7 @@ export function useChat() {
 
 		ws.onopen = () => {
 			if (wsRef.current !== ws) return; // stale socket
+			projectReorderPendingRef.current = null;
 			dispatch({ type: "status", status: "open" });
 			retryRef.current = 0;
 			lastBeatRef.current = Date.now();
@@ -1254,9 +1340,28 @@ export function useChat() {
 				case "archived_sessions":
 				case "pinned_sessions":
 				case "conversations":
-				case "projects":
 					dispatch(msg);
 					break;
+				case "projects": {
+					const pending = projectReorderPendingRef.current;
+					if (!pending) {
+						dispatch(msg);
+						break;
+					}
+					if (sameProjectOrder(msg.projects, pending.expectedPaths)) {
+						// 最新排序已确认：采用服务端权威排列。
+						projectReorderPendingRef.current = null;
+						dispatch(msg);
+					} else if (pending.count > 1) {
+						// 连续快速拖动：较早请求的确认（旧顺序）不得覆盖更新的乐观顺序。
+						projectReorderPendingRef.current = { ...pending, count: pending.count - 1 };
+					} else {
+						// 保存失败/无效请求（服务端回推旧顺序）或无关推送：恢复服务端权威排列。
+						projectReorderPendingRef.current = null;
+						dispatch(msg);
+					}
+					break;
+				}
 				case "files":
 					dispatch({ type: "files", files: msg });
 					break;
@@ -1563,6 +1668,33 @@ export function useChat() {
 				case "bg_servers":
 					dispatch({ type: "bg_servers", servers: msg.servers });
 					break;
+				case "collab_snapshot":
+					dispatch({ type: "collab_snapshot", snap: msg });
+					break;
+				case "collab_update": {
+					const key = normalizeCollabCwd(msg.projectCwd);
+					const cur = chatRef.current.collab[key];
+					if (!cur || (msg.revision > cur.revision && msg.baseRevision !== cur.revision)) {
+						// Unknown project or revision gap: request one authoritative snapshot
+						// instead of silently dropping the change (deduped per project).
+						requestCollabSnapshot(key);
+						break;
+					}
+					if (msg.revision <= cur.revision) break; // stale incremental
+					dispatch({
+						type: "collab_update",
+						projectCwd: key,
+						baseRevision: msg.baseRevision,
+						revision: msg.revision,
+						...(msg.link ? { link: msg.link } : {}),
+						...(msg.removedLinkId ? { removedLinkId: msg.removedLinkId } : {}),
+						...(msg.task ? { task: msg.task } : {}),
+					});
+					break;
+				}
+				case "collab_ack":
+					handleCollabAck(msg);
+					break;
 				case "scheduler_tasks":
 					dispatch({ type: "scheduler_tasks", tasks: msg.tasks });
 					break;
@@ -1705,6 +1837,8 @@ export function useChat() {
 		if (lastCwdRef.current !== cwd) {
 			lastCwdRef.current = cwd;
 			writeLastCwd(cwd);
+			// Session collaboration: fetch the project snapshot on project switch / reconnect.
+			send({ type: "collab_command", requestId: `snap-${Date.now()}`, command: { kind: "snapshot", projectCwd: cwd } });
 		}
 	}, [chat.state?.cwd, send]);
 
@@ -1749,9 +1883,12 @@ export function useChat() {
 		[],
 	);
 
+	const collabRequest = useCallback((command: CollabCommand) => requestCollab(send, command), [send]);
+
 	return {
 		chat,
 		send,
+		collabRequest,
 		pushNotice,
 		dismissNotice,
 		terminal: {

@@ -5,7 +5,17 @@
  */
 
 export type PluginPermissionFamily =
-	"fs" | "fs:read" | "fs:write" | "ui" | "tools" | "http" | "chat" | "net" | "dom" | "dom:anchor";
+	| "fs"
+	| "fs:read"
+	| "fs:write"
+	| "ui"
+	| "tools"
+	| "http"
+	| "chat"
+	| "net"
+	| "dom"
+	| "dom:anchor"
+	| "collaboration";
 
 export interface WsEntry {
 	name: string;
@@ -244,6 +254,26 @@ export interface PluginHost {
 	): { conversationId: string; messageId: string; role: string; text: string } | null;
 	onConversationChanged(handler: () => void): () => void;
 	registerAgentTool(tool: PluginAgentTool): () => void;
+	/** 受限会话协作 API（需声明 "collaboration" 权限族）。 */
+	collaboration?: {
+		list(binding: unknown, toolCallId?: string): Promise<unknown>;
+		create(binding: unknown, toolCallId: string | undefined, args: { name: string; instruction: string }): Promise<unknown>;
+		dispatch(
+			binding: unknown,
+			toolCallId: string | undefined,
+			args: { childSessionId: string; instruction: string; title?: string },
+		): Promise<unknown>;
+		steer(binding: unknown, toolCallId: string | undefined, args: { taskId: string; instruction: string }): Promise<unknown>;
+		status(binding: unknown, toolCallId: string | undefined, args: { taskId: string }): Promise<unknown>;
+		result(binding: unknown, toolCallId: string | undefined, args: { taskId: string }): Promise<unknown>;
+		wait(
+			binding: unknown,
+			toolCallId: string | undefined,
+			args: { taskIds: string[]; timeoutMs?: number },
+			signal?: AbortSignal,
+		): Promise<unknown>;
+		stop(binding: unknown, toolCallId: string | undefined, args: { taskId: string }): Promise<unknown>;
+	};
 	dir: string;
 	dataDir: string;
 	readonly cwd: string;

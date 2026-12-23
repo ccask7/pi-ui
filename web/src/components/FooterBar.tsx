@@ -6,46 +6,51 @@ import { appSend, useAppField } from "../app-globals";
 import { cacheMetrics } from "../cache-stats";
 import { useStreamRate } from "../stream-rate";
 import { formatCost, formatTokens } from "../usage-format";
-import type { UiSlotEntry } from "../ui-slots";
+import { MACHINE_ROOT, browseQuery, normalizePathForCompare, parentOf } from "../dir-browse";
 import { TaskUsageDetails } from "./TaskUsageDetails";
 
 interface FooterBarProps {
 	/** 底栏条目（bottombar 槽位：内置 + 插件的最终结果，宿主已排好序）。 */
-	bottombarItems?: import("../ui-slots").UiSlotEntry[];
+	bottombarItems: import("../ui-slots").UiSlotEntry[];
 	/** 点击一个条目：view 由宿主切视图，其余（action）交给贡献它的插件。 */
 	onUiAction?: (item: import("../ui-slots").UiSlotEntry, value?: string) => void;
 	chat: ChatState;
 }
 
-/** 机器根（此电脑/盘符列表）wire 字面量 —— 与 server/files-service.ts 的 MACHINE_ROOT 同值。 */
-const MACHINE_ROOT = "@root";
-
-/** 未接线时的回退顺序（= BUILTIN_UI_ITEMS 里 bottombar 槽位的默认次序）。
- *  降级路径没有 slot 数据，分区只能按这张静态表（正常链路一律走 entry.align）。
- *  host:cache / host:cost / host:ctx 默认隐藏：这些统计已移入输入框的用量面板，
- *  仍可在「界面布局」里勾回传统底栏显示。 */
-const FALLBACK_BOTTOMBAR: { id: string; align: "start" | "end"; hidden?: boolean }[] = [
-	{ id: "host:conn", align: "start", hidden: true },
-	{ id: "host:cache", align: "start", hidden: true },
-	{ id: "host:cost", align: "start", hidden: true },
-	{ id: "host:ctx", align: "start", hidden: true },
-	{ id: "host:plugin-status", align: "start" },
-	{ id: "host:working", align: "start", hidden: true },
-	{ id: "host:cwd", align: "end", hidden: true },
-];
+/** 仅在 host:working 可见且正在生成时挂载：避免默认隐藏时订阅生成速度 store。 */
+function FooterWorking({ queueTotal }: { queueTotal: number }) {
+	const t = useT();
+	const rate = useStreamRate();
+	return (
+		<>
+			<span className="status-item working">
+				<span className="working-spin" />
+				{t("working")}
+				{queueTotal > 0 && (
+					<span className="status-queue">
+						⏳ {queueTotal} {t("queued")}
+					</span>
+				)}
+			</span>
+			<span className="status-item status-rate">
+				{/* 手机上「工作中」文案被隐藏，这里给个小转圈（仅窄屏显示） */}
+				<span className="working-spin rate-spin" />
+				{rate > 0 ? `${Math.round(rate)}${t("tps")}` : "…"}
+			</span>
+		</>
+	);
+}
 
 /**
- * Compact status bar: connection, context usage, cost, session, queue, and the
- * workspace path — click the path to open a directory picker (browse into
- * folders, go up, create folders, or pick one as the working directory).
+ * 工作目录入口：只有 host:cwd 实际可见时才挂载，目录编辑状态/补全定时器
+ * 不占用默认隐藏底栏的 Hook 与渲染开销。
  */
-export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) {
+function FooterCwd({ cwd, pathCompletions }: { cwd: string; pathCompletions: ChatState["pathCompletions"] }) {
 	const t = useT();
 	/** 额外工作区根（多根，见 server/protocol.ts 的 set_workspace_roots）：cwd 选择器里
 	 *  可以直接把**当前浏览的目录**加成根 —— 这是除「右栏文件树右键」之外的第二个人口，
 	 *  底栏本来就是改/看工作目录的地方，用户找得到。 */
 	const workspaceRoots = useAppField("workspaceRoots");
-	const state = chat.state;
 	const [editing, setEditing] = useState(false);
 	/** Directory currently shown in the picker (absolute, "/"-separated). */
 	const [browsePath, setBrowsePath] = useState("");
@@ -58,73 +63,63 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 	const [compIndex, setCompIndex] = useState(-1);
 	const inputRef = useRef<HTMLInputElement>(null);
 	const newInputRef = useRef<HTMLInputElement>(null);
+	/** make_dir 后的列表刷新定时器：关闭选择器/卸载时取消，避免过期 complete_path。 */
+	const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 	/** Completion list scoped to the picker: directories only (files are noise
 	 *  for a working-directory selector; the free-form input covers files). */
-	const dirs = chat.pathCompletions.filter((c) => c.type === "dir");
+	const dirs = pathCompletions.filter((c) => c.type === "dir");
+	const atMachineRoot = normalizePathForCompare(browsePath) === MACHINE_ROOT;
 
-	/** Browse query with trailing separator so the server lists the WHOLE dir. */
-	const browseQuery = (p: string) => (p.endsWith("/") ? p : p + "/");
-
-	/** Parent of an absolute "/"-separated path; null at the filesystem root.
-	 *  Windows 盘符根（"C:"）的父级是机器根 @root（盘符列表）；posix "/" 无父级。 */
-	const parentOf = (p: string): string | null => {
-		let s = p.endsWith("/") && p !== "/" ? p.slice(0, -1) : p;
-		if (s === MACHINE_ROOT || s === "/") return null;
-		const i = s.lastIndexOf("/");
-		if (i < 0) {
-			// "/"、盘符根 "C:" 或裸名
-			return /^[A-Za-z]:$/.test(s) ? MACHINE_ROOT : null;
+	const clearRefreshTimer = () => {
+		if (refreshTimerRef.current) {
+			clearTimeout(refreshTimerRef.current);
+			refreshTimerRef.current = null;
 		}
-		if (i === 0) return "/"; // posix "/foo" → "/"
-		const parent = s.slice(0, i);
-		// Windows drive root resolves weirdly without the trailing slash.
-		return /^[A-Za-z]:$/.test(parent) ? parent + "/" : parent;
+	};
+
+	const closePicker = () => {
+		clearRefreshTimer();
+		setEditing(false);
+	};
+
+	/** 切换浏览目录：取消旧目录尚未执行的刷新任务；进入虚拟根时收起新建行。 */
+	const navigateTo = (path: string) => {
+		clearRefreshTimer();
+		setBrowsePath(path);
+		setDraft(path);
+		setCompIndex(-1);
+		if (path === MACHINE_ROOT) {
+			setShowNew(false);
+			setNewName("");
+		}
 	};
 
 	// Debounced listing request while the picker is open.
 	useEffect(() => {
 		if (!editing) return;
-		const t = setTimeout(() => {
+		const timer = setTimeout(() => {
 			appSend({ type: "complete_path", path: browseQuery(browsePath) });
 		}, 60);
-		return () => clearTimeout(t);
+		return () => clearTimeout(timer);
 	}, [browsePath, editing]);
 
 	// 输入草稿 ≠ 当前浏览目录（正在打字）时，按草稿请求补全供 Tab 接受 ——
 	// 换盘符（输入 D:）与任意路径的增量补全都走这里。
 	useEffect(() => {
 		if (!editing || draft === browsePath) return;
-		const t = setTimeout(() => {
+		const timer = setTimeout(() => {
 			appSend({ type: "complete_path", path: draft });
 		}, 150);
-		return () => clearTimeout(t);
+		return () => clearTimeout(timer);
 	}, [draft, browsePath, editing]);
 
-	// 生成速度样本由 App 喂进 stream-rate store，这里只订阅（流式增量不再驱动整块底栏）。
-	const rate = useStreamRate();
-
-	if (!state) return null;
-	const s = state.stats;
-	const usage = s.task;
-
-	const cache = cacheMetrics(s.tokens);
-	const hitPct = cache.hitRate * 100;
-	const hitClass = cache.totalInput === 0 ? "" : cache.hitRate >= 0.7 ? "ok" : cache.hitRate >= 0.4 ? "mid" : "warn";
-	const hitText = cache.totalInput > 0 ? `${hitPct.toFixed(1)}%` : "—";
-
-	const connClass = chat.ready ? "ok" : chat.status === "closed" ? "error" : "busy";
-
-	const context = s.contextUsage;
-	const contextPercent = context.percent;
-	const ctxText = `${contextPercent === null ? "?" : `${contextPercent.toFixed(1)}%`}/${formatTokens(context.contextWindow)}`;
-	const ctxClass = contextPercent === null ? "" : contextPercent > 90 ? "warn" : contextPercent > 70 ? "mid" : "ok";
-
-	const queueTotal = state.queue.steering.length + state.queue.followUp.length;
+	useEffect(() => () => clearRefreshTimer(), []);
 
 	const startEdit = () => {
 		// 服务端 cwd 是原生分隔符（Windows 下带反斜杠），选择器内部统一用 "/"，
 		// 否则 parentOf 按 "/" 切分会直接返回 null，↑ 按钮一开始就是禁用的。
-		const norm = state.cwd.replace(/\\/g, "/");
+		const norm = cwd.replace(/\\/g, "/");
+		clearRefreshTimer();
 		setDraft(norm);
 		setBrowsePath(norm);
 		setShowNew(false);
@@ -136,17 +131,21 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 	const commit = (path: string) => {
 		const trimmed = path.trim();
 		if (trimmed === MACHINE_ROOT) return;
-		if (trimmed && trimmed !== state.cwd) appSend({ type: "set_cwd", path: trimmed });
-		setEditing(false);
+		if (trimmed && normalizePathForCompare(trimmed) !== normalizePathForCompare(cwd)) {
+			appSend({ type: "set_cwd", path: trimmed });
+		}
+		closePicker();
 	};
 
 	/** Create a folder under the currently browsed directory. */
 	const createFolder = () => {
 		const name = newName.trim();
-		if (!name) return;
+		if (!name || atMachineRoot) return;
 		appSend({ type: "make_dir", path: `${browseQuery(browsePath)}${name}` });
 		// make_dir has no direct response — refresh the listing shortly after.
-		setTimeout(() => {
+		clearRefreshTimer();
+		refreshTimerRef.current = setTimeout(() => {
+			refreshTimerRef.current = null;
 			appSend({ type: "complete_path", path: browseQuery(browsePath) });
 		}, 80);
 		setNewName("");
@@ -156,7 +155,7 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 	const onKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
 		if (e.key === "Escape") {
 			e.stopPropagation();
-			setEditing(false);
+			closePicker();
 		} else if (e.key === "Enter" && !e.nativeEvent.isComposing) {
 			commit(draft);
 		} else if (e.key === "Tab") {
@@ -164,297 +163,288 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 			if (dirs.length === 0) return;
 			e.preventDefault();
 			const idx = compIndex >= 0 ? (compIndex + 1) % dirs.length : 0;
+			navigateTo(dirs[idx].path);
 			setCompIndex(idx);
-			setDraft(dirs[idx].path);
-			setBrowsePath(dirs[idx].path);
 		}
 	};
 
 	const upPath = parentOf(browsePath);
 
-	/**
-	 * 宿主内置条目的**节点工厂**（issue #146 的「位置登记」真正落地）：底栏的可见性与顺序
-	 * 完全由 `bottombarItems`（= `buildUiSlots` 的结果）决定 —— 用户在设置面板「界面布局」里
-	 * 隐藏一条、或在 ↑↓ 里挪一条，这里就少画一个 / 换位置（以前宿主条目写死在 JSX 里，
-	 * 布局页那几个勾选框是摆设）。
-	 *
-	 * 条件渲染（引擎徽标只在非 pi 引擎、插件状态只在有状态、工作中只在流式时）留在各工厂里：
-	 * 条件不满足 → 返回 null → 那一条**连同分隔符**一起不画（不留孤零零的 `·`）。
-	 */
-	const hostNodes: Record<string, ReactNode> = {
-		// 连接正常时默认不显示（无需持续关注）；异常（连接中/已断开）才在底栏提示。
-		"host:conn":
-			connClass === "ok" ? null : (
-				<span
-					className={`status-item status-conn ${connClass}`}
-					title={chat.status === "closed" ? t("netDisconnected") : t("connecting")}
-				>
-					<span className={`status-dot ${connClass}`} />
-				</span>
-			),
-		"host:ctx": <span className={`status-item status-ctx ${ctxClass}`}>{ctxText}</span>,
-		"host:cost": <span className="status-item">${formatCost(s.cost)}</span>,
-		"host:cache": (() => {
-			const parts = [
-				s.tokens.input > 0 ? `↑${formatTokens(s.tokens.input)}` : null,
-				s.tokens.output > 0 ? `↓${formatTokens(s.tokens.output)}` : null,
-				cache.read > 0 ? `R${formatTokens(cache.read)}` : null,
-				cache.write > 0 ? `W${formatTokens(cache.write)}` : null,
-			].filter((part): part is string => part !== null);
-			const hasCacheActivity = cache.read > 0 || cache.write > 0;
-			if (parts.length === 0 && !hasCacheActivity) return null;
-			return (
-				<button
-					type="button"
-					disabled={!usage?.calls}
-					className="status-item status-token-stats"
-					popoverTarget="task-usage"
-					title={usage?.calls ? t("tokenTask") : undefined}
-				>
-					{parts.map((part) => (
-						<span key={part}>{part}</span>
+	if (!editing) {
+		return (
+			<button type="button" className="status-item status-cwd" title={t("cwdTip", { path: cwd })} onClick={startEdit}>
+				📁 {cwd}
+			</button>
+		);
+	}
+
+	return (
+		<>
+			{/* Click-away backdrop closes the picker. */}
+			<div className="status-cwd-backdrop" onClick={closePicker} />
+			<div className="cwd-picker">
+				<div className="cwd-picker-head">
+					<span className="cwd-picker-title" title={browsePath === MACHINE_ROOT ? t("computer") : browsePath}>
+						{browsePath === MACHINE_ROOT ? "💻" : <FiFolder />}
+						<span>{browsePath === MACHINE_ROOT ? t("computer") : browsePath}</span>
+					</span>
+					<button
+						type="button"
+						className="cwd-up"
+						disabled={atMachineRoot}
+						title={t("computer")}
+						onClick={() => navigateTo(MACHINE_ROOT)}
+					>
+						💻
+					</button>
+					<button
+						type="button"
+						className="cwd-up"
+						disabled={!upPath}
+						title={t("cwdGoUp")}
+						onClick={() => {
+							if (upPath) navigateTo(upPath);
+						}}
+					>
+						↑ {t("cwdGoUp")}
+					</button>
+					{/* 把当前浏览的目录加成「额外工作区根」（宿主侧多根）：与右栏文件树右键的
+					    「添加为工作区根」同一件事，两条入口。已在列 / 就是主工作区 / 机器根时禁用。 */}
+					{(() => {
+						// 选择器内部统一用 "/"（见 startEdit 的归一），而 cwd / roots 是原生分隔符：
+						// 比路径一律折成 "/" 再比（win32 再折大小写），否则主工作区会被误判成「可加」。
+						const cur = normalizePathForCompare(browsePath);
+						const canAddRoot =
+							Boolean(browsePath) &&
+							!atMachineRoot &&
+							cur !== normalizePathForCompare(cwd) &&
+							!workspaceRoots.some((r) => normalizePathForCompare(r) === cur);
+						return (
+							<button
+								type="button"
+								className="cwd-up"
+								disabled={!canAddRoot}
+								title={t("addWorkspaceRootHint")}
+								onClick={() => {
+									if (!canAddRoot) return;
+									appSend({ type: "set_workspace_roots", roots: [...workspaceRoots, browsePath] });
+								}}
+							>
+								＋ {t("addWorkspaceRoot")}
+							</button>
+						);
+					})()}
+				</div>
+				<div className="cwd-picker-row">
+					<input
+						ref={inputRef}
+						className="status-cwd-input cwd-picker-input"
+						value={draft}
+						placeholder={t("enterPath")}
+						spellCheck={false}
+						onChange={(e) => {
+							setDraft(e.target.value);
+							setCompIndex(-1);
+						}}
+						onKeyDown={onKeyDown}
+					/>
+					<button
+						type="button"
+						className="cwd-choose-btn primary"
+						title={t("cwdPickCurrent")}
+						disabled={atMachineRoot}
+						onClick={() => commit(browsePath)}
+					>
+						{t("cwdPickCurrent")}
+					</button>
+				</div>
+				<div className="cwd-list">
+					{dirs.length === 0 && <div className="cwd-empty">{t("cwdEmpty")}</div>}
+					{dirs.map((d) => (
+						<div key={d.path} className="cwd-item">
+							<button
+								type="button"
+								className="cwd-enter"
+								title={`${t("cwdEnter")} ${d.path}`}
+								onClick={() => navigateTo(d.path)}
+							>
+								<FiFolder />
+								<span className="cwd-name">{d.name}</span>
+							</button>
+							<button type="button" className="cwd-choose-btn" title={t("cwdChoose")} onClick={() => commit(d.path)}>
+								{t("cwdChoose")}
+							</button>
+						</div>
 					))}
-					{hasCacheActivity && <b className={`cache-pct ${hitClass}`}>CH{hitText}</b>}
-				</button>
-			);
-		})(),
-		"host:msg-count": (
-			<span className="status-item">
-				{t("messages")} {s.totalMessages}
-			</span>
-		),
-		"host:plugin-status":
-			chat.statuses.length > 0 ? (
-				<span className="status-item ext-status">{chat.statuses.map((st) => st.text).join(" · ")}</span>
-			) : null,
-		"host:working": state.isStreaming ? (
-			<>
-				<span className="status-item working">
-					<span className="working-spin" />
-					{t("working")}
-					{queueTotal > 0 && (
-						<span className="status-queue">
-							⏳ {queueTotal} {t("queued")}
-						</span>
-					)}
-				</span>
-				<span className="status-item status-rate">
-					{/* 手机上「工作中」文案被隐藏，这里给个小转圈（仅窄屏显示） */}
-					<span className="working-spin rate-spin" />
-					{rate > 0 ? `${Math.round(rate)}${t("tps")}` : "…"}
-				</span>
-			</>
-		) : null,
-		"host:cwd": editing ? (
-			<>
-				{/* Click-away backdrop closes the picker. */}
-				<div className="status-cwd-backdrop" onClick={() => setEditing(false)} />
-				<div className="cwd-picker">
-					<div className="cwd-picker-head">
-						<span className="cwd-picker-title" title={browsePath === MACHINE_ROOT ? t("computer") : browsePath}>
-							{browsePath === MACHINE_ROOT ? "💻" : <FiFolder />}
-							<span>{browsePath === MACHINE_ROOT ? t("computer") : browsePath}</span>
-						</span>
-						<button
-							type="button"
-							className="cwd-up"
-							disabled={browsePath === MACHINE_ROOT}
-							title={t("computer")}
-							onClick={() => {
-								setBrowsePath(MACHINE_ROOT);
-								setDraft(MACHINE_ROOT);
-								setCompIndex(-1);
-							}}
-						>
-							💻
-						</button>
-						<button
-							type="button"
-							className="cwd-up"
-							disabled={!upPath}
-							title={t("cwdGoUp")}
-							onClick={() => {
-								if (upPath) {
-									setBrowsePath(upPath);
-									setDraft(upPath);
-									setCompIndex(-1);
-								}
-							}}
-						>
-							↑ {t("cwdGoUp")}
-						</button>
-						{/* 把当前浏览的目录加成「额外工作区根」（宿主侧多根）：与右栏文件树右键的
-						    「添加为工作区根」同一件事，两条入口。已在列 / 就是主工作区 / 机器根时禁用。 */}
-						{(() => {
-							// 选择器内部统一用 "/"（见 startEdit 的归一），而 state.cwd / roots 是原生分隔符：
-							// 比路径一律折成 "/" 再比（win32 再折大小写），否则主工作区会被误判成「可加」。
-							const norm = (p: string) => {
-								const f = p.replace(/\\/g, "/").replace(/\/+$/, "");
-								// win32 盘符路径折大小写（同一目录的两种写法不该被当成两个）；posix 不折。
-								return /^[A-Za-z]:/.test(f) ? f.toLowerCase() : f;
-							};
-							const cur = norm(browsePath);
-							const canAddRoot =
-								Boolean(browsePath) &&
-								browsePath !== MACHINE_ROOT &&
-								cur !== norm(state.cwd) &&
-								!workspaceRoots.some((r) => norm(r) === cur);
-							return (
-								<button
-									type="button"
-									className="cwd-up"
-									disabled={!canAddRoot}
-									title={t("addWorkspaceRootHint")}
-									onClick={() => {
-										if (!canAddRoot) return;
-										appSend({ type: "set_workspace_roots", roots: [...workspaceRoots, browsePath] });
-									}}
-								>
-									＋ {t("addWorkspaceRoot")}
-								</button>
-							);
-						})()}
-					</div>
-					<div className="cwd-picker-row">
-						<input
-							ref={inputRef}
-							className="status-cwd-input cwd-picker-input"
-							value={draft}
-							placeholder={t("enterPath")}
-							spellCheck={false}
-							onChange={(e) => {
-								setDraft(e.target.value);
-								setCompIndex(-1);
-							}}
-							onKeyDown={onKeyDown}
-						/>
-						<button
-							type="button"
-							className="cwd-choose-btn primary"
-							title={t("cwdPickCurrent")}
-							disabled={browsePath === MACHINE_ROOT}
-							onClick={() => commit(browsePath)}
-						>
-							{t("cwdPickCurrent")}
-						</button>
-					</div>
-					<div className="cwd-list">
-						{dirs.length === 0 && <div className="cwd-empty">{t("cwdEmpty")}</div>}
-						{dirs.map((d) => (
-							<div key={d.path} className="cwd-item">
-								<button
-									type="button"
-									className="cwd-enter"
-									title={`${t("cwdEnter")} ${d.path}`}
-									onClick={() => {
-										setBrowsePath(d.path);
-										setDraft(d.path);
-										setCompIndex(-1);
-									}}
-								>
-									<FiFolder />
-									<span className="cwd-name">{d.name}</span>
-								</button>
-								<button type="button" className="cwd-choose-btn" title={t("cwdChoose")} onClick={() => commit(d.path)}>
-									{t("cwdChoose")}
-								</button>
-							</div>
-						))}
-					</div>
-					<div className="cwd-picker-foot">
-						{showNew ? (
-							<div className="cwd-newrow">
-								<input
-									ref={newInputRef}
-									value={newName}
-									autoFocus
-									spellCheck={false}
-									placeholder={t("cwdNewName")}
-									onChange={(e) => setNewName(e.target.value)}
-									onKeyDown={(e) => {
-										if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-											e.preventDefault();
-											createFolder();
-										} else if (e.key === "Escape") {
-											e.stopPropagation();
-											setShowNew(false);
-											setNewName("");
-										}
-									}}
-								/>
-								<button type="button" className="cwd-choose-btn primary" onClick={createFolder}>
-									{t("cwdCreate")}
-								</button>
-								<button
-									type="button"
-									className="cwd-choose-btn"
-									onClick={() => {
+				</div>
+				<div className="cwd-picker-foot">
+					{showNew ? (
+						<div className="cwd-newrow">
+							<input
+								ref={newInputRef}
+								value={newName}
+								autoFocus
+								spellCheck={false}
+								placeholder={t("cwdNewName")}
+								onChange={(e) => setNewName(e.target.value)}
+								onKeyDown={(e) => {
+									if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+										e.preventDefault();
+										createFolder();
+									} else if (e.key === "Escape") {
+										e.stopPropagation();
 										setShowNew(false);
 										setNewName("");
-									}}
-								>
-									{t("cwdCancel")}
-								</button>
-							</div>
-						) : (
-							<button type="button" className="cwd-newbtn" onClick={() => setShowNew(true)}>
-								＋ {t("cwdNewFolder")}
+									}
+								}}
+							/>
+							<button type="button" className="cwd-choose-btn primary" disabled={atMachineRoot} onClick={createFolder}>
+								{t("cwdCreate")}
 							</button>
-						)}
-					</div>
+							<button
+								type="button"
+								className="cwd-choose-btn"
+								onClick={() => {
+									setShowNew(false);
+									setNewName("");
+								}}
+							>
+								{t("cwdCancel")}
+							</button>
+						</div>
+					) : (
+						<button
+							type="button"
+							className="cwd-newbtn"
+							disabled={atMachineRoot}
+							onClick={() => {
+								if (!atMachineRoot) setShowNew(true);
+							}}
+						>
+							＋ {t("cwdNewFolder")}
+						</button>
+					)}
 				</div>
-			</>
-		) : (
-			<button
-				type="button"
-				className="status-item status-cwd"
-				title={t("cwdTip", { path: state.cwd })}
-				onClick={startEdit}
-			>
-				📁 {state.cwd}
-			</button>
-		),
-	};
+			</div>
+		</>
+	);
+}
 
-	/**
-	 * 按 slot 顺序落成要画的一串：宿主条目查节点工厂，插件条目画按钮。
-	 *
-	 * `bottombarItems` 没给（未接线 / 单测）时**回退到内置默认顺序**：没拿到 slot 数据就把整个
-	 * 底栏清空是最糟的降级（与 TopBar 的 hostOn 同口径）。
-	 */
-	const entries: {
-		id: string;
-		entry: UiSlotEntry | null;
-		fallbackAlign: "start" | "end";
-		fallbackHidden: boolean;
-	}[] = bottombarItems
-		? bottombarItems.map((e) => ({ id: e.id, entry: e, fallbackAlign: "start" as const, fallbackHidden: false }))
-		: FALLBACK_BOTTOMBAR.map(({ id, align, hidden }) => ({
-				id,
-				entry: null,
-				fallbackAlign: align,
-				fallbackHidden: !!hidden,
-			}));
+/**
+ * Compact status bar: connection, context usage, cost, session, queue, and the
+ * workspace path — click the path to open a directory picker (browse into
+ * folders, go up, create folders, or pick one as the working directory).
+ */
+export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) {
+	const t = useT();
+	const state = chat.state;
+	if (!state) return null;
+	const s = state.stats;
+	const usage = s.task;
+	const connClass = chat.ready ? "ok" : chat.status === "closed" ? "error" : "busy";
+
 	const leftItems: { key: string; node: ReactNode }[] = [];
 	const centerItems: { key: string; node: ReactNode }[] = [];
 	const rightItems: { key: string; node: ReactNode }[] = [];
-	for (const { id, entry, fallbackAlign, fallbackHidden } of entries) {
+	let showTaskUsage = false;
+
+	for (const entry of bottombarItems) {
+		const id = entry.id;
 		// host:conn 的默认隐藏只针对「正常连接」：异常时照常提示；用户明确勾回时正常也显示。
 		const connAbnormal = id === "host:conn" && connClass !== "ok";
-		const connUserShown = id === "host:conn" && !!entry?.userOverrides.includes("hidden");
-		if ((entry?.hidden || fallbackHidden) && !connAbnormal && !connUserShown) continue;
+		const connUserShown = id === "host:conn" && entry.userOverrides.includes("hidden");
+		if (entry.hidden && !connAbnormal && !connUserShown) continue;
+
 		let node: ReactNode = null;
 		if (id.startsWith("host:")) {
-			node = hostNodes[id];
-			// 连接正常时默认隐藏；用户在布局设置里明确勾回则照常显示绿点。
-			if (!node && id === "host:conn" && connUserShown) {
-				node = (
-					<span className="status-item status-conn ok">
-						<span className="status-dot ok" />
-					</span>
-				);
+			switch (id) {
+				case "host:conn":
+					if (connClass === "ok") {
+						if (!connUserShown) break;
+						node = (
+							<span className="status-item status-conn ok">
+								<span className="status-dot ok" />
+							</span>
+						);
+					} else {
+						node = (
+							<span
+								className={`status-item status-conn ${connClass}`}
+								title={chat.status === "closed" ? t("netDisconnected") : t("connecting")}
+							>
+								<span className={`status-dot ${connClass}`} />
+							</span>
+						);
+					}
+					break;
+				case "host:ctx": {
+					const context = s.contextUsage;
+					const contextPercent = context.percent;
+					const ctxText = `${contextPercent === null ? "?" : `${contextPercent.toFixed(1)}%`}/${formatTokens(context.contextWindow)}`;
+					const ctxClass =
+						contextPercent === null ? "" : contextPercent > 90 ? "warn" : contextPercent > 70 ? "mid" : "ok";
+					node = <span className={`status-item status-ctx ${ctxClass}`}>{ctxText}</span>;
+					break;
+				}
+				case "host:cost":
+					node = <span className="status-item">${formatCost(s.cost)}</span>;
+					break;
+				case "host:cache": {
+					const cache = cacheMetrics(s.tokens);
+					const parts = [
+						s.tokens.input > 0 ? `↑${formatTokens(s.tokens.input)}` : null,
+						s.tokens.output > 0 ? `↓${formatTokens(s.tokens.output)}` : null,
+						cache.read > 0 ? `R${formatTokens(cache.read)}` : null,
+						cache.write > 0 ? `W${formatTokens(cache.write)}` : null,
+					].filter((part): part is string => part !== null);
+					const hasCacheActivity = cache.read > 0 || cache.write > 0;
+					if (parts.length === 0 && !hasCacheActivity) break;
+					const hitPct = cache.hitRate * 100;
+					const hitClass =
+						cache.totalInput === 0 ? "" : cache.hitRate >= 0.7 ? "ok" : cache.hitRate >= 0.4 ? "mid" : "warn";
+					const hitText = cache.totalInput > 0 ? `${hitPct.toFixed(1)}%` : "—";
+					node = (
+						<button
+							type="button"
+							disabled={!usage?.calls}
+							className="status-item status-token-stats"
+							popoverTarget="task-usage"
+							title={usage?.calls ? t("tokenTask") : undefined}
+						>
+							{parts.map((part) => (
+								<span key={part}>{part}</span>
+							))}
+							{hasCacheActivity && <b className={`cache-pct ${hitClass}`}>CH{hitText}</b>}
+						</button>
+					);
+					showTaskUsage = true;
+					break;
+				}
+				case "host:msg-count":
+					node = (
+						<span className="status-item">
+							{t("messages")} {s.totalMessages}
+						</span>
+					);
+					break;
+				case "host:plugin-status":
+					if (chat.statuses.length > 0) {
+						node = <span className="status-item ext-status">{chat.statuses.map((st) => st.text).join(" · ")}</span>;
+					}
+					break;
+				case "host:working":
+					if (state.isStreaming) {
+						const queueTotal = state.queue.steering.length + state.queue.followUp.length;
+						node = <FooterWorking queueTotal={queueTotal} />;
+					}
+					break;
+				case "host:cwd":
+					node = <FooterCwd cwd={state.cwd} pathCompletions={chat.pathCompletions} />;
+					break;
+				default:
+					break;
 			}
-		} else if (entry) {
+		} else {
 			// kind="select"：底栏空间小，只画下拉本身（title=hint||label）。
 			if (entry.kind === "select" && entry.options?.length) {
 				node = (
@@ -490,9 +480,8 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 			}
 		}
 		if (!node) continue;
-		// 分区走数据不走 id：正常链路看 entry.align（manifest/arrange/用户偏好都能改），
-		// 降级链路（entry 为空）看 FALLBACK 表里的静态 align。
-		const zone = entry?.align ?? fallbackAlign;
+		// 分区走数据不走 id：entry.align 支持 manifest/arrange/用户偏好覆盖。
+		const zone = entry.align;
 		if (zone === "end") {
 			rightItems.push({ key: id, node });
 		} else if (zone === "center") {
@@ -516,7 +505,7 @@ export function FooterBar({ chat, bottombarItems, onUiAction }: FooterBarProps) 
 
 	return (
 		<footer className="statusbar">
-			{usage && usage.calls > 0 && (
+			{showTaskUsage && usage && usage.calls > 0 && (
 				<section key={state.conversationId} popover="auto" id="task-usage" aria-label={t("tokenTask")}>
 					<TaskUsageDetails usage={usage} />
 				</section>

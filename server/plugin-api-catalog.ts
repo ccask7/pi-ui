@@ -146,6 +146,12 @@ export const HOST_METHODS: ReadonlyArray<CatalogHostMethod> = [
 		example: `await host.chatWait({ conversationId })`,
 	},
 	{
+		name: "collaboration",
+		needs: "collaboration",
+		summary: "受限会话协作 API（list/create/dispatch/steer/status/result/wait/stop）：仅能操作调用方主会话的直属成员",
+		example: `await host.collaboration.list(binding, toolCallId)`,
+	},
+	{
 		name: "llm.complete",
 		needs: "llm",
 		summary: "孤立无工具一次性补全（花用户模型额度）",

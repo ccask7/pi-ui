@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
-const bundled = ["memory"];
+const bundled = ["memory", "session-collab"];
 const skip = new Set(["test", "eval", "data", "node_modules"]);
 
 const outRoot = join(root, "dist", "plugins");

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { FiArchive, FiRotateCcw, FiTrash2 } from "react-icons/fi";
 import type { SessionSummary } from "../types";
 import { useT } from "../i18n";
@@ -7,19 +7,62 @@ import { ConfirmDialog } from "./ConfirmDialog";
 
 interface ArchivedHistoryModalProps {
 	sessions: SessionSummary[];
+	loading?: boolean;
 	onClose: () => void;
 	onOpen: (path: string) => void;
 	onRestore: (path: string) => void;
 	onDelete: (path: string) => void;
 }
 
-export function ArchivedHistoryModal({ sessions, onClose, onOpen, onRestore, onDelete }: ArchivedHistoryModalProps) {
+export function ArchivedHistoryModal({
+	sessions,
+	loading = false,
+	onClose,
+	onOpen,
+	onRestore,
+	onDelete,
+}: ArchivedHistoryModalProps) {
 	const t = useT();
 	const [deleting, setDeleting] = useState<SessionSummary | null>(null);
+	const [pendingRestore, setPendingRestore] = useState<Set<string>>(() => new Set());
+	const pendingRestoreRef = useRef<Set<string>>(new Set());
+	const pendingRestoreTimersRef = useRef<Map<string, number>>(new Map());
+	const clearPendingRestore = (path: string) => {
+		pendingRestoreRef.current.delete(path);
+		const timer = pendingRestoreTimersRef.current.get(path);
+		if (timer !== undefined) {
+			window.clearTimeout(timer);
+			pendingRestoreTimersRef.current.delete(path);
+		}
+		setPendingRestore((prev) => {
+			if (!prev.has(path)) return prev;
+			const next = new Set(prev);
+			next.delete(path);
+			return next;
+		});
+	};
+	const restoreSession = (path: string) => {
+		if (pendingRestoreRef.current.has(path)) return;
+		pendingRestoreRef.current.add(path);
+		setPendingRestore((prev) => new Set(prev).add(path));
+		const timer = window.setTimeout(() => clearPendingRestore(path), 2000);
+		pendingRestoreTimersRef.current.set(path, timer);
+		onRestore(path);
+	};
+	useEffect(
+		() => () => {
+			for (const timer of pendingRestoreTimersRef.current.values()) window.clearTimeout(timer);
+			pendingRestoreTimersRef.current.clear();
+			pendingRestoreRef.current.clear();
+		},
+		[],
+	);
 	return (
 		<>
 			<Modal title={t("archivedHistory")} icon={<FiArchive />} onClose={onClose} className="archived-history-modal">
-				{sessions.length === 0 ? (
+				{loading && sessions.length === 0 ? (
+					<div className="panel-empty">{t("loading")}</div>
+				) : sessions.length === 0 ? (
 					<div className="panel-empty">{t("noArchivedSessions")}</div>
 				) : (
 					<div className="archived-history-list">
@@ -35,7 +78,9 @@ export function ArchivedHistoryModal({ sessions, onClose, onOpen, onRestore, onD
 										type="button"
 										className="btn"
 										title={t("unarchiveSession")}
-										onClick={() => onRestore(session.path)}
+										aria-busy={pendingRestore.has(session.path) || undefined}
+										disabled={pendingRestore.has(session.path)}
+										onClick={() => restoreSession(session.path)}
 									>
 										<FiRotateCcw /> {t("unarchiveSession")}
 									</button>

@@ -13,6 +13,13 @@ files:
   - web/dist
   - themes
   - package.json
+  # 以下三条为桌面体积精简规则（只适用于 Windows x64 打包，见 scripts/desktop-package.mjs）：
+  # 1) 只保留目标平台 esbuild 二进制（其它平台/架构由 electron-builder 整棵复制会浪费约 78 MiB）
+  - "!**/node_modules/@esbuild/!(win32-x64)/**/*"
+  # 2) 图标库运行时只按需引用，不需要整包 100+ MB 的源码/类型/全部图标
+  - "!**/node_modules/react-icons/**/*"
+  # 3) 依赖的 source map 不参与运行
+  - "!**/node_modules/**/*.map"
 # 仓库 package.json 的 main 是 CLI（bin/ccui.mjs，桌面包不带它，也不该拿它当入口）：
 # 不改这一行 electron-builder 会以它做 sanity check → 直接报 entry file does not exist。
 extraMetadata:

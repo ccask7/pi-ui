@@ -111,14 +111,14 @@ export interface SubagentToolHost {
 		parentId?: string,
 		persist?: boolean,
 	): Promise<string>;
-	/** 取单个子代理快照（按 convId）。 */
-	getSubagent(convId: string): SubagentSnapshot | undefined;
+	/** 取单个子代理快照（按 convId）。ownerId = 调用方会话（协作归属校验用）。 */
+	getSubagent(convId: string, ownerId?: string): SubagentSnapshot | undefined;
 	/** 列出现有的子代理与派生的受控对话（按创建顺序）。scope: all（默认）/ subagent / persistent。 */
-	listSubagents(scope?: "all" | "subagent" | "persistent"): SubagentSnapshot[];
+	listSubagents(scope?: "all" | "subagent" | "persistent", ownerId?: string): SubagentSnapshot[];
 	/** 向运行中的子代理注入消息（未在运行的内容直接排队为下一次回合）。 */
-	steerSubagent(convId: string, message: string): Promise<void>;
+	steerSubagent(convId: string, message: string, ownerId?: string): Promise<void>;
 	/** 中止运行中的子代理。 */
-	stopSubagent(convId: string): Promise<void>;
+	stopSubagent(convId: string, ownerId?: string): Promise<void>;
 	/** 列出可供 AI 选择的子代理模板（名 + 简介 + 模型 + 思考强度）。只含 enabled 的（停用的对 AI 不可见）。 */
 	listTemplates(): {
 		name: string;
@@ -132,7 +132,7 @@ export interface SubagentToolHost {
 	/** 检查某个模板名是否可用于派生子代理（存在且 enabled）。 */
 	isTemplateUsable(name: string): boolean;
 	/** 将任务产物或指令从一个子代理直接交接给另一个同行子代理（对等协作路由）。 */
-	handoffSubagent(fromRunId: string, toRunId: string, payload: string): Promise<void>;
+	handoffSubagent(fromRunId: string, toRunId: string, payload: string, ownerId?: string): Promise<void>;
 	/** 可选语言（主会话按客户端 locale 提供 getLang；缺省英文）。 */
 	lang?: () => ServerLang;
 }
@@ -157,7 +157,16 @@ export function withSubagentOwner(host: SubagentToolHost, ownerId: string): Suba
 		...host,
 		spawnSubagent: (prompt, type, cwd, templateName, model, _parentId, persist) =>
 			host.spawnSubagent(prompt, type, cwd, templateName, model, ownerId, persist),
-		handoffSubagent: (fromRunId, toRunId, payload) => host.handoffSubagent(fromRunId || ownerId, toRunId, payload),
+		// Every read/control operation is scoped to the owning conversation so old
+		// subagent tools can never reach another parent's collaboration members.
+		getSubagent: (convId) => host.getSubagent(convId, ownerId),
+		listSubagents: (scope) => host.listSubagents(scope, ownerId),
+		steerSubagent: (convId, message) => host.steerSubagent(convId, message, ownerId),
+		stopSubagent: (convId) => host.stopSubagent(convId, ownerId),
+		handoffSubagent: (fromRunId, toRunId, payload) =>
+			host.handoffSubagent.length >= 4
+				? host.handoffSubagent(fromRunId || ownerId, toRunId, payload, ownerId)
+				: host.handoffSubagent(fromRunId || ownerId, toRunId, payload),
 	};
 }
 

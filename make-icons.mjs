@@ -89,12 +89,7 @@ const result = await page.evaluate(
 				const i = at(x, y);
 				const j = at(x - 1, y);
 				total++;
-				if (
-					(sd[i] >> 4) === (sd[j] >> 4) &&
-					(sd[i + 1] >> 4) === (sd[j + 1] >> 4) &&
-					(sd[i + 2] >> 4) === (sd[j + 2] >> 4)
-				)
-					same++;
+				if (sd[i] >> 4 === sd[j] >> 4 && sd[i + 1] >> 4 === sd[j + 1] >> 4 && sd[i + 2] >> 4 === sd[j + 2] >> 4) same++;
 			}
 		}
 		const blockiness = same / total;
@@ -109,7 +104,11 @@ const result = await page.evaluate(
 			borderSamples.push(at(1, y), at(W - 2, y));
 		}
 		const avg = [0, 1, 2].map((c) => borderSamples.reduce((s, i) => s + sd[i + c], 0) / borderSamples.length);
-		const dev = borderSamples.reduce((s, i) => s + Math.abs(sd[i] - avg[0]) + Math.abs(sd[i + 1] - avg[1]) + Math.abs(sd[i + 2] - avg[2]), 0) / borderSamples.length;
+		const dev =
+			borderSamples.reduce(
+				(s, i) => s + Math.abs(sd[i] - avg[0]) + Math.abs(sd[i + 1] - avg[1]) + Math.abs(sd[i + 2] - avg[2]),
+				0,
+			) / borderSamples.length;
 		const flatBg = dev < 12;
 
 		// ---- 3. 画布准备 ----
@@ -126,7 +125,13 @@ const result = await page.evaluate(
 					for (let bx = 0; bx + g <= W; bx += g) {
 						const ci = at(bx + (g >> 1), by + (g >> 1));
 						let acc = 0;
-						for (const [ox, oy] of [[0, 0], [g - 1, 0], [0, g - 1], [g - 1, g - 1], [g >> 1, g >> 1]]) {
+						for (const [ox, oy] of [
+							[0, 0],
+							[g - 1, 0],
+							[0, g - 1],
+							[g - 1, g - 1],
+							[g >> 1, g >> 1],
+						]) {
 							const i = at(bx + ox, by + oy);
 							acc += Math.abs(sd[i] - sd[ci]) + Math.abs(sd[i + 1] - sd[ci + 1]) + Math.abs(sd[i + 2] - sd[ci + 2]);
 						}
@@ -194,11 +199,7 @@ const result = await page.evaluate(
 				if (seen[p]) continue;
 				seen[p] = 1;
 				const i = p * 4;
-				if (
-					Math.abs(sd[i] - avg[0]) > tol ||
-					Math.abs(sd[i + 1] - avg[1]) > tol ||
-					Math.abs(sd[i + 2] - avg[2]) > tol
-				)
+				if (Math.abs(sd[i] - avg[0]) > tol || Math.abs(sd[i + 1] - avg[1]) > tol || Math.abs(sd[i + 2] - avg[2]) > tol)
 					continue;
 				alpha[p] = 0;
 				if (x > 0) stack.push(x - 1, y);

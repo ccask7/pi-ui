@@ -3,10 +3,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { act, createElement } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { FooterBar } from "../../web/src/components/FooterBar.js";
-import { LanguageProvider } from "../../web/src/i18n.js";
+import { LanguageProvider, zh } from "../../web/src/i18n.js";
 import type { ChatState } from "../../web/src/use-chat.js";
 import { resetAppGlobals, setAppGlobals } from "../../web/src/app-globals.js";
-import { buildUiSlots } from "../../web/src/ui-slots.js";
+import { buildUiSlots, type UiSlotEntry } from "../../web/src/ui-slots.js";
+import type { UiPluginInfo } from "../../server/protocol.js";
 
 let root: Root | null = null;
 
@@ -55,19 +56,29 @@ function stubZhStorage() {
 	localStorage.setItem("ccui:lang", "zh");
 }
 
-/** 用户在「界面布局」里把用量统计勾回底栏（传统底栏显示）。 */
-function classicItems(shown: string[] = ["host:ctx", "host:cost", "host:cache"]) {
-	const slots = buildUiSlots([], { locale: "zh", t: (key) => key, layout: { shown } });
-	return slots["bottombar"];
+const zhT = (key: string) => (zh as Record<string, string>)[key] ?? key;
+
+/** 与 App 相同：从 buildUiSlots 取 bottombar 配置，而不是测试自行复制按钮表。 */
+function defaultItems(layout?: Parameters<typeof buildUiSlots>[1]["layout"]): UiSlotEntry[] {
+	return buildUiSlots([], { locale: "zh", t: zhT, layout })["bottombar"];
 }
 
-function mountFooter(chat: ChatState, bottombarItems?: ReturnType<typeof classicItems>) {
+/** 用户在「界面布局」里把用量统计勾回底栏（传统底栏显示）。 */
+function classicItems(shown: string[] = ["host:ctx", "host:cost", "host:cache"]): UiSlotEntry[] {
+	return defaultItems({ shown });
+}
+
+function mountFooter(
+	chat: ChatState,
+	bottombarItems: UiSlotEntry[] = defaultItems(),
+	onUiAction?: (item: UiSlotEntry, value?: string) => void,
+) {
 	stubZhStorage();
 	const container = document.createElement("div");
 	document.body.appendChild(container);
 	root = createRoot(container);
 	act(() => {
-		root!.render(createElement(LanguageProvider, null, createElement(FooterBar, { chat, bottombarItems })));
+		root!.render(createElement(LanguageProvider, null, createElement(FooterBar, { chat, bottombarItems, onUiAction })));
 	});
 	return { container };
 }
@@ -255,5 +266,106 @@ describe("FooterBar 连接状态", () => {
 		});
 		const { container } = mountFooter(chat);
 		expect(container.querySelector(".statusbar")).toBeNull();
+	});
+
+	it("手动启用 host:msg-count 时显示消息数（生产配置有、旧回退表没有）", () => {
+		setAppGlobals({ ready: true, status: "open" });
+		const chat = makeChatState({
+			state: {
+				stats: {
+					tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+					contextUsage: { tokens: 0, contextWindow: 8000, percent: 0, estimated: false },
+					cost: 0,
+					totalMessages: 8,
+				},
+				queue: { steering: [], followUp: [] },
+			} as unknown as ChatState["state"],
+		});
+		const { container } = mountFooter(chat, defaultItems({ shown: ["host:msg-count"] }));
+		expect(container.querySelector(".statusbar")?.textContent).toContain("消息 8");
+		expect(container.querySelector(".status-ctx")).toBeNull();
+		expect(container.querySelector(".status-cwd")).toBeNull();
+	});
+
+	it("隐藏用量条时不会构造隐藏的用量详情弹层", () => {
+		setAppGlobals({ ready: true, status: "open" });
+		const chat = makeChatState({ statuses: [{ id: "p1", text: "插件运行中" }] as never });
+		chat.state!.stats.task = {
+			calls: 1,
+			retries: 0,
+			input: 1,
+			output: 1,
+			cacheRead: 0,
+			cacheWrite: 0,
+			cost: 0,
+			promptChars: 10,
+			schemaChars: 10,
+			savedChars: 0,
+			toolChars: {},
+			paused: false,
+		};
+		const { container } = mountFooter(chat);
+		expect(container.querySelector(".statusbar")).toBeTruthy();
+		expect(container.querySelector(".status-token-stats")).toBeNull();
+		expect(container.querySelector("#task-usage")).toBeNull();
+	});
+
+	it("插件状态清空后底栏收起", () => {
+		setAppGlobals({ ready: true, status: "open" });
+		const { container } = mountFooter(makeChatState({ statuses: [{ id: "p1", text: "插件运行中" }] as never }));
+		expect(container.querySelector(".statusbar")).toBeTruthy();
+		act(() => root!.unmount());
+		root = null;
+		container.remove();
+		const next = mountFooter(makeChatState({ statuses: [] })).container;
+		expect(next.querySelector(".statusbar")).toBeNull();
+	});
+
+	it("插件 action/select 保持 align 分区与顺序，点击/切换各回调一次", () => {
+		setAppGlobals({ ready: true, status: "open" });
+		const plugin = {
+			id: "p",
+			name: "P",
+			hasClient: true,
+			ui: {
+				items: [
+					{ id: "act-start", slot: "bottombar", label: "左动作", align: "start", order: 1 },
+					{
+						id: "sel-center",
+						slot: "bottombar",
+						label: "中下拉",
+						kind: "select",
+						align: "center",
+						order: 2,
+						options: [
+							{ value: "a", label: "A" },
+							{ value: "b", label: "B" },
+						],
+					},
+					{ id: "act-end", slot: "bottombar", label: "右动作", align: "end", order: 3 },
+				],
+				arrange: [],
+			},
+		} as unknown as UiPluginInfo;
+		const items = buildUiSlots([plugin], { locale: "zh", t: zhT })["bottombar"];
+		const onUiAction = vi.fn();
+		const { container } = mountFooter(makeChatState(), items, onUiAction);
+		const left = container.querySelector<HTMLButtonElement>(".statusbar-left .status-action")!;
+		const center = container.querySelector<HTMLSelectElement>(".statusbar-center .status-select")!;
+		const right = container.querySelector<HTMLButtonElement>(".statusbar-right .status-action")!;
+		expect(left.textContent).toContain("左动作");
+		expect(center.getAttribute("aria-label")).toBe("中下拉");
+		expect(right.textContent).toContain("右动作");
+		act(() => left.click());
+		act(() => {
+			center.value = "b";
+			center.dispatchEvent(new Event("change", { bubbles: true }));
+		});
+		act(() => right.click());
+		expect(onUiAction.mock.calls.map(([entry, value]) => [entry.id, value])).toEqual([
+			["p:act-start", undefined],
+			["p:sel-center", "b"],
+			["p:act-end", undefined],
+		]);
 	});
 });

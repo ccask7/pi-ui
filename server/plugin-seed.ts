@@ -17,7 +17,7 @@ import { dirname, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** 随包发行、每次启动同步到数据目录的插件 id。 */
-export const BUNDLED_PLUGIN_IDS = ["memory"] as const;
+export const BUNDLED_PLUGIN_IDS = ["memory", "session-collab"] as const;
 
 /** 同步时不要带过去的东西：测试、评测脚本、插件自己的数据目录。 */
 const SKIP_DIRS = new Set(["test", "eval", "data", "node_modules"]);

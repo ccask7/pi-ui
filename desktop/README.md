@@ -120,6 +120,41 @@ ELECTRON_BUILDER_BINARIES_MIRROR="https://npmmirror.com/mirrors/electron-builder
   在 `ELECTRON_RUN_AS_NODE` 下能直接 `require`，不需要按 Electron ABI 重编
   （否则打包强依赖本机 Visual Studio）。
 
+## 构建、打包与基准测试（拆分入口）
+
+`npm run desktop:dist` 保留为总入口，内部拆成两步；两者可单独执行：
+
+```bash
+npm run desktop:build    # npm run build + build:desktop，写入 dist/desktop-build-manifest.json
+npm run desktop:package  # 只打包已构建内容：固定 --win nsis --x64 --publish never
+npm run desktop:dist     # desktop:build + desktop:package
+npm run desktop:inspect -- release/win-unpacked --version 0.0.20 --group D --runtime-check
+npm run desktop:bench -- --groups A,B,C,D,E --run-id screen-1 --quiet
+```
+
+- `desktop:package` 前会校验构建元数据（版本、完整提交、包版本/锁文件摘要、Node/npm/Electron/electron-builder 版本、构建输入摘要）以及必要产物；缺失、版本不符或源码/配置在构建后发生变化都会拒绝复用，需重新 `desktop:build`。
+- 打包日志逐行带单调时钟时间戳（运行时准备 / 文件收集与归档 / 安装包 / blockmap 阶段边界），并对 token、证书口令、带凭据 URL 脱敏。
+- 正式配置 `desktop/electron-builder.yml` 已启用三条体积过滤：只保留 `@esbuild/win32-x64`、排除 `react-icons`、排除 `node_modules` 下的 `.map`。规则只允许 Windows x64，脚本在其它平台/架构直接拒绝。
+- `desktop:bench` 复用同一份构建输出，串行运行 A（原配置）/ B（+esbuild 平台过滤）/ C（+react-icons）/ D（+source map，当前默认）/ E（D + `nsis.differentialPackage: false`）。每组写入 `release/bench/<run-id>/<group>/`（含 `package.log`、`metrics.json`），不覆盖正式 `release/` 产物，也不覆盖已有基准目录；汇总写入 `release/bench/<run-id>/summary.json`。运行前请先 `npm run desktop:build`，首次下载 Electron/NSIS 依赖仍按上面的镜像环境变量处理。
+- 过滤/验收单测在 `tests/unit/desktop-package.test.ts`，基准结果见 `docs/desktop-package-benchmark.md`。
+
+## 分阶段发布（可恢复）
+
+发布不挂在 `desktop:dist` 上，需显式分阶段执行：
+
+```bash
+npm run release:desktop -- plan
+npm run release:desktop -- prepare [--notes-file release-notes.md]
+npm run release:desktop -- draft --manifest "<prepare 输出的清单绝对路径>"
+npm run release:desktop -- upload --manifest "<清单绝对路径>"
+npm run release:desktop -- publish --manifest "<清单绝对路径>"
+```
+
+- `prepare` 要求工作区干净且在命名分支上；依次运行 format:check / lint / check:protocol / i18n:diff / typecheck / desktop:build / build:extension / test / test:plugins / test:smoke，再打包一次；清单与安装包、发布说明写入 `release/runs/<version>/<完整提交 SHA>/`，验收结果绑定到安装包 SHA-256。已有清单摘要匹配时直接复用。
+- 远端固定仓库 `ccask7/pi-ui`，tag 为 `v<version>`，资产为 `pi-ccui-<version>-setup.exe`。`draft` 校验 origin、创建或复用 tag（远端/本地 tag 指向不同提交立即停止，禁止强推/移动），推送分支和 tag，创建或复用草稿；创建响应丢失时会回查草稿列表，查询失败不当作不存在。
+- `upload` 先核对远端 tag、草稿与同名资产：资产完整且摘要一致直接跳过上传；缺少 digest 时下载到临时目录计算 SHA-256；网络异常回查草稿，确认资产缺失才按 5/15/45 秒退避，最多额外 3 次；同名资产不完整/starter/摘要不符立即停止，不覆盖、不删除远端文件，不使用 `--clobber`。
+- `publish` 再次核对提交、说明、资产名称/大小/摘要，执行 `gh release edit --draft=false`；响应丢失回查同一 Release ID，已公开且资产一致则成功；随后回读 `releases/latest`，按客户端更新解析规则校验稳定版 tag、资产名与下载地址。所有远端操作都需显式传 `--manifest`，避免误选其它版本或测试包。
+
 ## 产物与签名
 
 `npm run desktop:dist` 产出 `release/pi-ccui-<version>-setup.exe`（NSIS 安装包，

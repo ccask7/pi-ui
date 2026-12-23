@@ -1,0 +1,24 @@
+{
+	"id": "session-collab",
+	"name": "会话协作",
+	"nameEn": "Session Collaboration",
+	"version": "0.1.0",
+	"icon": "🤝",
+	"description": "把同一项目中的普通会话组成一层协作关系：主会话可向直属成员派发任务、跟进、停止并取回该次任务的结论，成员仍可单独聊天。关系与任务由宿主持久化，关闭标签或重启后保留。",
+	"descriptionEn": "Group ordinary conversations of the same project into a one-level collaboration: a parent session can dispatch tasks to direct members, follow up, stop them and fetch each task's own result, while members keep working as normal chats. Relations and tasks are persisted by the host across tab closes and restarts.",
+	"apiVersion": 2,
+	"view": false,
+	"permissions": ["tools", "collaboration"],
+	"settings": [
+		{
+			"key": "enableDispatch",
+			"type": "boolean",
+			"label": "允许 AI 派发协作任务",
+			"labelEn": "Allow AI to dispatch collaboration tasks",
+			"default": false,
+			"hint": "关闭时不向前台会话注入任何协作工具或提示词；用户仍可在左栏手动新建、添加、派发与解除成员。开启后主会话中的模型可使用 collab_* 工具向直属成员派发任务（会使用目标模型并可能产生费用）。",
+			"hintEn": "When off, no collaboration tools or prompts are injected into conversations; users can still create/attach/dispatch/detach members manually from the left panel. When on, models in a parent session can use the collab_* tools to dispatch tasks to direct members (uses the target model and may cost tokens)."
+		}
+	],
+	"iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2\"/><circle cx=\"9\" cy=\"7\" r=\"4\"/><path d=\"M22 21v-2a4 4 0 0 0-3-3.87\"/><path d=\"M16 3.13a4 4 0 0 1 0 7.75\"/></svg>"
+}

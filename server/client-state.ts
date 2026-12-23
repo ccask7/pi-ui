@@ -422,6 +422,61 @@ export interface MarkerSettings {
 	disabledMarkers: string[];
 }
 
+export interface ProjectOrderEntry {
+	path: string;
+	lastUsed: number;
+}
+
+/**
+ * 计算拖拽重排后的完整持久化项目列表（上限 30）：
+ * - requested 为前端展示并拖动后的项目路径顺序，必须全部是已知项目、无空项/重复项、且不包含已删除墓碑；
+ * - 未出现在 requested 中的已保存项目（通常是未展示的第 21–30 个项目）保持原有相对顺序追加；
+ * - 从历史会话自动发现、尚未写入持久化列表的项目可被纳入（沿用 known 中的 lastUsed），
+ *   已有项目保留原 lastUsed，不修改任何时间戳；
+ * - 无效输入返回 null（由调用方提示并回推原排列）。
+ */
+export function applyProjectReorder(
+	requested: readonly string[],
+	saved: readonly ProjectOrderEntry[],
+	discovered: readonly ProjectOrderEntry[],
+	removed: ReadonlySet<string> = new Set(),
+): ProjectOrderEntry[] | null {
+	if (!Array.isArray(requested) || requested.length > 200) return null;
+	const requestedSet = new Set<string>();
+	for (const path of requested) {
+		if (typeof path !== "string" || path.length === 0 || path.length > 4096 || path.trim().length === 0) return null;
+		if (requestedSet.has(path) || removed.has(path)) return null;
+		requestedSet.add(path);
+	}
+	const savedMap = new Map<string, number>();
+	const known = new Map<string, number>();
+	for (const p of saved) {
+		if (!p || typeof p.path !== "string" || !p.path) continue;
+		if (!savedMap.has(p.path)) savedMap.set(p.path, p.lastUsed);
+		if (!removed.has(p.path)) known.set(p.path, p.lastUsed);
+	}
+	for (const p of discovered) {
+		if (!p || typeof p.path !== "string" || !p.path || removed.has(p.path)) continue;
+		if (!known.has(p.path)) known.set(p.path, p.lastUsed);
+	}
+	for (const path of requested) {
+		if (!known.has(path)) return null;
+	}
+	const out: ProjectOrderEntry[] = [];
+	const seen = new Set<string>();
+	for (const path of requested) {
+		const lastUsed = savedMap.get(path) ?? known.get(path) ?? 0;
+		out.push({ path, lastUsed: Number.isFinite(lastUsed) ? lastUsed : 0 });
+		seen.add(path);
+	}
+	for (const p of saved) {
+		if (!p || typeof p.path !== "string" || !p.path || seen.has(p.path)) continue;
+		seen.add(p.path);
+		out.push({ path: p.path, lastUsed: Number.isFinite(p.lastUsed) ? p.lastUsed : 0 });
+	}
+	return out.slice(0, 30);
+}
+
 export interface ClientState {
 	/** Absolute path of the workspace this client last used. */
 	lastCwd?: string;
@@ -582,6 +637,20 @@ export class ClientStateStore {
 			}
 		}
 		this.save();
+	}
+
+	/** 保存拖拽重排后的完整项目数组（保留传入的 lastUsed、上限 30、不动 lastCwd/墓碑；
+	 *  落盘失败回滚内存并返回 false）。 */
+	saveProjectOrder(clientId: string, projects: readonly ProjectOrderEntry[]): boolean {
+		const all = this.load();
+		const state = (all[clientId] ??= { projects: [] });
+		const previous = state.projects;
+		state.projects = projects.slice(0, 30).map((p) => ({ path: p.path, lastUsed: p.lastUsed }));
+		if (!this.save()) {
+			state.projects = previous;
+			return false;
+		}
+		return true;
 	}
 
 	/** Tombstoned projects (explicitly removed by the user) for filtering the

@@ -60,6 +60,9 @@ import { SchedulerStore } from "./scheduler-tasks.js";
 import { initHttpProxy } from "./http-proxy.js";
 import { globalLspPool } from "./lsp-tool.js";
 import { buildPiWebTokenCookie, decodeCookieToken, isTlsRequest } from "./auth-cookie.js";
+import type { CollabCommand } from "./protocol.js";
+import { toAckPayload, type CollabActor, type CollabResult } from "./collaboration/service.js";
+import type { PluginToolBinding } from "./plugins.js";
 import type {
 	BgServer,
 	ClientMessage,
@@ -914,6 +917,8 @@ export interface TerminalManagerLike {
 
 export interface DispatchSession {
 	cwd: string;
+	/** pi 引擎：该工作区是否属于此客户端已知项目（会话协作按项目授权）。 */
+	isKnownProject?(cwd: string): boolean;
 	prompt(text: string, attachments?: PromptAttachment[], queue?: boolean): Promise<void>;
 	/** Remove one queued prompt (steer/followUp) — the ✕ on a pending bubble.
 	 *  `index` is the bubble position (identity); omitted = text fallback. */
@@ -948,6 +953,8 @@ export interface DispatchSession {
 	refreshProjectSessions?(path: string): Promise<void>;
 	pushProjects(): Promise<void>;
 	removeProject(path: string): Promise<void>;
+	/** 拖动排序后提交项目排列顺序（校验、持久化并回推 projects）。 */
+	reorderProjects(paths: string[]): Promise<void>;
 	deleteSession(path: string): Promise<void>;
 	archiveSession?(path: string, archived: boolean): Promise<void>;
 	pinSession?(path: string, pinned: boolean): Promise<void>;
@@ -1226,6 +1233,156 @@ syncBundledPlugins(DATA_DIR);
 // Optional UI plugins (<dataDir>/plugins/<id>/): scanned on every client
 // attach so freshly dropped plugins appear without a server restart.
 const pluginMgr = new PluginManager(DATA_DIR, CWD, BUNDLED_PLUGIN_IDS);
+/** Session collaboration service (host-authoritative; shared across all clients). */
+const collabService =
+	service instanceof AgentService
+		? service.initCollaboration({
+				dataDir: DATA_DIR,
+				isEnabled: () => !pluginMgr.disabledIds().includes("session-collab"),
+			})
+		: undefined;
+function broadcastCollabMessage(msg: ServerMessage): void {
+	let payload: string;
+	try {
+		payload = JSON.stringify(msg);
+	} catch {
+		return;
+	}
+	for (const client of wss.clients) {
+		if (client.readyState !== WebSocket.OPEN) continue;
+		try {
+			client.send(payload);
+		} catch {
+			/* dead socket cleaned up elsewhere */
+		}
+	}
+}
+if (collabService) {
+	collabService.onUpdate((ev) => {
+		broadcastCollabMessage({ type: "collab_update", ...ev });
+	});
+}
+
+function sendCollabAck(send: (msg: ServerMessage) => void, requestId: string, r: CollabResult): void {
+	send({
+		type: "collab_ack",
+		requestId,
+		ok: r.ok,
+		...(r.revision !== undefined ? { revision: r.revision } : {}),
+		...(r.errorCode ? { errorCode: r.errorCode } : {}),
+		...(r.error ? { error: r.error } : {}),
+		result: toAckPayload(r),
+	});
+}
+
+async function handleCollabCommand(
+	clientId: string,
+	send: (msg: ServerMessage) => void,
+	requestId: string,
+	command: CollabCommand,
+): Promise<void> {
+	const cs = service.get(clientId);
+	const collab = service instanceof AgentService ? service.collaboration : undefined;
+	if (!collab || !cs || typeof cs.isKnownProject !== "function") {
+		sendCollabAck(send, requestId, { ok: false, errorCode: "DISABLED", error: "会话协作不可用" });
+		return;
+	}
+	const actor: CollabActor = { kind: "user", clientId };
+	const ack = (r: CollabResult): void => sendCollabAck(send, requestId, r);
+	try {
+		if (command.kind === "snapshot") {
+			if (!cs.isKnownProject(command.projectCwd)) {
+				ack({ ok: false, errorCode: "FORBIDDEN", error: "未授权的项目" });
+				return;
+			}
+			const snap = collab.snapshot(command.projectCwd);
+			send({ type: "collab_snapshot", ...snap });
+			send({ type: "collab_ack", requestId, ok: true, revision: snap.revision });
+			return;
+		}
+		const want = "projectCwd" in command && typeof command.projectCwd === "string" ? command.projectCwd : "";
+		const cwd = want ? (cs.isKnownProject(want) ? want : "") : cs.cwd;
+		if (!cwd) {
+			ack({ ok: false, errorCode: "FORBIDDEN", error: "未授权的项目" });
+			return;
+		}
+		switch (command.kind) {
+			case "create": {
+				if (!String(command.instruction ?? "").trim()) {
+					ack({ ok: false, errorCode: "INVALID", error: "请填写首个任务内容" });
+					return;
+				}
+				const r = await collab.createMember({
+					cwd,
+					parentSessionId: command.parentSessionId,
+					name: command.name,
+					instruction: command.instruction ?? "",
+					title: command.name,
+					requestKey: `ui:${requestId}`,
+					actor,
+				});
+				ack(r);
+				return;
+			}
+			case "attach": {
+				const r = await collab.attach({
+					cwd,
+					parentSessionId: command.parentSessionId,
+					childSessionId: command.childSessionId,
+					...(command.expectedRevision !== undefined ? { expectedRevision: command.expectedRevision } : {}),
+					actor,
+				});
+				ack(r);
+				return;
+			}
+			case "detach": {
+				const r = await collab.detach({
+					cwd,
+					linkId: command.linkId,
+					...(command.expectedRevision !== undefined ? { expectedRevision: command.expectedRevision } : {}),
+					actor,
+				});
+				ack(r);
+				return;
+			}
+			case "dispatch": {
+				const r = await collab.dispatch({
+					cwd,
+					parentSessionId: command.parentSessionId,
+					childSessionId: command.childSessionId,
+					instruction: command.instruction,
+					...(command.title ? { title: command.title } : {}),
+					requestKey: `ui:${requestId}`,
+					actor,
+				});
+				ack(r);
+				return;
+			}
+			case "steer": {
+				const r = await collab.steer({ cwd, taskId: command.taskId, instruction: command.instruction, actor });
+				ack(r);
+				return;
+			}
+			case "stop": {
+				const r = await collab.stop({ cwd, taskId: command.taskId, actor });
+				ack(r);
+				return;
+			}
+			case "task": {
+				const r = await collab.taskDetail({ cwd, taskId: command.taskId, actor });
+				ack(r);
+				return;
+			}
+			case "result": {
+				const r = await collab.result({ cwd, taskId: command.taskId, actor });
+				ack(r);
+				return;
+			}
+		}
+	} catch (err) {
+		ack({ ok: false, errorCode: "STORAGE_ERROR", error: (err as Error).message });
+	}
+}
 // ---------------------------------------------------------------------------
 // 插件目录授权（issue #146）：插件要访问**工作区之外**的目录时，向所有在线客户端推一条
 // plugin_path_request，等第一个答复；同意则写进全局授权表（设置面板可撤销），超时=拒绝。
@@ -1587,6 +1744,104 @@ service.onRunEvent = (ev) => pluginMgr.emitRunEvent(ev);
 service.requestContextCollector = (snapshot) => pluginMgr.collectRequestContext(snapshot);
 pluginMgr.toolBindingProvider = (toolCallId) =>
 	service instanceof AgentService ? service.getToolBindingForPlugins(toolCallId) : null;
+/** Collaboration host API for the session-collab plugin: every call is scoped to
+ *  the calling runtime's binding (never a model-supplied parent id). */
+pluginMgr.collaborationProvider = (() => {
+	const ctxOf = (binding: PluginToolBinding | undefined, toolCallId?: string) => {
+		if (!collabService) return { fail: { ok: false, errorCode: "DISABLED", error: "会话协作不可用" } as CollabResult };
+		if (!binding || !binding.conversationId || !binding.sessionId || !binding.cwd) {
+			return { fail: { ok: false, errorCode: "FORBIDDEN", error: "缺少调用者身份" } as CollabResult };
+		}
+		if (binding.temporary) {
+			return { fail: { ok: false, errorCode: "FORBIDDEN", error: "临时会话不能使用协作" } as CollabResult };
+		}
+		if (binding.subagent || binding.parentConversationId) {
+			return { fail: { ok: false, errorCode: "FORBIDDEN", error: "临时子代理不能使用协作" } as CollabResult };
+		}
+		const actor: CollabActor = {
+			kind: "agent",
+			parentSessionId: binding.sessionId,
+			...(binding.clientId ? { clientId: binding.clientId } : {}),
+			conversationId: binding.conversationId,
+			...(binding.runId ? { runId: binding.runId } : {}),
+			...(toolCallId ? { toolCallId } : {}),
+		};
+		const requestKey = `agent:${binding.sessionId}:${binding.runId ?? "-"}:${toolCallId ?? "-"}`;
+		return { collab: collabService, cwd: binding.cwd, actor, requestKey, parentSessionId: binding.sessionId };
+	};
+	return {
+		list: async (binding) => {
+			const c = ctxOf(binding);
+			if ("fail" in c && c.fail) return c.fail;
+			const x = c as Exclude<typeof c, { fail: CollabResult }>;
+			return await x.collab.list({ cwd: x.cwd, parentSessionId: x.parentSessionId, actor: x.actor });
+		},
+		create: async (binding, toolCallId, args) => {
+			const c = ctxOf(binding, toolCallId);
+			if ("fail" in c && c.fail) return c.fail;
+			const x = c as Exclude<typeof c, { fail: CollabResult }>;
+			return await x.collab.createMember({
+				cwd: x.cwd,
+				parentSessionId: x.parentSessionId,
+				name: args.name,
+				instruction: args.instruction,
+				title: args.name,
+				requestKey: x.requestKey,
+				actor: x.actor,
+			});
+		},
+		dispatch: async (binding, toolCallId, args) => {
+			const c = ctxOf(binding, toolCallId);
+			if ("fail" in c && c.fail) return c.fail;
+			const x = c as Exclude<typeof c, { fail: CollabResult }>;
+			return await x.collab.dispatch({
+				cwd: x.cwd,
+				parentSessionId: x.parentSessionId,
+				childSessionId: args.childSessionId,
+				instruction: args.instruction,
+				...(args.title ? { title: args.title } : {}),
+				requestKey: x.requestKey,
+				actor: x.actor,
+			});
+		},
+		steer: async (binding, toolCallId, args) => {
+			const c = ctxOf(binding, toolCallId);
+			if ("fail" in c && c.fail) return c.fail;
+			const x = c as Exclude<typeof c, { fail: CollabResult }>;
+			return await x.collab.steer({ cwd: x.cwd, taskId: args.taskId, instruction: args.instruction, actor: x.actor });
+		},
+		status: async (binding, toolCallId, args) => {
+			const c = ctxOf(binding, toolCallId);
+			if ("fail" in c && c.fail) return c.fail;
+			const x = c as Exclude<typeof c, { fail: CollabResult }>;
+			return await x.collab.status({ cwd: x.cwd, taskId: args.taskId, actor: x.actor });
+		},
+		result: async (binding, toolCallId, args) => {
+			const c = ctxOf(binding, toolCallId);
+			if ("fail" in c && c.fail) return c.fail;
+			const x = c as Exclude<typeof c, { fail: CollabResult }>;
+			return await x.collab.result({ cwd: x.cwd, taskId: args.taskId, actor: x.actor });
+		},
+		wait: async (binding, toolCallId, args, signal) => {
+			const c = ctxOf(binding, toolCallId);
+			if ("fail" in c && c.fail) return c.fail;
+			const x = c as Exclude<typeof c, { fail: CollabResult }>;
+			return await x.collab.wait({
+				cwd: x.cwd,
+				taskIds: args.taskIds,
+				...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+				...(signal ? { signal } : {}),
+				actor: x.actor,
+			});
+		},
+		stop: async (binding, toolCallId, args) => {
+			const c = ctxOf(binding, toolCallId);
+			if ("fail" in c && c.fail) return c.fail;
+			const x = c as Exclude<typeof c, { fail: CollabResult }>;
+			return await x.collab.stop({ cwd: x.cwd, taskId: args.taskId, actor: x.actor });
+		},
+	};
+})();
 pluginMgr.conversationBindingProvider = (conversationId, clientId) =>
 	service instanceof AgentService ? service.getConversationBindingForPlugins(conversationId, clientId) : null;
 pluginMgr.messageSearcher = async (query, opts) => {
@@ -2002,6 +2257,9 @@ wss.on("connection", (ws) => {
 			case "remove_project":
 				void cs.removeProject(msg.path);
 				break;
+			case "reorder_projects":
+				void cs.reorderProjects(msg.paths);
+				break;
 			case "delete_session":
 				void cs.deleteSession(msg.path);
 				break;
@@ -2377,6 +2635,9 @@ wss.on("connection", (ws) => {
 			case "extensions_reload":
 				void cs.reloadExtensions();
 				break;
+			case "collab_command":
+				void handleCollabCommand(clientId, send, msg.requestId, msg.command);
+				break;
 			case "plugin_message":
 				pluginMgr.handleMessage(msg.pluginId, msg.payload, clientId ?? undefined);
 				break;
@@ -2692,6 +2953,13 @@ wss.on("connection", (ws) => {
 							// 注册表（plugin-fence.ts），`` ```lang `` 围栏才能立即命中插件；
 							// 否则消息先落成普通代码块，清单后到也不会重渲。
 							cs.flushSnapshot();
+							// 会话协作：初始项目树快照（轻量摘要，无聊天内容）。
+							try {
+								const collabSvc = service instanceof AgentService ? service.collaboration : undefined;
+								if (collabSvc) send({ type: "collab_snapshot", ...collabSvc.snapshot(cs.cwd) });
+							} catch {
+								/* snapshot push failure must not break attach */
+							}
 							// 内置定时任务列表随附推一次（后续变更经 pushSchedulerTasks 广播）。
 							try {
 								send({ type: "scheduler_tasks", tasks: scheduler.list() });

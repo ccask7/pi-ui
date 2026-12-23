@@ -2,6 +2,9 @@ import { useEffect, useRef, useState } from "react";
 import { FiFolder } from "react-icons/fi";
 import { useT } from "../i18n";
 import { appSend } from "../app-globals";
+import { MACHINE_ROOT, browseQuery, normalizePathForCompare, parentOf } from "../dir-browse";
+
+export { MACHINE_ROOT, parentOf };
 
 export interface ProjectPickerProps {
 	open: boolean;
@@ -12,11 +15,6 @@ export interface ProjectPickerProps {
 	onSelectDirectory: (path: string) => void;
 	onCreateProject: (path: string) => void;
 }
-
-/** 机器根（此电脑/盘符列表）wire 字面量 —— 与 server/files-service.ts 的 MACHINE_ROOT 同值。 */
-export const MACHINE_ROOT = "@root";
-
-const browseQuery = (p: string) => (p.endsWith("/") ? p : p + "/");
 
 /**
  * 规范拼接工作目录父路径与新建子目录名称。
@@ -43,19 +41,6 @@ export function isValidProjectName(name: string): boolean {
 	return true;
 }
 
-/** Parent of an absolute "/"-separated path; null at the filesystem root. */
-export const parentOf = (p: string): string | null => {
-	const s = p.endsWith("/") && p !== "/" ? p.slice(0, -1) : p;
-	if (s === MACHINE_ROOT || s === "/") return null;
-	const i = s.lastIndexOf("/");
-	if (i < 0) {
-		return /^[A-Za-z]:$/.test(s) ? MACHINE_ROOT : null;
-	}
-	if (i === 0) return "/";
-	const parent = s.slice(0, i);
-	return /^[A-Za-z]:$/.test(parent) ? parent + "/" : parent;
-};
-
 export function ProjectPicker({
 	open,
 	currentCwd,
@@ -76,6 +61,18 @@ export function ProjectPicker({
 	const newInputRef = useRef<HTMLInputElement>(null);
 
 	const dirs = pathCompletions.filter((c) => c.type === "dir");
+
+	/** 切换当前浏览目录；进入虚拟根「此电脑」时收起新建项目行。 */
+	const navigateTo = (path: string) => {
+		setBrowsePath(path);
+		setDraft(path);
+		setCompIndex(-1);
+		if (path === MACHINE_ROOT) {
+			setShowNew(false);
+			setNewName("");
+			setError(null);
+		}
+	};
 
 	// 从关闭变为打开时初始化状态
 	useEffect(() => {
@@ -146,6 +143,7 @@ export function ProjectPicker({
 	};
 
 	const handleCreateProject = () => {
+		if (normalizePathForCompare(browsePath) === MACHINE_ROOT) return;
 		const trimmed = newName.trim();
 		if (!isValidProjectName(trimmed)) {
 			setError(t("invalidProjectName"));
@@ -175,24 +173,20 @@ export function ProjectPicker({
 			if (dirs.length === 0) return;
 			e.preventDefault();
 			const idx = compIndex >= 0 ? (compIndex + 1) % dirs.length : 0;
+			navigateTo(dirs[idx].path);
 			setCompIndex(idx);
-			setDraft(dirs[idx].path);
-			setBrowsePath(dirs[idx].path);
 		}
 	};
 
 	const upPath = parentOf(browsePath);
+	const atMachineRoot = normalizePathForCompare(browsePath) === MACHINE_ROOT;
 
-	const norm = (p: string) => {
-		const f = p.replace(/\\/g, "/").replace(/\/+$/, "");
-		return /^[A-Za-z]:/.test(f) ? f.toLowerCase() : f;
-	};
-	const cur = norm(browsePath);
+	const cur = normalizePathForCompare(browsePath);
 	const canAddRoot =
 		Boolean(browsePath) &&
-		browsePath !== MACHINE_ROOT &&
-		cur !== norm(currentCwd) &&
-		!workspaceRoots.some((r) => norm(r) === cur);
+		!atMachineRoot &&
+		cur !== normalizePathForCompare(currentCwd) &&
+		!workspaceRoots.some((r) => normalizePathForCompare(r) === cur);
 
 	return (
 		<>
@@ -206,13 +200,9 @@ export function ProjectPicker({
 					<button
 						type="button"
 						className="cwd-up"
-						disabled={browsePath === MACHINE_ROOT}
+						disabled={atMachineRoot}
 						title={t("computer")}
-						onClick={() => {
-							setBrowsePath(MACHINE_ROOT);
-							setDraft(MACHINE_ROOT);
-							setCompIndex(-1);
-						}}
+						onClick={() => navigateTo(MACHINE_ROOT)}
 					>
 						💻
 					</button>
@@ -222,11 +212,7 @@ export function ProjectPicker({
 						disabled={!upPath}
 						title={t("cwdGoUp")}
 						onClick={() => {
-							if (upPath) {
-								setBrowsePath(upPath);
-								setDraft(upPath);
-								setCompIndex(-1);
-							}
+							if (upPath) navigateTo(upPath);
 						}}
 					>
 						↑ {t("cwdGoUp")}
@@ -261,7 +247,7 @@ export function ProjectPicker({
 						type="button"
 						className="cwd-choose-btn primary"
 						title={t("cwdPickCurrent")}
-						disabled={browsePath === MACHINE_ROOT}
+						disabled={atMachineRoot}
 						onClick={() => commit(browsePath)}
 					>
 						{t("cwdPickCurrent")}
@@ -275,11 +261,7 @@ export function ProjectPicker({
 								type="button"
 								className="cwd-enter"
 								title={`${t("cwdEnter")} ${d.path}`}
-								onClick={() => {
-									setBrowsePath(d.path);
-									setDraft(d.path);
-									setCompIndex(-1);
-								}}
+								onClick={() => navigateTo(d.path)}
 							>
 								<FiFolder />
 								<span className="cwd-name">{d.name}</span>
@@ -315,7 +297,12 @@ export function ProjectPicker({
 									}
 								}}
 							/>
-							<button type="button" className="cwd-choose-btn primary" onClick={handleCreateProject}>
+							<button
+								type="button"
+								className="cwd-choose-btn primary"
+								disabled={atMachineRoot}
+								onClick={handleCreateProject}
+							>
 								{t("createAndOpenProject")}
 							</button>
 							<button
@@ -331,7 +318,14 @@ export function ProjectPicker({
 							</button>
 						</div>
 					) : (
-						<button type="button" className="cwd-newbtn" onClick={() => setShowNew(true)}>
+						<button
+							type="button"
+							className="cwd-newbtn"
+							disabled={atMachineRoot}
+							onClick={() => {
+								if (!atMachineRoot) setShowNew(true);
+							}}
+						>
 							＋ {t("newProject")}
 						</button>
 					)}

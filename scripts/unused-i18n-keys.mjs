@@ -6,8 +6,9 @@
  *   node scripts/unused-i18n-keys.mjs --write    # 报告并删除（同时同步 locales/*.json）
  *
  * 用途：删除功能（比如"更新体系""桌面壳"）之后，配套的文案键会变成死键。
- *      zh 是键的真相（en 是 Record<keyof typeof zh, string>，TS 会强制两边一致），
- *      locales/*.json 又必须与 zh 一一对应，所以删键要三处一起动 —— 本脚本一次做完。
+ *      zh 是键的真相（en 是 Record<keyof typeof zh, string>，TS 会强制两边一致）；
+ *      locales/*.json 可只提供部分翻译，但删掉核心键后包内旧键会变成未知键，
+ *      所以删键时同步清理语言包里的对应条目 —— 本脚本一次做完。
  *
  * 已知动态键：`t(`thinking.${v}`)`、`tt(`promptTok_${tk}_desc`)` 这类模板拼接，
  * 扫描器看不出来，所以按前缀白名单跳过（见 IGNORE_PREFIXES）。新增动态键家族时请补进来。

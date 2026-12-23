@@ -771,3 +771,11 @@ const res = await host.openSession({ roots: ["/repo/a", "/repo/b"], prompt: "先
 | `page-picker-edge-ext-test.mjs`       | 8960+/9440+ | page-picker **装真扩展**的 E2E（真 `chrome.*`；实测 Edge 152 headless 仍接受 `--load-extension`，没 Edge 自动 SKIP）：裸 origin 会被真浏览器拒（`Invalid url pattern`，0.2.0 投递失败的真凶）+ 拾取→投递→Markdown 真落进 ccui 输入框 + 绑定浮条真弹出 / 非目标页真自退场                                                                                                                                                                                  |
 | `page-picker-test.mjs`                | 8900+/9400+ | page-picker 扩展 E2E：注入真实 `dist/picker.js` + 真实 background 模块 + 真实 ccui 页面（Chromium 137 起 `--load-extension` 已被上游移除，自动化装不了真扩展，只能走等价路线）：选择器 / 命中的 CSS 行号（Vite `data-vite-dev-id`）/ React 源码位置与调用链 / 样式子集（只留与默认值不同的项）/ Markdown 落进真输入框 / 多选不串味 / 找不到页面时复制兜底 / 截图失败不影响投递 / 真 ccui 页与任意页各自认定 + 真实 `dist/bind.js` 浮条绑定后照常投递 |
 | `page-picker-ai-strip-test.mjs`       | 9600+       | 拾取浮层底部**常驻细条** E2E（真 Chrome + 真 `dist/picker.js`，无需服务端；断言前把闭合 shadow 临时改成 open —— 否则读不到细条）：拾取态就有「让 AI 操作本页…」/「与另一页配对…」/「退出」、点按钮真发 `grant-here`/`pair-here` 且有 toast、**细条不挡拾取**（点状态区穿透到背后元素）、进确认条细条让位、Esc 回拾取态、四种状态文案（未授权 / 已授权 / 总开关关着 / 查不到）                                                                                  |
+
+## 会话协作权限族与 `host.collaboration`（session-collab）
+
+- 新增权限族 `collaboration`（manifest `permissions` 必须显式声明；`plugin-manifest-validate.ts` / `PluginPermissionFamily` / `plugin-sdk/index.d.ts` 同口径）。未声明时 `host.collaboration.*` 一律返回 `{ ok: false, errorCode: "FORBIDDEN" }`。
+- `host.collaboration` 接口：`list / create / dispatch / steer / status / result / wait / stop`，参数为 `(binding, toolCallId, args, signal?)`；`binding` 由宿主在插件工具执行时注入（`conversationId / sessionId / clientId / runId / cwd / temporary / subagent`），模型参数中不接收父级 ID。宿主据 binding 构造 actor 并在服务层再次校验直属关系；临时会话与子代理调用被拒绝。
+- `requestKey` 由宿主生成：`agent:<parentSessionId>:<runId>:<toolCallId>`，保证模型工具回调重试只创建一次。
+- 插件 `plugins/session-collab/` 默认 `enableDispatch: false`：不注册任何 AI 工具；开启后注册 8 个 `collab_*` 工具（`collab_list/create/dispatch/steer/status/result/wait/stop`），`onSettingsChanged` 或停用时全部注销并重注册（不重复）。内置插件清单：`scripts/build-plugins.mjs` 与 `server/plugin-seed.ts#BUNDLED_PLUGIN_IDS` 已含 `session-collab`。
+- 宿主 UI（左栏树/右键/对话框）由 `web/src/components/LeftPanel.tsx` + `web/src/use-chat.ts` + `web/src/collab-client.ts` 直接实现，不新增常驻页面或 DOM 注入。

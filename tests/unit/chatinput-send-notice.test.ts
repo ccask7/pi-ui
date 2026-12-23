@@ -7,6 +7,7 @@ import { ChatInput } from "../../web/src/components/ChatInput.js";
 import { TemplateProvider } from "../../web/src/components/PromptTemplates.js";
 import { resetAppGlobals, setAppGlobals, setAppSend } from "../../web/src/app-globals.js";
 import { LanguageProvider, zh } from "../../web/src/i18n.js";
+import { buildUiSlots } from "../../web/src/ui-slots.js";
 
 /**
  * ChatInput 发送失败提示（jsdom）：websocket 关闭时提交不能静默吞字。
@@ -30,6 +31,10 @@ function mount(opts: {
 	} catch {
 		/* ignore */
 	}
+	const slots = buildUiSlots([], {
+		locale: "zh",
+		t: (key) => (zh as Record<string, string>)[key] ?? key,
+	});
 	const container = document.createElement("div");
 	document.body.appendChild(container);
 	root = createRoot(container);
@@ -41,6 +46,9 @@ function mount(opts: {
 				createElement(TemplateProvider, {
 					currentModelId: null,
 					children: createElement(ChatInput, {
+						composerLeading: slots["composer.leading"],
+						composerActions: slots["composer.actions"],
+						onUiAction: () => {},
 						streaming: false,
 						messages: [],
 						slashCommands: [],

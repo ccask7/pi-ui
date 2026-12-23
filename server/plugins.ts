@@ -344,12 +344,64 @@ export type PluginRequestContextHandler = (
 /** 一次操作绑定的会话/项目/运行上下文（工具调用、HTTP 写操作、导出、来源校验共用）。 */
 export interface PluginToolBinding {
 	conversationId?: string;
+	/** Stable SDK session id of the calling conversation (collaboration identity). */
+	sessionId?: string;
+	/** Owning client id (collaboration identity). */
+	clientId?: string;
 	runId?: string;
 	cwd?: string;
 	projectId?: string;
 	temporary?: boolean;
 	subagent?: boolean;
 	parentConversationId?: string;
+}
+
+/** Restricted session-collaboration host API exposed to plugins that declare the
+ *  "collaboration" permission family. Every call is scoped to the calling
+ *  conversation's binding (the model never passes a parent id it could forge). */
+export interface PluginCollaborationHost {
+	list(binding: PluginToolBinding | undefined, toolCallId?: string): Promise<unknown>;
+	create(
+		binding: PluginToolBinding | undefined,
+		toolCallId: string | undefined,
+		args: { name: string; instruction: string },
+	): Promise<unknown>;
+	dispatch(
+		binding: PluginToolBinding | undefined,
+		toolCallId: string | undefined,
+		args: { childSessionId: string; instruction: string; title?: string },
+	): Promise<unknown>;
+	steer(
+		binding: PluginToolBinding | undefined,
+		toolCallId: string | undefined,
+		args: { taskId: string; instruction: string },
+	): Promise<unknown>;
+	status(
+		binding: PluginToolBinding | undefined,
+		toolCallId: string | undefined,
+		args: { taskId: string },
+	): Promise<unknown>;
+	result(
+		binding: PluginToolBinding | undefined,
+		toolCallId: string | undefined,
+		args: { taskId: string },
+	): Promise<unknown>;
+	wait(
+		binding: PluginToolBinding | undefined,
+		toolCallId: string | undefined,
+		args: { taskIds: string[]; timeoutMs?: number },
+		signal?: AbortSignal,
+	): Promise<unknown>;
+	stop(
+		binding: PluginToolBinding | undefined,
+		toolCallId: string | undefined,
+		args: { taskId: string },
+	): Promise<unknown>;
+	task?(
+		binding: PluginToolBinding | undefined,
+		toolCallId: string | undefined,
+		args: { taskId: string },
+	): Promise<unknown>;
 }
 
 /** 历史消息检索结果（受限片段；不返回整段对话）。 */
@@ -502,6 +554,9 @@ export interface PluginHost {
 	 *  返回注销函数——插件可按自己的配置开关随时注册/注销（如邮箱插件的
 	 *  「让 AI 管理邮件」开关）。 */
 	registerAgentTool(tool: PluginAgentTool): () => void;
+	/** 受限会话协作 API（需声明 "collaboration" 权限族）。只允许发起者在本次
+	 *  有效调用中操作其直属成员；管理层 API 不直接交给模型。 */
+	collaboration: PluginCollaborationHost;
 	/** 插件自己的持久化目录（<dataDir>/plugins/<id>）——凭据等放这里。 */
 	dir: string;
 	/** 全局数据目录（~/.pi-web）。 */
@@ -1696,6 +1751,8 @@ export class PluginManager {
 	private requestContextProviders = new Map<string, Set<PluginRequestContextHandler>>();
 	/** 由 index.ts 注入：按 toolCallId 查当前工具调用的会话/项目/运行绑定。 */
 	toolBindingProvider: ((toolCallId: string) => PluginToolBinding | null) | undefined = undefined;
+	/** 由 index.ts 注入：会话协作宿主（受 permissions "collaboration" 门控）。 */
+	collaborationProvider: PluginCollaborationHost | undefined = undefined;
 	/** 由 index.ts 注入：按 clientId + conversationId + messageId 精确读取消息。 */
 	conversationMessageProvider:
 		((conversationId: string, messageId: string, clientId?: string) => PluginConversationMessage | null) | undefined =
@@ -2077,8 +2134,29 @@ export class PluginManager {
 
 	/** 目录清单 + 当前 epoch 推给所有 socket。 */
 	async pushToAll(): Promise<void> {
-		const list = await this.scan();
+		const list = this.decoratePluginList(await this.scan());
 		this.deliverAll({ type: "plugins", plugins: list, epoch: this.epochCounter });
+	}
+
+	/** Attach runtime phase (active) + registered AI tools to a scanned list.
+	 *  All plugin-list emitters (attach/list/pushToAll) must use this so the wire
+	 *  shape stays identical across pushes. */
+	private decoratePluginList(found: UiPluginInfo[]): UiPluginInfo[] {
+		return found.map((f) => {
+			// Keep freshly scanned manifest/settings values while preserving
+			// runtime-only fields from the loaded record (e.g. activation error).
+			const base = this.loaded.get(f.id)?.info ?? f;
+			const withPhase: UiPluginInfo = {
+				...base,
+				...f,
+				active: this.loaded.has(f.id),
+				...(base.error && !f.error ? { error: base.error } : {}),
+			};
+			const agentTools = this.agentToolsSnapshot(f.id);
+			if (agentTools.length) return { ...withPhase, agentTools };
+			const { agentTools: _drop, ...rest } = withPhase as UiPluginInfo & { agentTools?: unknown };
+			return rest;
+		});
 	}
 
 	/** index.ts 静态门禁查这个：wantsDom 且未授权 → 403。 */
@@ -2725,9 +2803,9 @@ export class PluginManager {
 		}
 	}
 
-	/** 当前目录清单（重扫 manifest，不重新 import）。 */
+	/** 当前目录清单（重扫 manifest，不重新 import；含运行相位与工具快照）。 */
 	async list(lang?: () => ServerLang): Promise<UiPluginInfo[]> {
-		return this.scan(lang);
+		return this.decoratePluginList(await this.scan(lang));
 	}
 
 	/** 机器可读的注册面目录（P2-7）：slot 别名/kind/例子 + 工具目录 +
@@ -2801,16 +2879,9 @@ export class PluginManager {
 		}
 		// P2-8 级联：提供方刚坏（被删/失败/被拒）→ 仍在跑的消费方一并反激活 + 教学占位。
 		this.cascadeRequiresRefusals(found, lang);
-		return found.map((f) => {
-			const base = this.loaded.get(f.id)?.info ?? f;
-			// 运行相位（设置面板清单用）：宿主持有实例即 active（含激活失败的占位行；
-			// 纯前端插件无 index.mjs、从未进 loaded 表，保持非 active）。
-			const withPhase = { ...base, active: this.loaded.has(f.id) };
-			const agentTools = this.agentToolsSnapshot(f.id);
-			if (agentTools.length) return { ...withPhase, agentTools };
-			const { agentTools: _drop, ...rest } = withPhase as UiPluginInfo & { agentTools?: unknown };
-			return rest;
-		});
+		// 运行相位（设置面板清单用）：宿主持有实例即 active（含激活失败的占位行；
+		// 纯前端插件无 index.mjs、从未进 loaded 表，保持非 active）。
+		return this.decoratePluginList(found);
 	}
 
 	/** 反激活清理：把该插件名下全部订阅/注册一次收完。
@@ -3915,6 +3986,113 @@ export class PluginManager {
 				if (!can("tools")) return () => {};
 				const off = this.registerAgentTool(info.id, tool);
 				return effects.add(`agentTool:${String(tool?.name ?? "?")}`, off);
+			},
+			collaboration: {
+				list: (binding, toolCallId) => {
+					if (!can("collaboration"))
+						return Promise.resolve({ ok: false, errorCode: "FORBIDDEN", error: '插件未声明能力 "collaboration"' });
+					if (!self.collaborationProvider)
+						return Promise.resolve({ ok: false, errorCode: "DISABLED", error: "宿主未接入会话协作" });
+					return Promise.resolve(self.collaborationProvider.list(binding, toolCallId)).catch((err) => ({
+						ok: false,
+						errorCode: "STORAGE_ERROR",
+						error: (err as Error).message,
+					}));
+				},
+				create: (binding, toolCallId, args) => {
+					if (!can("collaboration"))
+						return Promise.resolve({ ok: false, errorCode: "FORBIDDEN", error: '插件未声明能力 "collaboration"' });
+					if (!self.collaborationProvider)
+						return Promise.resolve({ ok: false, errorCode: "DISABLED", error: "宿主未接入会话协作" });
+					return Promise.resolve(
+						self.collaborationProvider.create(binding, toolCallId, {
+							name: String((args as { name?: unknown })?.name ?? ""),
+							instruction: String((args as { instruction?: unknown })?.instruction ?? ""),
+						}),
+					).catch((err) => ({ ok: false, errorCode: "STORAGE_ERROR", error: (err as Error).message }));
+				},
+				dispatch: (binding, toolCallId, args) => {
+					if (!can("collaboration"))
+						return Promise.resolve({ ok: false, errorCode: "FORBIDDEN", error: '插件未声明能力 "collaboration"' });
+					if (!self.collaborationProvider)
+						return Promise.resolve({ ok: false, errorCode: "DISABLED", error: "宿主未接入会话协作" });
+					return Promise.resolve(
+						self.collaborationProvider.dispatch(binding, toolCallId, {
+							childSessionId: String((args as { childSessionId?: unknown })?.childSessionId ?? ""),
+							instruction: String((args as { instruction?: unknown })?.instruction ?? ""),
+							...(typeof (args as { title?: unknown })?.title === "string"
+								? { title: String((args as { title: string }).title) }
+								: {}),
+						}),
+					).catch((err) => ({ ok: false, errorCode: "STORAGE_ERROR", error: (err as Error).message }));
+				},
+				steer: (binding, toolCallId, args) => {
+					if (!can("collaboration"))
+						return Promise.resolve({ ok: false, errorCode: "FORBIDDEN", error: '插件未声明能力 "collaboration"' });
+					if (!self.collaborationProvider)
+						return Promise.resolve({ ok: false, errorCode: "DISABLED", error: "宿主未接入会话协作" });
+					return Promise.resolve(
+						self.collaborationProvider.steer(binding, toolCallId, {
+							taskId: String((args as { taskId?: unknown })?.taskId ?? ""),
+							instruction: String((args as { instruction?: unknown })?.instruction ?? ""),
+						}),
+					).catch((err) => ({ ok: false, errorCode: "STORAGE_ERROR", error: (err as Error).message }));
+				},
+				status: (binding, toolCallId, args) => {
+					if (!can("collaboration"))
+						return Promise.resolve({ ok: false, errorCode: "FORBIDDEN", error: '插件未声明能力 "collaboration"' });
+					if (!self.collaborationProvider)
+						return Promise.resolve({ ok: false, errorCode: "DISABLED", error: "宿主未接入会话协作" });
+					return Promise.resolve(
+						self.collaborationProvider.status(binding, toolCallId, {
+							taskId: String((args as { taskId?: unknown })?.taskId ?? ""),
+						}),
+					).catch((err) => ({ ok: false, errorCode: "STORAGE_ERROR", error: (err as Error).message }));
+				},
+				result: (binding, toolCallId, args) => {
+					if (!can("collaboration"))
+						return Promise.resolve({ ok: false, errorCode: "FORBIDDEN", error: '插件未声明能力 "collaboration"' });
+					if (!self.collaborationProvider)
+						return Promise.resolve({ ok: false, errorCode: "DISABLED", error: "宿主未接入会话协作" });
+					return Promise.resolve(
+						self.collaborationProvider.result(binding, toolCallId, {
+							taskId: String((args as { taskId?: unknown })?.taskId ?? ""),
+						}),
+					).catch((err) => ({ ok: false, errorCode: "STORAGE_ERROR", error: (err as Error).message }));
+				},
+				wait: (binding, toolCallId, args, signal) => {
+					if (!can("collaboration"))
+						return Promise.resolve({ ok: false, errorCode: "FORBIDDEN", error: '插件未声明能力 "collaboration"' });
+					if (!self.collaborationProvider)
+						return Promise.resolve({ ok: false, errorCode: "DISABLED", error: "宿主未接入会话协作" });
+					return Promise.resolve(
+						self.collaborationProvider.wait(
+							binding,
+							toolCallId,
+							{
+								taskIds: Array.isArray((args as { taskIds?: unknown })?.taskIds)
+									? ((args as { taskIds: unknown[] }).taskIds.map((x) => String(x)) as string[])
+									: [],
+								...(typeof (args as { timeoutMs?: unknown })?.timeoutMs === "number"
+									? { timeoutMs: (args as { timeoutMs: number }).timeoutMs }
+									: {}),
+							},
+							signal,
+						),
+					).catch((err) => ({ ok: false, errorCode: "STORAGE_ERROR", error: (err as Error).message }));
+				},
+				stop: (binding, toolCallId, args) => {
+					if (!can("collaboration"))
+						return Promise.resolve({ ok: false, errorCode: "FORBIDDEN", error: '插件未声明能力 "collaboration"' });
+					if (!self.collaborationProvider)
+						return Promise.resolve({ ok: false, errorCode: "DISABLED", error: "宿主未接入会话协作" });
+					return Promise.resolve(
+						self.collaborationProvider.stop(binding, toolCallId, {
+							taskId: String((args as { taskId?: unknown })?.taskId ?? ""),
+						}),
+					).catch((err) => ({ ok: false, errorCode: "STORAGE_ERROR", error: (err as Error).message }));
+				},
+				...(undefined as unknown as { task?: PluginCollaborationHost["task"] }),
 			},
 			dir,
 			dataDir: this.dataDir,

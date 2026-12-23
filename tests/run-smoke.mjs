@@ -25,6 +25,10 @@ const here = dirname(fileURLToPath(import.meta.url));
 const WIN32_KNOWN_ENV_FAIL = new Set(["terminal-smoke-test"]);
 
 const ALL = [
+	// 会话协作协议冒烟（插件播种/默认关闭 AI 工具/协议快照与命令/重启持久化）。
+	"collaboration-test",
+	// 会话协作真实宿主+SDK文件+本地mock模型端到端（后台派发/打开运行中成员/启停/重启）。
+	"collaboration-flow-test",
 	"clear-provider-key-test",
 	"conv-cross-project-test",
 	"conv-cwd-test",

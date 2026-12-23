@@ -1,4 +1,5 @@
 import { memo, useLayoutEffect, useMemo, useEffect, useState, useCallback, useRef } from "react";
+import { createPortal } from "react-dom";
 import {
 	LuArchive,
 	LuChevronDown,
@@ -18,7 +19,15 @@ import {
 	LuSquarePen,
 	LuTrash2,
 } from "react-icons/lu";
-import type { ConversationSummary, ProjectSummary, SessionSummary } from "../types";
+import type {
+	CollabCommand,
+	CollabLink,
+	CollabTaskSummary,
+	ConversationSummary,
+	ProjectSummary,
+	SessionSummary,
+} from "../types";
+import { normalizeCollabCwd, type CollabAckMsg } from "../collab-client";
 import { useI18n, useT } from "../i18n";
 import { formatRelativeTime } from "../relative-time";
 import { cleanSessionTitle } from "../session-title";
@@ -31,6 +40,7 @@ import { composeToComposer, focusComposer } from "../composer-bridge";
 import { PluginIcon } from "../plugin-icon";
 import { ConfirmDialog } from "./ConfirmDialog";
 import { beginSwitchTrace } from "../switch-perf";
+import { useProjectReorder } from "../hooks/useProjectReorder";
 
 /** Props are deliberately NARROW (no whole-ChatState object): every field is
  *  stable while tokens stream in, so the shallow-compared memo() below skips
@@ -57,6 +67,7 @@ interface LeftPanelProps {
 			| { type: "switch_conversation"; id: string }
 			| { type: "set_cwd"; path: string }
 			| { type: "remove_project"; path: string }
+			| { type: "reorder_projects"; paths: string[] }
 			| { type: "delete_session"; path: string }
 			| { type: "archive_session"; path: string; archived: boolean }
 			| { type: "pin_session"; path: string; pinned: boolean }
@@ -107,6 +118,10 @@ interface LeftPanelProps {
 	/** DSH Agent 预设名录（id → 显示名；左栏会话徽标用，缺省显示 id）。 */
 	/** 路径补全（用于项目管理面板的目录浏览与补全）。 */
 	pathCompletions?: { name: string; path: string; type: "dir" | "file" }[];
+	/** Session collaboration: per-project projections + typed command requester. */
+	collab?: Record<string, { revision: number; links: CollabLink[]; tasks: CollabTaskSummary[] }>;
+	collabRequest?: (command: CollabCommand) => Promise<CollabAckMsg>;
+	collabPluginActive?: boolean;
 }
 
 /** 打开 `contextmenu.session` 菜单时的被右键对象（kind 决定操作范围：见 showSessionMenu）。
@@ -117,6 +132,8 @@ type SessionMenuTarget = {
 	label: string;
 	owner?: string;
 	pinned?: boolean;
+	/** Stable SDK session id resolved by the caller from the right-clicked row. */
+	sessionId?: string;
 };
 
 /** 右键落点是不是「输入类」元素：重命名输入框里的右键要留给浏览器（复制 / 粘贴 /
@@ -184,6 +201,9 @@ export const LeftPanel = memo(function LeftPanel({
 	uiLeftNav,
 	activeMainPanel,
 	onUiAction,
+	collab,
+	collabRequest,
+	collabPluginActive = true,
 }: LeftPanelProps) {
 	const t = useT();
 	const { locale } = useI18n();
@@ -210,8 +230,31 @@ export const LeftPanel = memo(function LeftPanel({
 	} | null>(null);
 	const [renaming, setRenaming] = useState<string | null>(null);
 	const [renameDraft, setRenameDraft] = useState("");
+	/** Session collaboration UI state (tree expansion, dialogs, errors). */
+	const [collabExpanded, setCollabExpanded] = useState<Set<string>>(new Set());
+	const [collabError, setCollabError] = useState<string | null>(null);
+	const [collabDialog, setCollabDialog] = useState<{
+		kind: "new" | "attach" | "steer" | "task";
+		projectCwd: string;
+		parentSessionId?: string;
+		linkId?: string;
+		taskId?: string;
+		title?: string;
+		status?: string;
+		instructionText?: string;
+		resultText?: string;
+		resultError?: string;
+		error?: string;
+	} | null>(null);
+	const [collabName, setCollabName] = useState("");
+	const [collabInstruction, setCollabInstruction] = useState("");
+	const [collabPick, setCollabPick] = useState("");
 	/** 归档撤销提示：归档立即生效，5 秒内可撤销（恢复原会话与置顶状态）。 */
 	const [archiveUndo, setArchiveUndo] = useState<{ path: string; name: string; pinned: boolean } | null>(null);
+	/** 正在归档的会话路径：防止重复点击叠加请求，超时兜底恢复可点。 */
+	const [pendingArchive, setPendingArchive] = useState<Set<string>>(() => new Set());
+	const pendingArchiveRef = useRef<Set<string>>(new Set());
+	const pendingArchiveTimersRef = useRef<Map<string, number>>(new Map());
 	const undoTimerRef = useRef<number | null>(null);
 	const clearUndoTimer = useCallback(() => {
 		if (undoTimerRef.current !== null) {
@@ -220,8 +263,39 @@ export const LeftPanel = memo(function LeftPanel({
 		}
 	}, []);
 	useEffect(() => clearUndoTimer, [clearUndoTimer]);
+	const clearPendingArchive = useCallback((path: string) => {
+		pendingArchiveRef.current.delete(path);
+		const timer = pendingArchiveTimersRef.current.get(path);
+		if (timer !== undefined) {
+			window.clearTimeout(timer);
+			pendingArchiveTimersRef.current.delete(path);
+		}
+		setPendingArchive((prev) => {
+			if (!prev.has(path)) return prev;
+			const next = new Set(prev);
+			next.delete(path);
+			return next;
+		});
+	}, []);
+	useEffect(
+		() => () => {
+			for (const timer of pendingArchiveTimersRef.current.values()) window.clearTimeout(timer);
+			pendingArchiveTimersRef.current.clear();
+			pendingArchiveRef.current.clear();
+		},
+		[],
+	);
 	const archiveSessionWithUndo = useCallback(
 		(path: string, name: string, pinned: boolean) => {
+			if (pendingArchiveRef.current.has(path)) return;
+			pendingArchiveRef.current.add(path);
+			setPendingArchive((prev) => {
+				const next = new Set(prev);
+				next.add(path);
+				return next;
+			});
+			const timer = window.setTimeout(() => clearPendingArchive(path), 2000);
+			pendingArchiveTimersRef.current.set(path, timer);
 			panelSend({ type: "archive_session", path, archived: true });
 			setArchiveUndo({ path, name, pinned });
 			clearUndoTimer();
@@ -230,23 +304,30 @@ export const LeftPanel = memo(function LeftPanel({
 				setArchiveUndo(null);
 			}, 5000);
 		},
-		[panelSend, clearUndoTimer],
+		[panelSend, clearUndoTimer, clearPendingArchive],
 	);
 	const undoArchive = useCallback(() => {
 		if (archiveUndo) {
 			panelSend({ type: "archive_session", path: archiveUndo.path, archived: false });
 			// 归档时服务端会自动取消置顶，撤销时按归档前的状态补回。
 			if (archiveUndo.pinned) panelSend({ type: "pin_session", path: archiveUndo.path, pinned: true });
+			clearPendingArchive(archiveUndo.path);
 		}
 		setArchiveUndo(null);
 		clearUndoTimer();
-	}, [archiveUndo, panelSend, clearUndoTimer]);
+	}, [archiveUndo, panelSend, clearUndoTimer, clearPendingArchive]);
 	const [expandedProjects, setExpandedProjects] = useState<Set<string>>(() => loadExpandedProjects(currentCwd));
 	const [initial] = useState(readPosition);
 	const [showAllProjectSessions, setShowAllProjectSessions] = useState(() => new Set(initial?.expanded));
 	const [allPins, setAllPins] = useState(initial?.allPins ?? false);
 	const projectList = useRef<HTMLDivElement>(null);
 	const pinList = useRef<HTMLDivElement>(null);
+	const reorderProjects = useCallback((paths: string[]) => panelSend({ type: "reorder_projects", paths }), [panelSend]);
+	const { overlay: projectDragOverlay, overlayRef: projectDragOverlayRef } = useProjectReorder({
+		listRef: projectList,
+		projects,
+		onReorder: reorderProjects,
+	});
 	const selectedRow = useRef<HTMLButtonElement>(null);
 	const currentPinned = !!currentFile && pinnedSessions.some((s) => s.path === currentFile);
 	const live = useMemo(() => {
@@ -264,6 +345,7 @@ export const LeftPanel = memo(function LeftPanel({
 	const located = useRef<string | null>(null);
 	const restored = useRef(false);
 	const requestedProjectSessionsRef = useRef(new Set<string>());
+	const requestedCollabSnapshotsRef = useRef(new Set<string>());
 	const requestedSelection = useRef<string | null>(null);
 	/** 会话右键菜单（`contextmenu.session` 槽位）：见下面的 showSessionMenu / openSessionMenu /
 	 *  dispatchHostSessionEntry。宿主自己的两条（关闭已结束子代理 / 强行关闭对话）也在这个槽位里，
@@ -301,6 +383,90 @@ export const LeftPanel = memo(function LeftPanel({
 	/** 该槽位当前有没有可显示的东西（host 内置 + 插件贡献，hidden 不算）：一条都没有就别抢
 	 *  浏览器菜单——弹个空菜单比不弹更糟，还会顺手废掉「检查元素 / 复制」（口径同 Message.tsx）。 */
 	const sessionMenuAvailable = contextMenuItems(uiContextSession ?? []).length > 0;
+
+	const collabState = collab ?? {};
+	const collabFor = useCallback((projectCwd: string) => collabState[normalizeCollabCwd(projectCwd)], [collabState]);
+	const collabStatusText = useCallback(
+		(task: CollabTaskSummary | undefined): string => {
+			if (!task) return "";
+			if (task.status === "running" || task.status === "starting") {
+				if (task.pending === "approval") return t("collabPendingApproval");
+				if (task.pending === "question") return t("collabPendingQuestion");
+				if (task.pending === "retry") return t("collabPendingRetry");
+				return task.status === "starting" ? t("collabTaskStarting") : t("collabTaskRunning");
+			}
+			switch (task.status) {
+				case "succeeded":
+					return t("collabTaskSucceeded");
+				case "failed":
+					return t("collabTaskFailed");
+				case "stopped":
+					return t("collabTaskStopped");
+				case "interrupted":
+					return t("collabTaskInterrupted");
+				default:
+					return "";
+			}
+		},
+		[t],
+	);
+	const findSessionSummaryById = useCallback(
+		(sessionId: string | undefined): SessionSummary | undefined => {
+			if (!sessionId) return undefined;
+			const all = [...sessions, ...Object.values(projectSessions).flat(), ...pinnedSessions];
+			return all.find((x) => x.sessionId === sessionId);
+		},
+		[sessions, projectSessions, pinnedSessions],
+	);
+	const projectCwdOfPath = useCallback(
+		(path: string): string => {
+			for (const [cwdKey, list] of Object.entries(projectSessions)) {
+				if (list.some((s) => s.path === path)) return cwdKey;
+			}
+			return currentCwd;
+		},
+		[projectSessions, currentCwd],
+	);
+	const sendCollab = useCallback(
+		async (command: CollabCommand): Promise<CollabAckMsg | null> => {
+			if (!collabRequest) return null;
+			const ack = await collabRequest(command);
+			if (!ack.ok) {
+				setCollabError(ack.error || ack.errorCode || t("collabRequestFailed"));
+			}
+			return ack;
+		},
+		[collabRequest, t],
+	);
+	/** Auto-expand the parent of the currently selected member session. */
+	useEffect(() => {
+		let sid: string | undefined;
+		let projCwd = "";
+		if (currentFile) {
+			const summary = [...sessions, ...Object.values(projectSessions).flat()].find((s) => s.path === currentFile);
+			sid = summary?.sessionId;
+			projCwd = projectCwdOfPath(currentFile);
+		}
+		if (!sid && activeConversationId) {
+			const activeConv = conversations.find((c) => c.id === activeConversationId);
+			sid = activeConv?.sessionId;
+			if (activeConv?.cwd) projCwd = activeConv.cwd;
+		}
+		if (!sid) return;
+		const st = collabFor(projCwd || currentCwd);
+		const link = st?.links.find((l) => l.childSessionId === sid);
+		if (!link) return;
+		setCollabExpanded((prev) => (prev.has(link.parentSessionId) ? prev : new Set(prev).add(link.parentSessionId)));
+	}, [
+		currentFile,
+		activeConversationId,
+		conversations,
+		sessions,
+		projectSessions,
+		currentCwd,
+		collabFor,
+		projectCwdOfPath,
+	]);
 
 	/** 组装 contextmenu.session 的条目并推向**全局**菜单（ContextMenu 实例在 App 里，
 	 *  条目渲染与点击分发都走 context-menu-state.ts 那条通道）。
@@ -376,6 +542,46 @@ export const LeftPanel = memo(function LeftPanel({
 					return takeId || target.kind === "history" ? entry : { ...entry, hidden: true };
 				return entry;
 			});
+			// Session collaboration host entries. Member inspection/stop/detach stay
+			// available while the plugin is disabled; new/attach/steer require it active.
+			if (collabRequest && (target.kind === "history" || target.kind === "running")) {
+				const projectCwd = target.kind === "history" ? projectCwdOfPath(target.id) : currentCwd;
+				const st = collabFor(projectCwd);
+				const links = st?.links ?? [];
+				const sid = target.sessionId;
+				const mk = (id: string, label: string, order: number): UiSlotEntry => ({
+					id,
+					slot: "contextmenu.session",
+					source: "host",
+					label,
+					kind: "action",
+					order,
+					align: "start",
+					hidden: false,
+					userOverrides: [],
+					arrangedBy: [],
+				});
+				if (sid) {
+					const memberLink = links.find((l) => l.childSessionId === sid);
+					if (memberLink) {
+						const latest = (st?.tasks ?? [])
+							.filter((x) => x.linkId === memberLink.linkId)
+							.sort((a, b) => b.createdAt - a.createdAt)[0];
+						if (latest) entries.push(mk("host:collab-task", t("collabViewTask"), 70));
+						const taskActive = !!latest && (latest.status === "running" || latest.status === "starting");
+						if (taskActive) {
+							if (collabPluginActive) entries.push(mk("host:collab-steer", t("collabSteer"), 71));
+							entries.push(mk("host:collab-stop", t("collabStop"), 72));
+						}
+						// Detach only when no task is active (matches server-side BUSY rule).
+						if (!taskActive) entries.push(mk("host:collab-detach", t("collabDetach"), 73));
+						entries.push(mk("host:collab-back", t("collabBackToParent"), 74));
+					} else if (collabPluginActive) {
+						entries.push(mk("host:collab-new", t("collabNew"), 70));
+						entries.push(mk("host:collab-attach", t("collabAttach"), 71));
+					}
+				}
+			}
 			openContextMenu({
 				x,
 				y,
@@ -386,7 +592,16 @@ export const LeftPanel = memo(function LeftPanel({
 				onHostAction: (entry, tgt) => hostActionRef.current(entry, tgt),
 			});
 		},
-		[uiContextSession, conversations, finishedSubagentCount, t],
+		[
+			uiContextSession,
+			conversations,
+			finishedSubagentCount,
+			t,
+			collabPluginActive,
+			collabRequest,
+			collabFor,
+			projectCwdOfPath,
+		],
 	);
 
 	/** host 内置条目的分派：危险操作统一打开确认弹窗。 */
@@ -395,6 +610,88 @@ export const LeftPanel = memo(function LeftPanel({
 			const scopeId = target.kind === "running" ? target.id : undefined;
 			// 复制 id / 引用的实际对象：运行中行是本会话 conv，「另一处」行是对方会话 conv。
 			const takeId = scopeId ?? (target.kind === "elsewhere" ? target.id || undefined : undefined);
+			if (entry.id.startsWith("host:collab-") && (target.kind === "history" || target.kind === "running")) {
+				const projectCwd = target.kind === "history" ? projectCwdOfPath(target.id) : currentCwd;
+				const st = collabFor(projectCwd);
+				const sid = (target as { sessionId?: string }).sessionId;
+				if (entry.id === "host:collab-new" && sid) {
+					setCollabName("");
+					setCollabInstruction("");
+					setCollabDialog({ kind: "new", projectCwd, parentSessionId: sid });
+					return;
+				}
+				if (entry.id === "host:collab-attach" && sid) {
+					setCollabPick("");
+					setCollabDialog({ kind: "attach", projectCwd, parentSessionId: sid });
+					return;
+				}
+				const link = st?.links.find((l) => l.childSessionId === sid);
+				if (entry.id === "host:collab-back" && link) {
+					const parent = findSessionSummaryById(link.parentSessionId);
+					if (parent) panelSend({ type: "switch_session", path: parent.path });
+					return;
+				}
+				if (entry.id === "host:collab-detach" && link && st) {
+					setPendingConfirm({
+						title: t("collabConfirmDetachTitle"),
+						body: `${target.label || sid || ""} — ${t("collabConfirmDetachBody")}`,
+						confirmLabel: t("collabDetach"),
+						danger: true,
+						action: () => {
+							void sendCollab({
+								kind: "detach",
+								linkId: link.linkId,
+								expectedRevision: st.revision,
+								projectCwd,
+							});
+						},
+					});
+					return;
+				}
+				if (!link) return;
+				const latest = (st?.tasks ?? [])
+					.filter((x) => x.linkId === link.linkId)
+					.sort((a, b) => b.createdAt - a.createdAt)[0];
+				if (entry.id === "host:collab-task" && latest) {
+					setCollabDialog({
+						kind: "task",
+						projectCwd,
+						taskId: latest.taskId,
+						title: latest.title,
+						status: collabStatusText(latest),
+					});
+					void (async () => {
+						const ack = await sendCollab({ kind: "task", taskId: latest.taskId, projectCwd });
+						const instruction = ack?.result?.instruction;
+						if (instruction !== undefined) {
+							setCollabDialog((cur) =>
+								cur && cur.kind === "task" && cur.taskId === latest.taskId
+									? { ...cur, instructionText: instruction }
+									: cur,
+							);
+						}
+						const resAck = await sendCollab({ kind: "result", taskId: latest.taskId, projectCwd });
+						setCollabDialog((cur) => {
+							if (!cur || cur.kind !== "task" || cur.taskId !== latest.taskId) return cur;
+							if (resAck?.ok && typeof resAck.result?.text === "string") {
+								return { ...cur, resultText: resAck.result.text, resultError: undefined };
+							}
+							return { ...cur, resultError: resAck?.error || resAck?.errorCode || t("collabRequestFailed") };
+						});
+					})();
+					return;
+				}
+				if (entry.id === "host:collab-steer" && latest) {
+					setCollabInstruction("");
+					setCollabDialog({ kind: "steer", projectCwd, taskId: latest.taskId, title: latest.title });
+					return;
+				}
+				if (entry.id === "host:collab-stop" && latest) {
+					void sendCollab({ kind: "stop", taskId: latest.taskId, projectCwd });
+					return;
+				}
+				return;
+			}
 			if (entry.id === "host:conv-takeover") {
 				if (target.kind === "elsewhere" && takeId && target.owner) {
 					panelSend({ type: "take_over_conversation", owner: target.owner, id: takeId });
@@ -507,7 +804,22 @@ export const LeftPanel = memo(function LeftPanel({
 				return;
 			}
 		},
-		[panelSend, showSessionMenu, conversations, sessions, projectSessions, pinnedSessions, archiveSessionWithUndo],
+		[
+			panelSend,
+			showSessionMenu,
+			conversations,
+			sessions,
+			projectSessions,
+			pinnedSessions,
+			archiveSessionWithUndo,
+			collabFor,
+			projectCwdOfPath,
+			findSessionSummaryById,
+			collabStatusText,
+			sendCollab,
+			t,
+			currentCwd,
+		],
 	);
 	// 每次渲染把最新闭包挂给菜单用的那个 ref（同 App 的 chatRefForPlugins / ContextMenu 的
 	// activateRef：挂在 render 上的 ref，不是副作用）。
@@ -655,8 +967,23 @@ export const LeftPanel = memo(function LeftPanel({
 	}, [active, ready, status, cwd, panelSend]);
 
 	useEffect(() => {
-		if (status !== "open") requestedProjectSessionsRef.current.clear();
+		if (status !== "open") {
+			requestedProjectSessionsRef.current.clear();
+			requestedCollabSnapshotsRef.current.clear();
+		}
 	}, [status]);
+
+	// Collaboration: request one light snapshot per expanded project (other projects
+	// are not covered by the active-cwd snapshot request in use-chat).
+	useEffect(() => {
+		if (!active || !ready || status !== "open" || !collabRequest) return;
+		for (const path of expandedProjects) {
+			const key = normalizeCollabCwd(path);
+			if (requestedCollabSnapshotsRef.current.has(key)) continue;
+			requestedCollabSnapshotsRef.current.add(key);
+			void collabRequest({ kind: "snapshot", projectCwd: path });
+		}
+	}, [active, ready, status, expandedProjects, collabRequest]);
 
 	useEffect(() => {
 		if (!active || !ready || status !== "open") return;
@@ -752,21 +1079,54 @@ export const LeftPanel = memo(function LeftPanel({
 		waiting: t("waitingQuestionBadge"),
 		approval: t("toolApprovalTitle"),
 	};
-	const renderSessionRow = (s: SessionSummary) => {
-		const active = currentFile === s.path;
-		const pending = pendingSessionPath === s.path;
+	type LeftRow = SessionSummary & { convId?: string; synthetic?: boolean };
+	const renderSessionRow = (s: LeftRow, memberInfo?: { latestTask?: CollabTaskSummary }) => {
+		const synthetic = !!s.synthetic;
+		const active = synthetic ? activeConversationId === s.convId : currentFile === s.path;
+		const pending = !synthetic && pendingSessionPath === s.path;
 		const name = displayName(s);
 		const pinned = !!s.pinned;
 		const c = live.get(s.path);
 		const waiting = c?.hasQuestion || (c && c.id === approvalId);
 		const state = waiting ? "waiting" : c?.isStreaming ? "running" : c?.error ? "failed" : c?.sessionActivity;
 		const time = formatRelativeTime(s.modified, now, locale === "zh" ? "zh" : "en");
-		const label = state ? statusLabels[state === "waiting" && !c?.hasQuestion ? "approval" : state] : time;
+		const collabLabel = memberInfo ? collabStatusText(memberInfo.latestTask) : "";
+		const waitingLabel = state === "waiting" ? statusLabels[!c?.hasQuestion ? "approval" : "waiting"] : "";
+		const taskActive =
+			!!memberInfo?.latestTask &&
+			(memberInfo.latestTask.status === "running" || memberInfo.latestTask.status === "starting");
+		// Personal streaming after an older completed task should show the live session
+		// state instead of the stale collaboration status.
+		const personalRunning = state === "running" && !taskActive;
+		const visibleCollabLabel = waitingLabel || personalRunning ? "" : collabLabel;
+		const label =
+			waitingLabel ||
+			(personalRunning
+				? statusLabels.running
+				: collabLabel || (state ? statusLabels[state === "waiting" && !c?.hasQuestion ? "approval" : state] : time));
 		return (
 			<div
-				className="lp-row lp-tree-session-row"
-				key={s.path}
-				onContextMenu={(e) => openSessionMenu(e, { id: s.path, kind: "history", label: name, pinned: s.pinned })}
+				className={`lp-row lp-tree-session-row${memberInfo ? " lp-collab-member-row" : ""}`}
+				key={synthetic ? `conv:${s.convId}` : s.path}
+				onContextMenu={(e) =>
+					openSessionMenu(
+						e,
+						synthetic
+							? {
+									id: s.convId ?? "",
+									kind: "running",
+									label: name,
+									...(s.sessionId ? { sessionId: s.sessionId } : {}),
+								}
+							: {
+									id: s.path,
+									kind: "history",
+									label: name,
+									pinned: s.pinned,
+									...(s.sessionId ? { sessionId: s.sessionId } : {}),
+								},
+					)
+				}
 			>
 				<button
 					type="button"
@@ -777,6 +1137,14 @@ export const LeftPanel = memo(function LeftPanel({
 					title={state ? name + "\n" + label : name}
 					onClick={() => {
 						if (renaming) return;
+						if (synthetic) {
+							if (active) {
+								onReturnToChat?.();
+								return;
+							}
+							if (s.convId) panelSend({ type: "switch_conversation", id: s.convId });
+							return;
+						}
 						if (active) {
 							if (pendingSessionPath) {
 								beginSwitchTrace({ source: "left-panel", targetPath: s.path });
@@ -824,6 +1192,12 @@ export const LeftPanel = memo(function LeftPanel({
 								aria-label={t("loadingSession")}
 								title={t("loadingSession")}
 							/>
+						) : visibleCollabLabel ? (
+							<span
+								className={`lp-collab-task-status ${memberInfo?.latestTask?.status ?? ""}${memberInfo?.latestTask?.pending ? ` pending-${memberInfo.latestTask.pending}` : ""}`}
+							>
+								{visibleCollabLabel}
+							</span>
 						) : state ? (
 							<span role="img" aria-label={label} className={`lp-status ${state}`}>
 								{state === "waiting" ? <LuCirclePause /> : state === "failed" ? <LuCircleAlert /> : null}
@@ -836,57 +1210,403 @@ export const LeftPanel = memo(function LeftPanel({
 						)}
 					</span>
 				</button>
-				<span className="lp-session-actions">
-					<button
-						type="button"
-						className="lp-session-action lp-pin"
-						title={pinned ? t("unpinSession") : t("pinSession")}
-						aria-label={pinned ? t("unpinSession") : t("pinSession")}
-						aria-pressed={pinned}
-						onClick={(e) => {
-							e.stopPropagation();
-							panelSend({ type: "pin_session", path: s.path, pinned: !pinned });
-						}}
-					>
-						{pinned ? <LuPinOff /> : <LuPin />}
-					</button>
-					<button
-						type="button"
-						className="lp-session-action lp-archive"
-						title={t("archiveSession")}
-						aria-label={t("archiveSession")}
-						onClick={(e) => {
-							e.stopPropagation();
-							archiveSessionWithUndo(s.path, name, pinned);
-						}}
-					>
-						<LuArchive />
-					</button>
-				</span>
+				{!synthetic && (
+					<span className="lp-session-actions">
+						<button
+							type="button"
+							className="lp-session-action lp-pin"
+							title={pinned ? t("unpinSession") : t("pinSession")}
+							aria-label={pinned ? t("unpinSession") : t("pinSession")}
+							aria-pressed={pinned}
+							onClick={(e) => {
+								e.stopPropagation();
+								panelSend({ type: "pin_session", path: s.path, pinned: !pinned });
+							}}
+						>
+							{pinned ? <LuPinOff /> : <LuPin />}
+						</button>
+						<button
+							type="button"
+							className="lp-session-action lp-archive"
+							title={t("archiveSession")}
+							aria-label={t("archiveSession")}
+							aria-busy={pendingArchive.has(s.path) || undefined}
+							disabled={pendingArchive.has(s.path)}
+							onClick={(e) => {
+								e.stopPropagation();
+								archiveSessionWithUndo(s.path, name, pinned);
+							}}
+						>
+							<LuArchive />
+						</button>
+					</span>
+				)}
 				{renderLeftSessions()}
 			</div>
 		);
 	};
 
 	// Keep the active row in the five-row preview, in chronological order.
-	const renderList = (rows: SessionSummary[], all: boolean, toggle: () => void) => {
-		const extra = rows.length - DEFAULT_VISIBLE_SESSIONS;
-		if (extra <= 0) return rows.map(renderSessionRow);
-		const shown = all ? rows : rows.slice(0, DEFAULT_VISIBLE_SESSIONS);
-		if (!all && currentFile && !shown.some((s) => s.path === currentFile)) {
-			const current = rows.find((s) => s.path === currentFile);
-			if (current) shown[shown.length - 1] = current;
+	// Children of a parent session (collaboration members) render nested under
+	// the parent and do NOT consume the root preview's five slots.
+	const renderList = (rows: SessionSummary[], all: boolean, toggle: () => void, projectCwd?: string) => {
+		const st = projectCwd ? collabFor(projectCwd) : undefined;
+		const links = st?.links ?? [];
+		const tasks = st?.tasks ?? [];
+		const memberIds = new Set(links.map((l) => l.childSessionId));
+		// Merge running conversation instances into the history rows by stable
+		// sessionId so a newly created member is visible/controllable before its
+		// first assistant message is persisted, without duplicating after landing.
+		const mergedRows: LeftRow[] = [...rows];
+		if (projectCwd) {
+			const norm = normalizeCollabCwd(projectCwd);
+			const seenSessions = new Set(mergedRows.map((r) => r.sessionId).filter(Boolean) as string[]);
+			const seenPaths = new Set(mergedRows.map((r) => r.path).filter(Boolean));
+			for (const conv of conversations) {
+				if (!conv.sessionId) continue;
+				if (conv.isSubagent || conv.isEphemeral) continue;
+				if (normalizeCollabCwd(conv.cwd) !== norm) continue;
+				if (seenSessions.has(conv.sessionId)) continue;
+				if (conv.sessionFile && seenPaths.has(conv.sessionFile)) continue;
+				mergedRows.push({
+					path: conv.sessionFile ?? "",
+					sessionId: conv.sessionId,
+					firstMessage: conv.title,
+					messageCount: conv.messageCount,
+					modified: Date.now(),
+					cwd: conv.cwd,
+					convId: conv.id,
+					synthetic: !conv.sessionFile,
+				});
+				seenSessions.add(conv.sessionId);
+				if (conv.sessionFile) seenPaths.add(conv.sessionFile);
+			}
+		}
+		if (!projectCwd || memberIds.size === 0) {
+			const extra = mergedRows.length - DEFAULT_VISIBLE_SESSIONS;
+			if (extra <= 0) return mergedRows.map((row) => renderSessionRow(row));
+			const shown = all ? mergedRows : mergedRows.slice(0, DEFAULT_VISIBLE_SESSIONS);
+			if (!all && currentFile && !shown.some((s) => s.path === currentFile)) {
+				const current = mergedRows.find((s) => s.path === currentFile);
+				if (current) shown[shown.length - 1] = current;
+			}
+			return (
+				<>
+					{shown.map((row) => renderSessionRow(row))}
+					<button type="button" className={all ? "lp-tree-less" : "lp-tree-more"} aria-expanded={all} onClick={toggle}>
+						{all ? <LuChevronUp /> : <LuChevronDown />}
+						<span>{all ? t("collapseMsg") : t("showMoreSessions", { n: extra })}</span>
+					</button>
+				</>
+			);
+		}
+		const rowsBySessionId = new Map<string, LeftRow>();
+		for (const r of mergedRows) if (r.sessionId) rowsBySessionId.set(r.sessionId, r);
+		const memberParent = new Map(links.map((l) => [l.childSessionId, l.parentSessionId]));
+		// Members whose parent is missing (beyond truncation / deleted) keep an
+		// independent entry instead of vanishing from the list.
+		const roots = mergedRows.filter((r) => {
+			if (!r.sessionId || !memberIds.has(r.sessionId)) return true;
+			const parent = memberParent.get(r.sessionId);
+			return !parent || !rowsBySessionId.has(parent);
+		});
+		const extra = roots.length - DEFAULT_VISIBLE_SESSIONS;
+		const shownRoots = extra <= 0 ? roots : all ? roots : roots.slice(0, DEFAULT_VISIBLE_SESSIONS);
+		if (extra > 0 && !all) {
+			// Keep the current root visible: directly when it's a root row, or via
+			// the parent of the currently selected member (history path or active conv).
+			let currentRootSid: string | undefined;
+			const curRow =
+				mergedRows.find((r) => currentFile && r.path === currentFile) ??
+				(activeConversationId ? mergedRows.find((r) => r.convId === activeConversationId) : undefined);
+			if (curRow?.sessionId) {
+				if (memberIds.has(curRow.sessionId)) currentRootSid = memberParent.get(curRow.sessionId);
+				else currentRootSid = curRow.sessionId;
+			}
+			if (currentRootSid && !shownRoots.some((s) => s.sessionId === currentRootSid)) {
+				const rootRow = roots.find((s) => s.sessionId === currentRootSid);
+				if (rootRow) shownRoots[shownRoots.length - 1] = rootRow;
+			}
 		}
 		return (
 			<>
-				{shown.map(renderSessionRow)}
-				<button type="button" className={all ? "lp-tree-less" : "lp-tree-more"} aria-expanded={all} onClick={toggle}>
-					{all ? <LuChevronUp /> : <LuChevronDown />}
-					<span>{all ? t("collapseMsg") : t("showMoreSessions", { n: extra })}</span>
-				</button>
+				{shownRoots.map((root) => {
+					const children = root.sessionId ? links.filter((l) => l.parentSessionId === root.sessionId) : [];
+					if (children.length === 0) return renderSessionRow(root);
+					const expanded = collabExpanded.has(root.sessionId!);
+					let runningCount = 0;
+					let pendingCount = 0;
+					for (const l of children) {
+						const latest = tasks.filter((x) => x.linkId === l.linkId).sort((a, b) => b.createdAt - a.createdAt)[0];
+						if (latest && (latest.status === "running" || latest.status === "starting")) {
+							runningCount += 1;
+							if (latest.pending) pendingCount += 1;
+						}
+					}
+					return (
+						<div key={root.sessionId ?? root.path} className="lp-collab-group">
+							<div className="lp-collab-root">
+								<button
+									type="button"
+									className="lp-collab-toggle"
+									aria-expanded={expanded}
+									aria-label={expanded ? t("collapseSection") : t("expandSection")}
+									onClick={(e) => {
+										e.stopPropagation();
+										setCollabExpanded((prev) => {
+											const next = new Set(prev);
+											if (next.has(root.sessionId!)) next.delete(root.sessionId!);
+											else next.add(root.sessionId!);
+											return next;
+										});
+									}}
+								>
+									{expanded ? <LuChevronDown /> : <LuChevronRight />}
+								</button>
+								{renderSessionRow(root)}
+								{(runningCount > 0 || pendingCount > 0) && (
+									<span className="lp-collab-running-count" title={`${t("collabMembersLabel")} ${children.length}`}>
+										{runningCount > 0 ? t("collabMemberRunningCount", { n: runningCount }) : ""}
+										{pendingCount > 0 ? ` · ${t("collabPendingLabel")} ${pendingCount}` : ""}
+									</span>
+								)}
+							</div>
+							{expanded &&
+								children.map((link) => {
+									const child = rowsBySessionId.get(link.childSessionId);
+									if (!child) return null;
+									const latest = tasks
+										.filter((x) => x.linkId === link.linkId)
+										.sort((a, b) => b.createdAt - a.createdAt)[0];
+									return (
+										<div key={child.sessionId ?? child.path} className="lp-collab-member">
+											{renderSessionRow(child, { latestTask: latest })}
+										</div>
+									);
+								})}
+						</div>
+					);
+				})}
+				{extra > 0 && (
+					<button type="button" className={all ? "lp-tree-less" : "lp-tree-more"} aria-expanded={all} onClick={toggle}>
+						{all ? <LuChevronUp /> : <LuChevronDown />}
+						<span>{all ? t("collapseMsg") : t("showMoreSessions", { n: extra })}</span>
+					</button>
+				)}
 			</>
 		);
 	};
+
+	const renderCollabDialog = () => {
+		if (!collabDialog) return null;
+		const dialog = collabDialog;
+		const close = () => setCollabDialog(null);
+		const setDialogError = (error: string) => setCollabDialog((cur) => (cur ? { ...cur, error } : cur));
+		const run = async () => {
+			if (dialog.kind === "new") {
+				const name = collabName.trim();
+				const instruction = collabInstruction.trim();
+				if (!name || !instruction || !dialog.parentSessionId) {
+					setDialogError(t("collabRequestFailed"));
+					return;
+				}
+				const ack = await sendCollab({
+					kind: "create",
+					parentSessionId: dialog.parentSessionId,
+					name,
+					instruction,
+					projectCwd: dialog.projectCwd,
+				});
+				if (ack?.ok) {
+					const pid = dialog.parentSessionId;
+					setCollabExpanded((prev) => (prev.has(pid) ? prev : new Set(prev).add(pid)));
+					close();
+				} else setDialogError(ack?.error || ack?.errorCode || t("collabRequestFailed"));
+				return;
+			}
+			if (dialog.kind === "attach") {
+				if (!collabPick || !dialog.parentSessionId) return;
+				const st = collabFor(dialog.projectCwd);
+				const ack = await sendCollab({
+					kind: "attach",
+					parentSessionId: dialog.parentSessionId,
+					childSessionId: collabPick,
+					...(st ? { expectedRevision: st.revision } : {}),
+					projectCwd: dialog.projectCwd,
+				});
+				if (ack?.ok) {
+					const pid = dialog.parentSessionId;
+					setCollabExpanded((prev) => (prev.has(pid) ? prev : new Set(prev).add(pid)));
+					close();
+				} else setDialogError(ack?.error || ack?.errorCode || t("collabRequestFailed"));
+				return;
+			}
+			if (dialog.kind === "steer") {
+				const instruction = collabInstruction.trim();
+				if (!instruction || !dialog.taskId) return;
+				const ack = await sendCollab({
+					kind: "steer",
+					taskId: dialog.taskId,
+					instruction,
+					projectCwd: dialog.projectCwd,
+				});
+				if (ack?.ok) close();
+				else setDialogError(ack?.error || ack?.errorCode || t("collabRequestFailed"));
+				return;
+			}
+			close();
+		};
+		let body: React.ReactNode = null;
+		if (dialog.kind === "new") {
+			body = (
+				<>
+					<label className="lp-collab-field">
+						<span>{t("collabNameLabel")}</span>
+						<input
+							autoFocus
+							value={collabName}
+							onChange={(e) => setCollabName(e.target.value)}
+							placeholder={t("collabNameLabel")}
+						/>
+					</label>
+					<label className="lp-collab-field">
+						<span>{t("collabInstructionLabel")}</span>
+						<textarea
+							rows={5}
+							value={collabInstruction}
+							onChange={(e) => setCollabInstruction(e.target.value)}
+							placeholder={t("collabInstructionLabel")}
+						/>
+					</label>
+				</>
+			);
+		} else if (dialog.kind === "attach") {
+			const st = collabFor(dialog.projectCwd);
+			const memberIds = new Set((st?.links ?? []).map((l) => l.childSessionId));
+			const parentIds = new Set((st?.links ?? []).map((l) => l.parentSessionId));
+			const seen = new Set<string>();
+			const candidates: SessionSummary[] = [];
+			for (const list of [sessions, projectSessions[dialog.projectCwd] ?? [], pinnedSessions]) {
+				for (const item of list) {
+					if (!item.sessionId || seen.has(item.path)) continue;
+					seen.add(item.path);
+					if (item.sessionId === dialog.parentSessionId) continue;
+					if (memberIds.has(item.sessionId)) continue;
+					if (parentIds.has(item.sessionId)) continue;
+					candidates.push(item);
+				}
+			}
+			body = (
+				<>
+					{candidates.length === 0 ? (
+						<div className="lp-collab-empty">{t("collabNoCandidates")}</div>
+					) : (
+						<div className="lp-collab-candidates">
+							{candidates.map((cand) => (
+								<label key={cand.path} className="lp-collab-candidate">
+									<input
+										type="radio"
+										name="collab-attach-target"
+										checked={collabPick === cand.sessionId}
+										onChange={() => setCollabPick(cand.sessionId!)}
+									/>
+									<span className="lp-collab-candidate-title">{displayName(cand)}</span>
+									<span className="lp-collab-candidate-time">
+										{formatRelativeTime(cand.modified, now, locale === "zh" ? "zh" : "en")}
+									</span>
+								</label>
+							))}
+						</div>
+					)}
+				</>
+			);
+		} else if (dialog.kind === "steer") {
+			body = (
+				<label className="lp-collab-field">
+					<span>{t("collabSteerTitle")}</span>
+					<textarea
+						autoFocus
+						rows={4}
+						value={collabInstruction}
+						onChange={(e) => setCollabInstruction(e.target.value)}
+						placeholder={t("collabSteerTitle")}
+					/>
+				</label>
+			);
+		} else if (dialog.kind === "task") {
+			body = (
+				<div className="lp-collab-task-detail">
+					<div className="lp-collab-task-title">{dialog.title}</div>
+					<div className="lp-collab-task-status-line">{dialog.status}</div>
+					<div className="lp-collab-task-section">{t("collabTaskInstruction")}</div>
+					<pre className="lp-collab-task-text">{dialog.instructionText ?? t("loading")}</pre>
+					{dialog.resultText !== undefined ? (
+						<>
+							<div className="lp-collab-task-section">{t("collabTaskResult")}</div>
+							<pre className="lp-collab-task-text">{dialog.resultText}</pre>
+						</>
+					) : dialog.resultError ? (
+						<>
+							<div className="lp-collab-task-section">{t("collabTaskResult")}</div>
+							<div className="lp-collab-empty">{dialog.resultError}</div>
+						</>
+					) : null}
+				</div>
+			);
+		}
+		return (
+			<div
+				className="lp-collab-dialog-backdrop"
+				role="dialog"
+				aria-modal="true"
+				onClick={(e) => {
+					if (e.target === e.currentTarget) close();
+				}}
+			>
+				<div className="lp-collab-dialog">
+					<div className="lp-collab-dialog-title">
+						{dialog.kind === "new"
+							? t("collabNewTitle")
+							: dialog.kind === "attach"
+								? t("collabAttachTitle")
+								: dialog.kind === "steer"
+									? t("collabSteerTitle")
+									: t("collabTaskTitle")}
+					</div>
+					{body}
+					{dialog.error && <div className="lp-collab-dialog-error">{dialog.error}</div>}
+					<div className="lp-collab-dialog-actions">
+						<button type="button" className="lp-collab-btn" onClick={close}>
+							{dialog.kind === "task" ? t("close") : t("collabDialogCancel")}
+						</button>
+						{dialog.kind !== "task" && (
+							<button
+								type="button"
+								className="lp-collab-btn primary"
+								disabled={dialog.kind === "attach" && !collabPick}
+								onClick={() => void run()}
+							>
+								{t("collabDialogConfirm")}
+							</button>
+						)}
+					</div>
+				</div>
+			</div>
+		);
+	};
+
+	const currentSessionSummary = currentFile
+		? [...sessions, ...Object.values(projectSessions).flat(), ...pinnedSessions].find((x) => x.path === currentFile)
+		: undefined;
+	const currentMemberLink = (() => {
+		const sid = currentSessionSummary?.sessionId;
+		if (!sid || !currentFile) return undefined;
+		const st = collabFor(projectCwdOfPath(currentFile));
+		return st?.links.find((l) => l.childSessionId === sid);
+	})();
+	const currentParentSummary = currentMemberLink
+		? findSessionSummaryById(currentMemberLink.parentSessionId)
+		: undefined;
 
 	return (
 		<aside className="panel panel-left lp-panel">
@@ -950,6 +1670,31 @@ export const LeftPanel = memo(function LeftPanel({
 					</div>
 				)}
 			</nav>
+			{currentMemberLink && (
+				<div className="lp-collab-banner">
+					<span className="lp-collab-banner-text">
+						{t("collabParentLabel")}:{" "}
+						{currentParentSummary ? displayName(currentParentSummary) : currentMemberLink.parentSessionId.slice(0, 8)}
+					</span>
+					<button
+						type="button"
+						className="lp-collab-btn"
+						onClick={() => {
+							if (currentParentSummary) panelSend({ type: "switch_session", path: currentParentSummary.path });
+						}}
+					>
+						{t("collabBackToParent")}
+					</button>
+				</div>
+			)}
+			{collabError && (
+				<div className="lp-collab-error" role="alert">
+					<span>{collabError}</span>
+					<button type="button" onClick={() => setCollabError(null)} aria-label={t("close")}>
+						×
+					</button>
+				</div>
+			)}
 			{pinnedSessions.length > 0 && (
 				<div className="lp-section pinned-sessions-section">
 					<button
@@ -995,8 +1740,8 @@ export const LeftPanel = memo(function LeftPanel({
 						);
 						const showAllSessions = showAllProjectSessions.has(p.path);
 						return (
-							<div className="lp-tree-project" key={p.path}>
-								<div className="lp-row lp-tree-project-row">
+							<div className="lp-tree-project" key={p.path} data-project-path={p.path}>
+								<div className="lp-row lp-tree-project-row" onDragStart={(e) => e.preventDefault()}>
 									<button
 										type="button"
 										className={`project-item ${activeProject ? "active" : ""}`}
@@ -1046,13 +1791,17 @@ export const LeftPanel = memo(function LeftPanel({
 										) : projectHistory.length === 0 ? (
 											<div className="panel-empty lp-tree-empty">{t("noHistory")}</div>
 										) : (
-											renderList(projectHistory, showAllSessions, () =>
-												setShowAllProjectSessions((prev) => {
-													const next = new Set(prev);
-													if (showAllSessions) next.delete(p.path);
-													else next.add(p.path);
-													return next;
-												}),
+											renderList(
+												projectHistory,
+												showAllSessions,
+												() =>
+													setShowAllProjectSessions((prev) => {
+														const next = new Set(prev);
+														if (showAllSessions) next.delete(p.path);
+														else next.add(p.path);
+														return next;
+													}),
+												p.path,
 											)
 										)}
 									</div>
@@ -1103,6 +1852,21 @@ export const LeftPanel = memo(function LeftPanel({
 					</button>
 				</div>
 			)}
+			{projectDragOverlay &&
+				typeof document !== "undefined" &&
+				createPortal(
+					<div
+						ref={projectDragOverlayRef}
+						className="lp-project-drag-float"
+						style={{ transform: `translate3d(${projectDragOverlay.x}px, ${projectDragOverlay.y}px, 0)` }}
+						aria-hidden="true"
+					>
+						<LuFolder className="project-icon" />
+						<span className="project-name">{projectDragOverlay.name}</span>
+					</div>,
+					document.body,
+				)}
+			{renderCollabDialog()}
 			{pendingConfirm && (
 				<ConfirmDialog
 					title={pendingConfirm.title}

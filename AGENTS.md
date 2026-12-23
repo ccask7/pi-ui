@@ -21,7 +21,7 @@ Ccui 是 pi coding agent SDK 的 Web 界面：React 19 + Vite 前端，Node + Ex
 ## 3. 不可违反的约定
 
 - **协议单源**：新增/修改 wire 消息只改 `server/protocol.ts` 的类型定义，`web/src/types.ts` 保持 re-export shim；两端 dispatch/onmessage switch 同步处理。
-- **i18n**：用户可见文案走 `useT()`；新增 key 同步 `zh`、`en` 和 `locales/*.json` 的 8 个语言包，顺序与 `zh` 对齐。文案 value 只用字符串字面量（可用 `+` 续行），修改后跑 `npm run i18n:diff`。
+- **i18n**：用户可见文案走 `useT()`；新增 key 同步 `zh`、`en` 两个内置 locale（`en` 的类型锁全键）。`locales/*.json` 的 8 个扩展语言包是可选翻译：允许缺 key（自动回退英文），已有条目须 key 属于核心、非空、占位符匹配且相对顺序与 `zh` 一致；删除核心 key 时同步清理语言包里的过期条目。文案 value 只用字符串字面量（可用 `+` 续行），修改后跑 `npm run i18n:diff`。
 - **样式**：共享样式在 `web/src/styles.css`，按组件分区并使用已定义的 CSS 变量；主题是完整样式表。已刻意移除手机端适配，不新增移动端断点。
 - **URL**：前端新增 `/ws`、`/api/*`、`/plugins/*`、`/themes/*` 地址必须用 `web/src/base-url.ts` 的 `appUrl()`。
 - **Agent 工具**：新增可开关工具时同步 `server/tool-manager.ts` 目录、`server/agent-service.ts` 注册及 `tests/unit/tool-registration.test.ts` 工厂清单；不要把大内容放进 toolResult `details`。
@@ -45,7 +45,7 @@ Ccui 是 pi coding agent SDK 的 Web 界面：React 19 + Vite 前端，Node + Ex
 
 ## 5. 常用命令与验证
 
-在 `app/` 下执行：
+在 `app/` 下按改动选用以下命令。日常验收与提交前检查以 `docs/development.md` 为准，`docs/project-guide.md` 中的旧检查清单仅作历史参考。
 
 ```bash
 npm run dev             # 后端 :8788 + 前端 :5173
@@ -58,7 +58,9 @@ npm run test:smoke      # 按改动风险执行；协议/共享核心改动不�
 npm run i18n:diff       # 文案改动必跑
 ```
 
-迭代时先跑相关单测或协议测试；收尾按 `docs/development.md` 完成对应检查。测试输出只保留相关错误，完整日志可落临时文件后按需查看。
+- 制定方案和验收时区分轻量、常规和核心改动。优先验证常用路径和关键异常。本次改动涉及的数据损坏、权限越界、会话串台、核心功能失效即使罕见也必须处理。
+- 超长上下文压测、重复性能采样等仅用于专项优化、复现已知问题或用户明确要求。不要无依据地增加指标、平台或测试组合。保留已有低成本回归测试。
+- 迭代时先跑相关测试，输入未变可复用已通过的结果。达到验收目标即收尾，无关问题单独记录。正式发布保留完整发布检查。简要报告结果、失败和未验证项，完整日志可落临时文件。
 
 ## 6. 提交与发布
 

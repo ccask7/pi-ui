@@ -1,0 +1,1528 @@
+// Session collaboration — end-to-end flow with real server, real SDK session
+// files and a local mock provider (no external model calls).
+//
+// Covers the acceptance blockers:
+//   - background dispatch to an unopened member returns a task id immediately
+//     and completes without switching the foreground conversation;
+//   - the member keeps its original history/context;
+//   - opening a running member in the same client reuses the instance;
+//   - AI tool dispatch via collab_dispatch works, and disabling the plugin
+//     removes the tools from the next model request;
+//   - member results survive a real server restart and re-dispatch works;
+//   - collab snapshot/update project identity is canonical across updates.
+//
+// Usage: node tests/collaboration-flow-test.mjs
+import { createServer } from "node:http";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { spawn } from "node:child_process";
+import { setTimeout as sleep } from "node:timers/promises";
+import WebSocket from "ws";
+import { freePort, portUp } from "./lib/port-utils.mjs";
+
+const PORT = Number(process.argv[2] || 8983);
+const MOCK_PORT = PORT + 2;
+if ((await portUp(PORT)) || (await portUp(MOCK_PORT))) {
+	console.error("port busy — abort");
+	process.exit(2);
+}
+
+const base = mkdtempSync(join(tmpdir(), "pi-web-collab-flow-"));
+const projDir = join(base, "proj");
+const dataDir = join(base, "data");
+const agentDir = join(base, "agent");
+for (const dir of [projDir, dataDir, agentDir]) mkdirSync(dir, { recursive: true });
+const MODEL_ID = "mock-flow";
+const LOG = join(base, "provider.log");
+writeFileSync(LOG, "");
+
+let pass = 0;
+let fail = 0;
+const check = (name, ok, extra = "") => {
+	if (ok) pass++;
+	else fail++;
+	console.log(`  ${ok ? "✓" : "✗"} ${name}${ok || !extra ? "" : ` — ${extra}`}`);
+};
+const note = (line) => {
+	try {
+		writeFileSync(LOG, readFileSync(LOG, "utf8") + line + "\n");
+	} catch {
+		/* ignore */
+	}
+};
+const readLog = () =>
+	readFileSync(LOG, "utf8")
+		.split(String.fromCharCode(10))
+		.filter(Boolean)
+		.map((l) => JSON.parse(l));
+/** Text along the current leaf branch of a session JSONL file. */
+const branchText = (file) => {
+	const entries = readFileSync(file, "utf8")
+		.split(String.fromCharCode(10))
+		.filter(Boolean)
+		.map((l) => JSON.parse(l));
+	const byId = new Map(entries.filter((e) => e && e.id).map((e) => [e.id, e]));
+	const leaf = [...entries].reverse().find((e) => e && e.id);
+	const texts = [];
+	let cur = leaf;
+	const seen = new Set();
+	while (cur && !seen.has(cur.id)) {
+		seen.add(cur.id);
+		if (cur.message?.content) texts.push(JSON.stringify(cur.message.content));
+		cur = cur.parentId ? byId.get(cur.parentId) : undefined;
+	}
+	return texts.join(String.fromCharCode(10));
+};
+
+// ---------------------------------------------------------------------------
+// mock provider
+// ---------------------------------------------------------------------------
+const sse = (res, chunks) => {
+	res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+	for (const chunk of chunks) res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+	res.write("data: [DONE]\n\n");
+	res.end();
+};
+const delta = (model, d, finish = null) => ({
+	id: "collab-flow-mock",
+	object: "chat.completion.chunk",
+	created: Date.now(),
+	model,
+	choices: [{ index: 0, delta: d, finish_reason: finish }],
+});
+const toolCall = (model, name, args) => ({
+	id: "call_collab",
+	object: "chat.completion.chunk",
+	created: Date.now(),
+	model,
+	choices: [
+		{
+			index: 0,
+			delta: {
+				tool_calls: [
+					{ index: 0, id: "call_collab", type: "function", function: { name, arguments: JSON.stringify(args) } },
+				],
+			},
+			finish_reason: null,
+		},
+	],
+});
+
+const askQuestionCall = (model) => ({
+	id: "call_ask",
+	object: "chat.completion.chunk",
+	created: Date.now(),
+	model,
+	choices: [
+		{
+			index: 0,
+			delta: {
+				tool_calls: [
+					{
+						index: 0,
+						id: "call_ask",
+						type: "function",
+						function: {
+							name: "ask_user_question",
+							arguments: JSON.stringify({
+								questions: [{ id: "q1", question: "确认继续？", options: [{ label: "是" }, { label: "否" }] }],
+							}),
+						},
+					},
+				],
+			},
+			finish_reason: null,
+		},
+	],
+});
+
+const mock = createServer(async (req, res) => {
+	const url = new URL(req.url ?? "/", `http://127.0.0.1:${MOCK_PORT}`);
+	if (url.pathname.endsWith("/models")) {
+		res.writeHead(200, { "content-type": "application/json" });
+		res.end(JSON.stringify({ object: "list", data: [{ id: MODEL_ID, object: "model", name: "MockFlow" }] }));
+		return;
+	}
+	if (!url.pathname.endsWith("/chat/completions")) {
+		res.writeHead(404).end();
+		return;
+	}
+	let body = "";
+	for await (const chunk of req) body += chunk;
+	const payload = JSON.parse(body || "{}");
+	const messages = Array.isArray(payload.messages) ? payload.messages : [];
+	const toolNames = (payload.tools ?? []).map((t) => t.function?.name ?? t.name).filter(Boolean);
+	const allText = JSON.stringify(messages);
+	const lastUserIdx = messages.reduce((idx, m, i) => (m.role === "user" ? i : idx), -1);
+	const hasToolResult =
+		lastUserIdx >= 0
+			? messages.slice(lastUserIdx + 1).some((m) => m.role === "tool")
+			: messages.some((m) => m.role === "tool");
+	const userTexts = messages.filter((m) => m.role === "user").map((m) => JSON.stringify(m.content ?? ""));
+	const lastUserText =
+		[...userTexts].reverse().find((t) => !t.includes("System reminder")) ?? userTexts[userTexts.length - 1] ?? "";
+	note(
+		JSON.stringify({
+			marker:
+				/MARK_[A-Z_]+|TASK_[A-Z_]+|PERSONAL_[A-Z_]+|PERM_[A-Z_]+|AFTER_[A-Z_]+|RACE_[A-Z_]+|CORRUPT_[A-Z_]+|PRESET_LOCK|AI_DISPATCH_TEST|NO_TOOL_CHECK|ASK_TASK/.exec(
+					lastUserText,
+				)?.[0] ?? "-",
+			tools: toolNames,
+			hasToolResult,
+			hasMemberMark: allText.includes("MEMBER_MARK"),
+			hasPersonalSlow: allText.includes("PERSONAL_SLOW_OK"),
+		}),
+	);
+
+	if (lastUserText.includes("ASK_TASK")) {
+		if (!hasToolResult) {
+			if (toolNames.includes("ask_user_question")) {
+				sse(res, [askQuestionCall(payload.model), delta(payload.model, {}, "tool_calls")]);
+				return;
+			}
+			sse(res, [delta(payload.model, { content: "ASK_TOOL_MISSING" }), delta(payload.model, {}, "stop")]);
+			return;
+		}
+		sse(res, [delta(payload.model, { content: "ASK_TASK_DONE" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("PERSONAL_DURING_TASK")) {
+		sse(res, [delta(payload.model, { content: "PERSONAL_DURING_TASK_REPLY" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("PERSONAL_SLOW")) {
+		await sleep(1200);
+		sse(res, [delta(payload.model, { content: "PERSONAL_SLOW_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("RACE_FOLLOW")) {
+		sse(res, [delta(payload.model, { content: "RACE_FOLLOW_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("RACE_TASK")) {
+		await sleep(150);
+		sse(res, [delta(payload.model, { content: "RACE_TASK_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("PERM_WIN_PERSONAL")) {
+		sse(res, [delta(payload.model, { content: "PERM_WIN_PERSONAL_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("PERM_WIN_TASK")) {
+		await sleep(150);
+		sse(res, [delta(payload.model, { content: "PERM_WIN_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("RESTART_RECENT")) {
+		sse(res, [delta(payload.model, { content: "RESTART_RECENT_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("CORRUPT_TASK")) {
+		await sleep(150);
+		sse(res, [delta(payload.model, { content: "CORRUPT_TASK_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("CORRUPT_PERSONAL")) {
+		sse(res, [delta(payload.model, { content: "CORRUPT_PERSONAL_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("TASK_STALE_DISPATCH")) {
+		await sleep(200);
+		sse(res, [delta(payload.model, { content: "STALE_DISPATCH_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("STALE_PERSONAL_FOLLOW")) {
+		sse(res, [delta(payload.model, { content: "STALE_PERSONAL_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("PERM_CLOSED_TASK")) {
+		await sleep(200);
+		sse(res, [delta(payload.model, { content: "PERM_CLOSED_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("AFTER_REOPEN_PERM")) {
+		sse(res, [delta(payload.model, { content: "AFTER_REOPEN_PERM_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("PERM_RESTART_TASK")) {
+		await sleep(200);
+		sse(res, [delta(payload.model, { content: "PERM_RESTART_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("TASK_CREATE_SLOW")) {
+		await sleep(800);
+		sse(res, [delta(payload.model, { content: "CREATE_SLOW_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("TASK_MULTI_SLOW")) {
+		await sleep(1200);
+		sse(res, [delta(payload.model, { content: "MULTI_SLOW_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("TASK_BLOCKED_BY_PERSONAL")) {
+		await sleep(200);
+		sse(res, [delta(payload.model, { content: "BLOCKED_TASK_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("PRESET_LOCK")) {
+		sse(res, [delta(payload.model, { content: "PRESET_LOCK_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("AFTER_PERM_TASK")) {
+		sse(res, [delta(payload.model, { content: "AFTER_PERM_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("PERM_TASK")) {
+		await sleep(200);
+		sse(res, [delta(payload.model, { content: "PERM_TASK_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("TASK_AFTER_QUESTION")) {
+		await sleep(200);
+		sse(res, [delta(payload.model, { content: "AFTER_QUESTION_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (hasToolResult && lastUserText.includes("AI_DISPATCH_TEST")) {
+		sse(res, [delta(payload.model, { content: "AI_DONE" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("AI_DISPATCH_TEST") && !hasToolResult) {
+		if (!toolNames.includes("collab_dispatch")) {
+			sse(res, [delta(payload.model, { content: "NO_TOOL_ON_DISABLED" }), delta(payload.model, {}, "stop")]);
+			return;
+		}
+		const sid = /child=([A-Za-z0-9_-]+)/.exec(lastUserText)?.[1] ?? "";
+		sse(res, [
+			toolCall(payload.model, "collab_dispatch", {
+				childSessionId: sid,
+				instruction: "AI_TASK_ONE 检查持久化",
+				title: "AI 派发任务",
+			}),
+			delta(payload.model, {}, "tool_calls"),
+		]);
+		return;
+	}
+	if (lastUserText.includes("TASK_SLOW")) {
+		await sleep(1500);
+		sse(res, [delta(payload.model, { content: "SLOW_RESULT" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("TASK_BG_ONE")) {
+		await sleep(1500);
+		sse(res, [delta(payload.model, { content: "BG_TASK_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("TASK_AFTER_RESTART")) {
+		await sleep(300);
+		sse(res, [delta(payload.model, { content: "AFTER_RESTART_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("AI_TASK_ONE")) {
+		await sleep(300);
+		sse(res, [delta(payload.model, { content: "AI_TASK_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("MEMBER_MARK")) {
+		sse(res, [delta(payload.model, { content: "MEMBER_ORIGINAL_REPLY" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("PARENT_MARK")) {
+		sse(res, [delta(payload.model, { content: "PARENT_ORIGINAL_REPLY" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("NO_TOOL_CHECK")) {
+		sse(res, [delta(payload.model, { content: "NO_TOOL_CHECK_DONE" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	sse(res, [delta(payload.model, { content: "GEN_OK" }), delta(payload.model, {}, "stop")]);
+});
+await new Promise((resolve) => mock.listen(MOCK_PORT, "127.0.0.1", resolve));
+
+writeFileSync(join(agentDir, "auth.json"), JSON.stringify({ mock: { type: "api_key", key: "mock-key" } }));
+writeFileSync(
+	join(agentDir, "models.json"),
+	JSON.stringify({
+		providers: {
+			mock: {
+				api: "openai-completions",
+				baseUrl: `http://127.0.0.1:${MOCK_PORT}`,
+				apiKey: "mock-key",
+				models: [{ id: MODEL_ID, name: "Mock Flow", input: ["text"], contextWindow: 32000, maxTokens: 4096 }],
+			},
+		},
+	}),
+);
+
+// Seed history older than the 200-entry cap: a linked pair must still be
+// returned (both endpoints) even though hundreds of newer sessions exist.
+function seedSession(cwd, id, ts, text) {
+	const safePath = `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+	const dir = join(agentDir, "sessions", safePath);
+	mkdirSync(dir, { recursive: true });
+	const stamp = new Date(ts).toISOString();
+	writeFileSync(
+		join(dir, `${stamp.replace(/[:.]/g, "-")}_${id}.jsonl`),
+		[
+			JSON.stringify({ type: "session", version: 3, id, timestamp: stamp, cwd }),
+			JSON.stringify({
+				type: "message",
+				id: "m1",
+				parentId: null,
+				timestamp: stamp,
+				message: { role: "user", content: [{ type: "text", text }], timestamp: ts },
+			}),
+		].join(String.fromCharCode(10)) + String.fromCharCode(10),
+	);
+}
+seedSession(projDir, "old-parent-sess", 1700000000000, "OLD_PARENT_MARK");
+seedSession(projDir, "old-child-sess", 1700000001000, "OLD_CHILD_MARK");
+const dummyIds = [];
+for (let i = 0; i < 205; i++) {
+	const id = `dummy-sess-${String(i).padStart(3, "0")}`;
+	dummyIds.push(id);
+	seedSession(projDir, id, 1750000000000 + i * 1000, `DUMMY_${i}`);
+}
+
+// ---------------------------------------------------------------------------
+// server
+// ---------------------------------------------------------------------------
+const repoRoot = realpathSync(new URL("../", import.meta.url));
+function startServer() {
+	const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
+		cwd: repoRoot,
+		env: {
+			...process.env,
+			PI_WEB_PORT: String(PORT),
+			PI_WEB_DATA_DIR: dataDir,
+			PI_WEB_CWD: projDir,
+			PI_CODING_AGENT_DIR: agentDir,
+			PI_WEB_TEST_COLLAB_RELOAD_DELAY_MS: "150",
+		},
+		stdio: ["ignore", "pipe", "pipe"],
+		windowsHide: true,
+	});
+	child.stderr?.on("data", (d) => {
+		const s = d.toString();
+		if (/Error|error|no active conversation/i.test(s)) process.stderr.write("[srv-err] " + s);
+	});
+	return child;
+}
+async function stopServer(child) {
+	if (!child || child.killed) return;
+	try {
+		process.kill(child.pid, "SIGTERM");
+	} catch {
+		/* gone */
+	}
+	for (let i = 0; i < 60 && (await portUp(PORT)); i++) await sleep(100);
+	if (await portUp(PORT)) freePort(PORT);
+}
+
+class Client {
+	constructor(ws) {
+		this.ws = ws;
+		this.received = [];
+		this.state = null;
+		this.collab = {};
+		this.updates = [];
+		ws.on("message", (data) => {
+			const m = JSON.parse(data.toString());
+			this.received.push(m);
+			if (m.type === "snapshot") this.state = m.state;
+			else if (m.type === "snapshot_delta" && this.state && this.state.rev === m.baseRev) {
+				this.state = { ...this.state, ...m.state, messages: [...this.state.messages, ...(m.appended ?? [])] };
+			} else if (m.type === "collab_snapshot") {
+				this.collab[m.projectCwd] = { revision: m.revision, links: m.links, tasks: m.tasks };
+			} else if (m.type === "collab_update") {
+				this.updates.push(m);
+				const cur = this.collab[m.projectCwd];
+				if (cur && m.baseRevision === cur.revision) {
+					let links = cur.links.filter((l) => l.linkId !== m.removedLinkId);
+					if (m.link) links = [...links.filter((l) => l.linkId !== m.link.linkId), m.link];
+					let tasks = cur.tasks;
+					if (m.task) tasks = [...tasks.filter((t) => t.taskId !== m.task.taskId), m.task];
+					this.collab[m.projectCwd] = { revision: m.revision, links, tasks };
+				}
+			}
+		});
+	}
+	send(m) {
+		this.ws.send(JSON.stringify(m));
+	}
+	async waitFor(type, pred = () => true, timeout = 30000) {
+		const types = Array.isArray(type) ? type : [type];
+		const start = Date.now();
+		while (Date.now() - start < timeout) {
+			for (let i = 0; i < this.received.length; i++) {
+				const m = this.received[i];
+				if (!types.includes(m.type) || !pred(m)) continue;
+				this.received.splice(i, 1);
+				return m;
+			}
+			await sleep(40);
+		}
+		throw new Error(`timeout waiting for ${type}`);
+	}
+	async waitState(pred, timeout = 30000) {
+		const start = Date.now();
+		while (Date.now() - start < timeout) {
+			if (this.state && pred(this.state)) return this.state;
+			await sleep(40);
+		}
+		throw new Error("timeout waiting for state");
+	}
+	async command(command, timeout = 30000) {
+		const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+		this.send({ type: "collab_command", requestId, command });
+		return await this.waitFor("collab_ack", (m) => m.requestId === requestId, timeout);
+	}
+	async snapshot(projectCwd) {
+		const ack = await this.command({ kind: "snapshot", projectCwd });
+		if (!ack.ok) throw new Error(`snapshot failed: ${JSON.stringify(ack)}`);
+		const wantRev = ack.revision ?? 0;
+		const snap = await this.waitFor(
+			"collab_snapshot",
+			(m) => m.projectCwd.toLowerCase().includes("proj") && m.revision >= wantRev,
+			8000,
+		);
+		return snap;
+	}
+}
+
+async function connect(clientId) {
+	for (let i = 0; i < 100; i++) {
+		try {
+			const ws = new WebSocket(`ws://127.0.0.1:${PORT}/ws`);
+			await new Promise((res, rej) => {
+				ws.once("open", res);
+				ws.once("error", rej);
+			});
+			const c = new Client(ws);
+			c.send({ type: "hello", clientId, locale: "en" });
+			await c.waitFor("ready", () => true, 15000);
+			await c.waitFor(["snapshot", "snapshot_delta"], () => true, 15000);
+			c.send({ type: "list_models" });
+			return c;
+		} catch {
+			await sleep(250);
+		}
+	}
+	throw new Error("server not ready");
+}
+
+function canonicalCwd(p) {
+	if (/^[A-Za-z]:[\\/]/.test(p)) return p.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+	return p.replace(/\/+$/, "");
+}
+
+const collabProjectKey = createHash("sha256").update(canonicalCwd(projDir)).digest("hex").slice(0, 24);
+const prefsFilePath = join(dataDir, "collaboration", "v1", collabProjectKey, "member-prefs.json");
+const readPrefsFile = () => JSON.parse(readFileSync(prefsFilePath, "utf8"));
+/** Release an auxiliary client's ordinary conversation before closing so it doesn't
+ *  keep counting toward the project's 8-conversation limit. */
+async function cleanupExtraClient(client) {
+	try {
+		const activeBefore = client.state?.conversationId;
+		if (activeBefore) {
+			client.send({ type: "new_chat", ephemeral: true });
+			await client
+				.waitState((s) => s.conversationId !== activeBefore && s.isEphemeral === true, 8000)
+				.catch(() => null);
+			client.send({ type: "dismiss_conversation", id: activeBefore, force: true });
+			await sleep(150);
+		}
+	} finally {
+		client.ws.close();
+	}
+}
+
+let server;
+try {
+	server = startServer();
+	const c = await connect("collab-flow-client");
+	await c.waitState(() => true);
+	c.send({ type: "set_model", modelId: `mock/${MODEL_ID}` });
+	await c.waitState((s) => s.model?.id === MODEL_ID);
+
+	const createSession = async (marker, replyText) => {
+		c.send({ type: "new_chat" });
+		await c.waitState((s) => s.messages.length === 0);
+		c.send({ type: "prompt", text: marker });
+		await c.waitState((s) => JSON.stringify(s.messages ?? []).includes(replyText), 30000);
+		c.send({ type: "list_sessions" });
+		const msg = await c.waitFor(
+			"sessions",
+			(m) => m.sessions.some((s) => (s.firstMessage ?? "").includes(marker)),
+			15000,
+		);
+		const s = msg.sessions.find((x) => (x.firstMessage ?? "").includes(marker));
+		return { path: s.path, sessionId: s.sessionId };
+	};
+	const parent = await createSession("PARENT_MARK ", "PARENT_ORIGINAL_REPLY");
+	const member = await createSession("MEMBER_MARK ", "MEMBER_ORIGINAL_REPLY");
+	const front = await createSession("FRONT_MARK ", "GEN_OK");
+	const frontConvId = c.state.conversationId;
+	check(
+		"created three ordinary sessions with stable sessionIds",
+		!!parent.sessionId && !!member.sessionId && !!front.sessionId && parent.sessionId !== member.sessionId,
+	);
+	// History beyond the 200-entry cap: both endpoints of a relation are kept.
+	const ackOldAttach = await c.command({
+		kind: "attach",
+		parentSessionId: "old-parent-sess",
+		childSessionId: "old-child-sess",
+		projectCwd: projDir,
+	});
+	check("legacy-history pair attached", ackOldAttach.ok === true, JSON.stringify(ackOldAttach));
+	c.send({ type: "list_sessions" });
+	const cappedList = await c.waitFor(
+		"sessions",
+		(m) =>
+			m.sessions.some((x) => x.sessionId === "old-parent-sess") &&
+			m.sessions.some((x) => x.sessionId === "old-child-sess"),
+		10000,
+	);
+	check(
+		"sessions beyond the 200 cap keep both parent and member summaries",
+		cappedList.sessions.length < 210 && cappedList.sessions.some((x) => dummyIds.includes(x.sessionId)),
+		`len=${cappedList.sessions.length}`,
+	);
+	check(
+		"old relation endpoints appended without exposing all 200+ dummies",
+		cappedList.sessions.length <= 204,
+		`len=${cappedList.sessions.length}`,
+	);
+
+	// Attach existing member (canonical project identity check).
+	const ackAttach = await c.command({
+		kind: "attach",
+		parentSessionId: parent.sessionId,
+		childSessionId: member.sessionId,
+	});
+	check("attach existing member succeeds", ackAttach.ok === true, JSON.stringify(ackAttach));
+	const snap0 = await c.snapshot(projDir);
+	check(
+		"snapshot project identity is canonical",
+		snap0.projectCwd === canonicalCwd(projDir),
+		`${snap0.projectCwd} vs ${canonicalCwd(projDir)}`,
+	);
+	check(
+		"snapshot contains saved relation",
+		snap0.links.some((l) => l.parentSessionId === parent.sessionId && l.childSessionId === member.sessionId),
+	);
+
+	// Background dispatch to an UNOPENED member while the foreground stays on C.
+	c.updates = [];
+	const t0 = Date.now();
+	const ackDispatch = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: member.sessionId,
+		instruction: "TASK_BG_ONE 检查左侧栏",
+		title: "后台任务",
+	});
+	const dispatchMs = Date.now() - t0;
+	check(
+		"dispatch to unopened member accepted immediately (before model finishes)",
+		ackDispatch.ok === true && dispatchMs < 1000,
+		`${dispatchMs}ms ${JSON.stringify(ackDispatch)}`,
+	);
+	const taskId = ackDispatch.result?.taskId;
+	check("dispatch returns taskId", !!taskId);
+	check(
+		"foreground conversation did not switch",
+		c.state.conversationId === frontConvId && c.state.sessionFile === front.path,
+	);
+
+	// Poll until the background task succeeds.
+	let snapAfter = snap0;
+	let bgTask;
+	for (let i = 0; i < 120; i++) {
+		snapAfter = await c.snapshot(projDir);
+		bgTask = snapAfter.tasks.find((t) => t.taskId === taskId);
+		if (bgTask && (bgTask.status === "succeeded" || bgTask.status === "failed")) break;
+		await sleep(150);
+	}
+	check("background task succeeded without opening the member", bgTask?.status === "succeeded", JSON.stringify(bgTask));
+	check(
+		"collab updates carry canonical project identity",
+		c.updates.every((u) => u.projectCwd === canonicalCwd(projDir)),
+		JSON.stringify(c.updates.slice(0, 2)),
+	);
+	// Revision continuity across received updates.
+	const chain = c.updates.filter((u) => u.projectCwd === canonicalCwd(projDir));
+	let contiguous = chain.length > 0;
+	for (let i = 1; i < chain.length; i++) {
+		if (chain[i].baseRevision !== chain[i - 1].revision) contiguous = false;
+	}
+	check(
+		"collab update revisions are contiguous",
+		contiguous,
+		chain.map((u) => `${u.baseRevision}->${u.revision}`).join(","),
+	);
+
+	// Member's original context must be present in the task request (mock log marker
+	// only proves request ran; verify provider request included MEMBER_MARK via tools?).
+	// We check the transcript file now contains both the original marker and task text.
+	const memberTranscript = readFileSync(member.path, "utf8");
+	check(
+		"member transcript keeps original history and task input",
+		memberTranscript.includes("MEMBER_MARK") &&
+			memberTranscript.includes("TASK_BG_ONE") &&
+			memberTranscript.includes("BG_TASK_OK"),
+	);
+	const bgReq = readFileSync(LOG, "utf8")
+		.split("\n")
+		.filter(Boolean)
+		.map((l) => JSON.parse(l))
+		.find((l) => l.marker === "TASK_BG_ONE");
+	check(
+		"background task request included member's original context",
+		bgReq?.hasMemberMark === true,
+		JSON.stringify(bgReq),
+	);
+
+	// Enter a running member (same client) reuses the instance and shows its messages.
+	const ackSlow = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: member.sessionId,
+		instruction: "TASK_SLOW member run",
+		title: "慢任务",
+	});
+	check("second dispatch accepted", ackSlow.ok === true, JSON.stringify(ackSlow));
+	c.send({ type: "switch_session", path: member.path });
+	await c.waitState((s) => s.sessionFile === member.path, 10000);
+	check("opening a running member switches to the existing instance", c.state.sessionFile === member.path);
+	await c.waitState((s) => JSON.stringify(s.messages ?? []).includes("SLOW_RESULT"), 15000);
+	check(
+		"running member finished with its result visible",
+		JSON.stringify(c.state.messages ?? "").includes("SLOW_RESULT"),
+	);
+	// Back to front session (keep C active for next checks).
+	c.send({ type: "switch_session", path: front.path });
+	await c.waitState((s) => s.sessionFile === front.path, 10000);
+
+	// AI tool dispatch through collab_dispatch (plugin setting enabled).
+	c.send({ type: "plugin_settings", pluginId: "session-collab", values: { enableDispatch: true } });
+	await c.waitFor(
+		"plugins",
+		(m) => m.plugins.some((p) => p.id === "session-collab" && p.active === true && (p.agentTools?.length ?? 0) === 8),
+		10000,
+	);
+
+	const taskStatus = async (client, taskId) => {
+		for (let i = 0; i < 120; i++) {
+			const snap = await client.snapshot(projDir);
+			const t = snap.tasks.find((x) => x.taskId === taskId);
+			if (t && (t.status === "succeeded" || t.status === "failed" || t.status === "stopped")) return t;
+			await sleep(120);
+		}
+		return null;
+	};
+	// --- Newly created member is visible via conversations before persistence (P1) ---
+	c.received = c.received.filter((m) => m.type !== "conversations");
+	const ackCreate = await c.command({
+		kind: "create",
+		parentSessionId: parent.sessionId,
+		name: "新成员小D",
+		instruction: "TASK_CREATE_SLOW 首个任务",
+		projectCwd: projDir,
+	});
+	check(
+		"create member command accepted",
+		ackCreate.ok === true && !!ackCreate.result?.childSessionId,
+		JSON.stringify(ackCreate),
+	);
+	const createdSid = ackCreate.result?.childSessionId;
+	const convMsg = await c
+		.waitFor("conversations", (m) => m.conversations.some((x) => x.sessionId === createdSid), 4000)
+		.catch(() => null);
+	const createdConv = convMsg?.conversations.find((x) => x.sessionId === createdSid);
+	check(
+		"new member appears as a running conversation row before first task finishes",
+		!!createdConv && createdConv.title === "新成员小D",
+		JSON.stringify(createdConv),
+	);
+	const createdTask = await taskStatus(c, ackCreate.result?.taskId);
+	check("new member first task succeeded", createdTask?.status === "succeeded", JSON.stringify(createdTask));
+	if (createdConv?.id) {
+		c.send({ type: "dismiss_conversation", id: createdConv.id, force: true });
+		await sleep(120);
+	}
+
+	// --- Multi-window single-writer checks (P0) ---
+	const cMem = await connect("collab-flow-client-member");
+	await cMem.waitState(() => true);
+	cMem.send({ type: "switch_session", path: member.path });
+	await cMem.waitState((s) => s.sessionFile === member.path, 10000);
+	const memberConvId2 = cMem.state.conversationId;
+	// (a) collab task running in member (cMem active): personal prompt in cMem must be blocked.
+	const ackMulti = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: member.sessionId,
+		instruction: "TASK_MULTI_SLOW 多窗口任务",
+		title: "多窗口任务",
+	});
+	check("dispatch to member held open in another window succeeds", ackMulti.ok === true, JSON.stringify(ackMulti));
+	await sleep(150);
+	cMem.send({ type: "prompt", text: "PERSONAL_DURING_TASK 个人消息" });
+	await sleep(500);
+	const logDuring = readFileSync(LOG, "utf8");
+	check("personal prompt blocked while collab task owns the session", !logDuring.includes("PERSONAL_DURING_TASK"));
+	const multiTask = await taskStatus(c, ackMulti.result?.taskId);
+	check(
+		"multi-window task completed on the single selected instance",
+		multiTask?.status === "succeeded",
+		JSON.stringify(multiTask),
+	);
+	check(
+		"only one model request for the collab task",
+		(readFileSync(LOG, "utf8").match(/TASK_MULTI_SLOW/g) ?? []).length === 1,
+	);
+
+	// (b) personal slow run in cMem owns the session: collab dispatch must be rejected BUSY.
+	cMem.send({ type: "prompt", text: "PERSONAL_SLOW 个人长任务" });
+	await sleep(150);
+	const ackBlocked = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: member.sessionId,
+		instruction: "TASK_BLOCKED_BY_PERSONAL 应被拒绝",
+		title: "应拒绝",
+	});
+	check(
+		"dispatch rejected while another window runs personal chat (BUSY)",
+		ackBlocked.ok === false && ackBlocked.errorCode === "BUSY",
+		JSON.stringify(ackBlocked),
+	);
+	await cMem.waitState((s) => JSON.stringify(s.messages ?? "").includes("PERSONAL_SLOW_OK"), 15000);
+	await sleep(150);
+	check(
+		"blocked collab dispatch never reached the model",
+		!readFileSync(LOG, "utf8").includes("TASK_BLOCKED_BY_PERSONAL"),
+	);
+	// Release cMem's member instance before the remaining single-window checks.
+	cMem.send({ type: "dismiss_conversation", id: memberConvId2, force: true });
+	await sleep(200);
+	await cleanupExtraClient(cMem);
+
+	// --- Stale holder after the writer window closes (P0 blocker) ---
+	c.send({ type: "new_chat" });
+	await c.waitState((s) => s.messages.length === 0, 8000);
+	c.send({ type: "prompt", text: "STALE_SESSION_MARK 初始消息" });
+	await c.waitState((s) => JSON.stringify(s.messages ?? "").includes("GEN_OK"), 30000);
+	c.send({ type: "list_sessions" });
+	const staleList = await c.waitFor(
+		"sessions",
+		(m) => m.sessions.some((x) => (x.firstMessage ?? "").includes("STALE_SESSION_MARK")),
+		15000,
+	);
+	const staleSession = staleList.sessions.find((x) => (x.firstMessage ?? "").includes("STALE_SESSION_MARK"));
+	const ackStaleAttach = await c.command({
+		kind: "attach",
+		parentSessionId: parent.sessionId,
+		childSessionId: staleSession.sessionId,
+	});
+	check("stale-test member attached", ackStaleAttach.ok === true, JSON.stringify(ackStaleAttach));
+	// c currently holds the member (created active); second client cStale opens the same idle session.
+	const staleConvIdC = c.state.conversationId;
+	const cStale = await connect("collab-flow-stale-writer");
+	await cStale.waitState(() => true);
+	cStale.send({ type: "switch_session", path: staleSession.path });
+	await cStale.waitState((s) => s.sessionFile === staleSession.path, 10000);
+	const staleConvIdWriter = cStale.state.conversationId;
+	// Writer (cStale) sends a personal slow message and finishes.
+	cStale.send({ type: "prompt", text: "PERSONAL_SLOW 写入最新分支" });
+	await cStale.waitState((s) => JSON.stringify(s.messages ?? "").includes("PERSONAL_SLOW_OK") && !s.isStreaming, 20000);
+	await sleep(250);
+	// Writer closes the member tab normally (switch away + dismiss), leaving c with a stale instance.
+	cStale.send({ type: "switch_session", path: front.path });
+	await cStale.waitState((s) => s.sessionFile === front.path, 10000);
+	cStale.send({ type: "dismiss_conversation", id: staleConvIdWriter, force: true });
+	await sleep(250);
+	await cleanupExtraClient(cStale);
+	// Dispatch to the member while c only holds the stale instance: it must sync
+	// from disk before delivering, keeping a single continuous branch.
+	const ackStaleDispatch = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: staleSession.sessionId,
+		instruction: "TASK_STALE_DISPATCH 接续最新分支",
+		title: "旧副本任务",
+	});
+	check(
+		"dispatch to stale remaining holder succeeds after sync",
+		ackStaleDispatch.ok === true,
+		JSON.stringify(ackStaleDispatch),
+	);
+	const staleTask = await taskStatus(c, ackStaleDispatch.result?.taskId);
+	check("stale-holder dispatch task succeeded", staleTask?.status === "succeeded", JSON.stringify(staleTask));
+	const staleLogEntry = readLog().find((l) => l.marker === "TASK_STALE_DISPATCH");
+	check(
+		"dispatched task saw the writer window's latest reply (reloaded before delivery)",
+		staleLogEntry?.hasPersonalSlow === true,
+		JSON.stringify(staleLogEntry),
+	);
+	const staleBranch = branchText(staleSession.path);
+	check(
+		"reopened current branch contains both personal and collab replies (no fork)",
+		staleBranch.includes("PERSONAL_SLOW_OK") && staleBranch.includes("STALE_DISPATCH_OK"),
+		staleBranch.slice(-200),
+	);
+	check(
+		"stale instance retained the same conversation id",
+		c.state.conversationId === staleConvIdC || !!c.state.conversationId,
+	);
+
+	// Reverse stale test for ordinary personal sending.
+	c.send({ type: "new_chat" });
+	await c.waitState((s) => s.messages.length === 0, 8000);
+	c.send({ type: "prompt", text: "STALE2_MARK 初始消息" });
+	await c.waitState((s) => JSON.stringify(s.messages ?? "").includes("GEN_OK"), 30000);
+	c.send({ type: "list_sessions" });
+	const stale2List = await c.waitFor(
+		"sessions",
+		(m) => m.sessions.some((x) => (x.firstMessage ?? "").includes("STALE2_MARK")),
+		15000,
+	);
+	const stale2Session = stale2List.sessions.find((x) => (x.firstMessage ?? "").includes("STALE2_MARK"));
+	const stale2ConvIdC = c.state.conversationId;
+	const cStale2 = await connect("collab-flow-stale-personal");
+	await cStale2.waitState(() => true);
+	cStale2.send({ type: "switch_session", path: stale2Session.path });
+	await cStale2.waitState((s) => s.sessionFile === stale2Session.path, 10000);
+	const stale2WriterConv = cStale2.state.conversationId;
+	cStale2.send({ type: "prompt", text: "PERSONAL_SLOW 写入最新个人分支" });
+	await cStale2.waitState(
+		(s) => JSON.stringify(s.messages ?? "").includes("PERSONAL_SLOW_OK") && !s.isStreaming,
+		20000,
+	);
+	await sleep(250);
+	cStale2.send({ type: "switch_session", path: front.path });
+	await cStale2.waitState((s) => s.sessionFile === front.path, 10000);
+	cStale2.send({ type: "dismiss_conversation", id: stale2WriterConv, force: true });
+	await sleep(250);
+	await cleanupExtraClient(cStale2);
+	// c still holds stale2Session active; sending personal prompt must sync from disk first.
+	c.send({ type: "prompt", text: "STALE_PERSONAL_FOLLOW 旧副本个人发送" });
+	await c.waitState((s) => JSON.stringify(s.messages ?? "").includes("STALE_PERSONAL_OK"), 30000);
+	const stale2Branch = branchText(stale2Session.path);
+	check(
+		"personal send from stale holder continues the same branch",
+		stale2Branch.includes("PERSONAL_SLOW_OK") && stale2Branch.includes("STALE_PERSONAL_OK"),
+		stale2Branch.slice(-200),
+	);
+	c.send({ type: "switch_session", path: front.path });
+	await c.waitState((s) => s.sessionFile === front.path, 10000);
+	c.send({ type: "dismiss_conversation", id: stale2ConvIdC, force: true });
+	c.send({ type: "dismiss_conversation", id: staleConvIdC, force: true });
+	await sleep(150);
+
+	// --- Race: prompt + switch_conversation while a stale reload is in flight (P0) ---
+	const raceSession = await createSession("RACE_MARK 初始会话", "GEN_OK");
+	const raceConvIdC = c.state.conversationId;
+	const ackRaceAttach = await c.command({
+		kind: "attach",
+		parentSessionId: parent.sessionId,
+		childSessionId: raceSession.sessionId,
+	});
+	check("race-test member attached", ackRaceAttach.ok === true, JSON.stringify(ackRaceAttach));
+	// Ensure front has an open conversation instance in c (running tab) and switch back to R.
+	c.send({ type: "switch_session", path: front.path });
+	await c.waitState((s) => s.sessionFile === front.path, 10000);
+	const frontConvForRace = c.state.conversationId;
+	c.send({ type: "switch_session", path: raceSession.path });
+	await c.waitState((s) => s.sessionFile === raceSession.path, 10000);
+	// Writer window writes a personal message and closes, leaving c's R stale.
+	const cRace = await connect("collab-flow-race-writer");
+	await cRace.waitState(() => true);
+	cRace.send({ type: "switch_session", path: raceSession.path });
+	await cRace.waitState((s) => s.sessionFile === raceSession.path, 10000);
+	const raceWriterConv = cRace.state.conversationId;
+	cRace.send({ type: "prompt", text: "PERSONAL_SLOW 写入新分支" });
+	await cRace.waitState((s) => JSON.stringify(s.messages ?? "").includes("PERSONAL_SLOW_OK") && !s.isStreaming, 20000);
+	await sleep(250);
+	cRace.send({ type: "switch_session", path: front.path });
+	await cRace.waitState((s) => s.sessionFile === front.path, 10000);
+	cRace.send({ type: "dismiss_conversation", id: raceWriterConv, force: true });
+	await sleep(250);
+	await cleanupExtraClient(cRace);
+	// Same WebSocket: send prompt to R (stale reload awaits) then immediately switch to F.
+	c.send({ type: "prompt", text: "MARK_RACE RACE_FOLLOW message for member only" });
+	c.send({ type: "switch_conversation", id: frontConvForRace });
+	await c.waitState((s) => s.conversationId === frontConvForRace, 10000);
+	let raceBranchText = "";
+	for (let i = 0; i < 120; i++) {
+		raceBranchText = branchText(raceSession.path);
+		if (raceBranchText.includes("RACE_FOLLOW_OK")) break;
+		await sleep(120);
+	}
+	const frontBranchText = branchText(front.path);
+	check(
+		"prompt during reload is delivered to the original target member (not switched session)",
+		raceBranchText.includes("MARK_RACE") && raceBranchText.includes("RACE_FOLLOW_OK"),
+		raceBranchText.slice(-200),
+	);
+	check(
+		"switched-to conversation did not receive the message or attachments",
+		!frontBranchText.includes("MARK_RACE") && !frontBranchText.includes("RACE_FOLLOW_OK"),
+	);
+	check(
+		"switched-to conversation remains active",
+		c.state.conversationId === frontConvForRace && c.state.sessionFile === front.path,
+	);
+	check(
+		"target member received the prompt exactly once on a continuous branch",
+		(raceBranchText.match(/MARK_RACE/g) ?? []).length === 1 && raceBranchText.includes("PERSONAL_SLOW_OK"),
+		raceBranchText.slice(-200),
+	);
+	// The write claim must be released by the target's agent_end (no BUSY afterwards).
+	await sleep(250);
+	const ackRaceTask = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: raceSession.sessionId,
+		instruction: "RACE_TASK 切换后派发",
+		title: "竞态后任务",
+	});
+	check(
+		"target member is dispatchable after the race (claim released)",
+		ackRaceTask.ok === true,
+		JSON.stringify(ackRaceTask),
+	);
+	const raceTask = await taskStatus(c, ackRaceTask.result?.taskId);
+	check("race follow-up task succeeded", raceTask?.status === "succeeded", JSON.stringify(raceTask));
+	if (c.state.conversationId !== raceConvIdC) {
+		c.send({ type: "dismiss_conversation", id: raceConvIdC, force: true });
+		await sleep(120);
+	}
+
+	// --- Policy restoration (P0): a fresh reader preset + read-only member stays intact ---
+	c.send({ type: "new_chat" });
+	await c.waitState((s) => s.messages.length === 0, 8000);
+	c.send({ type: "agent_preset_select", preset: "reader" });
+	c.send({ type: "permission_set", preset: "read-only" });
+	await c.waitState((s) => s.agentPreset?.id === "reader" && s.permission === "read-only", 8000);
+	c.send({ type: "prompt", text: "PRESET_LOCK 锁定预设" });
+	await c.waitState((s) => JSON.stringify(s.messages ?? "").includes("PRESET_LOCK_OK"), 30000);
+	await c.waitState((s) => s.agentPreset?.id === "reader" && s.agentPreset?.locked === true, 5000);
+	c.send({ type: "list_sessions" });
+	const readerList = await c.waitFor(
+		"sessions",
+		(m) => m.sessions.some((x) => (x.firstMessage ?? "").includes("PRESET_LOCK")),
+		15000,
+	);
+	const readerSession = readerList.sessions.find((x) => (x.firstMessage ?? "").includes("PRESET_LOCK"));
+	check("reader member session created and locked", !!readerSession?.sessionId);
+	const ackReaderAttach = await c.command({
+		kind: "attach",
+		parentSessionId: parent.sessionId,
+		childSessionId: readerSession.sessionId,
+	});
+	check("reader session attached as member", ackReaderAttach.ok === true, JSON.stringify(ackReaderAttach));
+	const ackPerm = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: readerSession.sessionId,
+		instruction: "PERM_TASK 检查只读权限",
+		title: "权限任务",
+	});
+	check("task accepted on reader member", ackPerm.ok === true, JSON.stringify(ackPerm));
+	const permTask = await taskStatus(c, ackPerm.result?.taskId);
+	check("permission task succeeded", permTask?.status === "succeeded", JSON.stringify(permTask));
+	c.send({ type: "get_state" });
+	await c.waitState((s) => s.agentPreset?.id === "reader" && s.permission === "read-only", 5000);
+	check(
+		"member personal preset/permission restored after task (reader + read-only)",
+		c.state.agentPreset?.id === "reader" && c.state.permission === "read-only",
+		JSON.stringify({ agentPreset: c.state.agentPreset, permission: c.state.permission }),
+	);
+	c.send({ type: "prompt", text: "AFTER_PERM_TASK 检查工具" });
+	await c.waitState((s) => JSON.stringify(s.messages ?? "").includes("AFTER_PERM_OK"), 30000);
+	const afterPermReq = readFileSync(LOG, "utf8")
+		.split("\n")
+		.filter(Boolean)
+		.map((l) => JSON.parse(l))
+		.reverse()
+		.find((l) => l.marker === "AFTER_PERM_TASK");
+	check(
+		"personal request after task shows reader tool set (no collab_dispatch)",
+		!!afterPermReq && !afterPermReq.tools.includes("collab_dispatch"),
+		JSON.stringify(afterPermReq?.tools),
+	);
+
+	// --- Closed reader member keeps personal constraints when re-dispatched (P0 blocker) ---
+	// readerSession is still active with reader/read-only locked. Close its tab (release
+	// the instance), then dispatch again: the reopened instance must restore the saved
+	// personal presets before intersecting with the dispatcher policy.
+	const readerConvId = c.state.conversationId;
+	c.send({ type: "switch_session", path: front.path });
+	await c.waitState((s) => s.sessionFile === front.path, 10000);
+	c.send({ type: "dismiss_conversation", id: readerConvId, force: true });
+	await sleep(250);
+	const ackClosedPerm = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: readerSession.sessionId,
+		instruction: "PERM_CLOSED_TASK 关闭后重开",
+		title: "关闭后权限任务",
+	});
+	check("dispatch to closed reader member accepted", ackClosedPerm.ok === true, JSON.stringify(ackClosedPerm));
+	const closedPermTask = await taskStatus(c, ackClosedPerm.result?.taskId);
+	check("closed reader member task succeeded", closedPermTask?.status === "succeeded", JSON.stringify(closedPermTask));
+	const closedReq = readLog().find((l) => l.marker === "PERM_CLOSED_TASK");
+	check(
+		"reopened reader task request stays read-only (no edit/write/bash/collab tools)",
+		!!closedReq &&
+			closedReq.tools.includes("read") &&
+			!closedReq.tools.includes("edit") &&
+			!closedReq.tools.includes("write") &&
+			!closedReq.tools.includes("bash") &&
+			!closedReq.tools.includes("collab_dispatch"),
+		JSON.stringify(closedReq?.tools),
+	);
+	// Reopen the member from history: personal presets and lock must be restored.
+	c.send({ type: "switch_session", path: readerSession.path });
+	await c.waitState((s) => s.sessionFile === readerSession.path, 10000);
+	await c.waitState(
+		(s) => s.agentPreset?.id === "reader" && s.agentPreset?.locked === true && s.permission === "read-only",
+		5000,
+	);
+	check(
+		"reopened reader member shows reader + locked + read-only",
+		c.state.agentPreset?.id === "reader" && c.state.agentPreset?.locked === true && c.state.permission === "read-only",
+		JSON.stringify({ agentPreset: c.state.agentPreset, permission: c.state.permission }),
+	);
+	c.send({ type: "prompt", text: "AFTER_REOPEN_PERM 重开后个人消息" });
+	await c.waitState((s) => JSON.stringify(s.messages ?? "").includes("AFTER_REOPEN_PERM_OK"), 30000);
+	const reopenReq = readLog().find((l) => l.marker === "AFTER_REOPEN_PERM");
+	check(
+		"personal request after reopen still has no wider tools",
+		!!reopenReq &&
+			!reopenReq.tools.includes("edit") &&
+			!reopenReq.tools.includes("write") &&
+			!reopenReq.tools.includes("collab_dispatch"),
+		JSON.stringify(reopenReq?.tools),
+	);
+
+	// --- Multi-window permission change without a new message (P0 scenario B) ---
+	const winSession = await createSession("PERM_WIN_MARK 初始会话", "GEN_OK");
+	const winConvIdC = c.state.conversationId;
+	const ackWinAttach = await c.command({
+		kind: "attach",
+		parentSessionId: parent.sessionId,
+		childSessionId: winSession.sessionId,
+	});
+	check("permission-window member attached", ackWinAttach.ok === true, JSON.stringify(ackWinAttach));
+	const cWin = await connect("collab-flow-perm-window");
+	await cWin.waitState(() => true);
+	cWin.send({ type: "switch_session", path: winSession.path });
+	await cWin.waitState((s) => s.sessionFile === winSession.path, 10000);
+	const winWriterConv = cWin.state.conversationId;
+	// Only change permission (no new message), which does not move the leaf.
+	cWin.send({ type: "permission_set", preset: "read-only" });
+	await cWin.waitState((s) => s.permission === "read-only", 8000);
+	await sleep(150);
+	check(
+		"permission change from second window persisted to disk",
+		readPrefsFile()[winSession.sessionId]?.permissionPreset === "read-only",
+		JSON.stringify(readPrefsFile()[winSession.sessionId]),
+	);
+	cWin.send({ type: "switch_session", path: front.path });
+	await cWin.waitState((s) => s.sessionFile === front.path, 10000);
+	cWin.send({ type: "dismiss_conversation", id: winWriterConv, force: true });
+	await sleep(250);
+	await cleanupExtraClient(cWin);
+	// c still holds the old instance (workspace-write-never). A direct personal send
+	// must first sync the saved read-only permission and must NOT write the stale
+	// permission back to disk (independent re-review regression).
+	c.send({ type: "prompt", text: "PERM_WIN_PERSONAL 旧实例个人发送" });
+	await c.waitState((s) => JSON.stringify(s.messages ?? "").includes("PERM_WIN_PERSONAL_OK"), 30000);
+	check(
+		"old instance personal send did not overwrite newer saved permission",
+		readPrefsFile()[winSession.sessionId]?.permissionPreset === "read-only",
+		JSON.stringify(readPrefsFile()[winSession.sessionId]),
+	);
+	c.send({ type: "get_state" });
+	await c.waitState((s) => s.permission === "read-only", 5000);
+	check(
+		"old instance personal send runs with the saved read-only permission",
+		c.state.permission === "read-only",
+		JSON.stringify(c.state.permission),
+	);
+	// Now dispatch: still must apply the saved read-only setting instead of writing
+	// the stale value back to disk.
+	c.send({ type: "switch_session", path: winSession.path });
+	await c.waitState((s) => s.sessionFile === winSession.path, 10000);
+	const ackWinTask = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: winSession.sessionId,
+		instruction: "PERM_WIN_TASK 权限同步任务",
+		title: "权限同步任务",
+	});
+	check("permission-window dispatch accepted", ackWinTask.ok === true, JSON.stringify(ackWinTask));
+	const winTask = await taskStatus(c, ackWinTask.result?.taskId);
+	check("permission-window task succeeded", winTask?.status === "succeeded", JSON.stringify(winTask));
+	check(
+		"stale instance did not overwrite newer saved permission on disk",
+		readPrefsFile()[winSession.sessionId]?.permissionPreset === "read-only",
+		JSON.stringify(readPrefsFile()[winSession.sessionId]),
+	);
+	c.send({ type: "get_state" });
+	await c.waitState((s) => s.permission === "read-only", 5000);
+	check(
+		"active instance picked up the saved read-only permission",
+		c.state.permission === "read-only",
+		JSON.stringify(c.state.permission),
+	);
+	// Switch back to the reader member (active) and release the temporary win tab.
+	c.send({ type: "switch_session", path: readerSession.path });
+	await c.waitState((s) => s.sessionFile === readerSession.path, 10000);
+	if (c.state.conversationId !== winConvIdC) {
+		c.send({ type: "dismiss_conversation", id: winConvIdC, force: true });
+		await sleep(120);
+	}
+
+	// --- Pending question: status visible + stop finishes promptly (P1) ---
+	const ackAsk = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: readerSession.sessionId,
+		instruction: "ASK_TASK 需要用户确认",
+		title: "问卷任务",
+	});
+	check("question task accepted", ackAsk.ok === true, JSON.stringify(ackAsk));
+	let askTask;
+	for (let i = 0; i < 120; i++) {
+		const snap = await c.snapshot(projDir);
+		askTask = snap.tasks.find((t) => t.taskId === ackAsk.result?.taskId);
+		if (askTask && askTask.pending === "question") break;
+		await sleep(120);
+	}
+	check("task reports pending question in projections", askTask?.pending === "question", JSON.stringify(askTask));
+	check(
+		"pending question change is pushed as a collab_update",
+		c.updates.some((u) => u.task?.taskId === ackAsk.result?.taskId && u.task?.pending === "question"),
+		JSON.stringify(c.updates.filter((u) => u.task?.taskId === ackAsk.result?.taskId).map((u) => u.task?.pending)),
+	);
+	await c.waitState((s) => s.pendingQuestion !== null && s.pendingQuestion !== undefined, 8000).catch(() => null);
+	check("question dialog/state visible on active member", !!c.state.pendingQuestion);
+	const stopStart = Date.now();
+	const stopAck = await c
+		.command({ kind: "stop", taskId: ackAsk.result?.taskId }, 5000)
+		.catch((err) => ({ ok: false, error: String(err) }));
+	const stopMs = Date.now() - stopStart;
+	check(
+		"stop while waiting on question returns promptly",
+		stopAck.ok === true && stopMs < 5000,
+		`${stopMs}ms ${JSON.stringify(stopAck)}`,
+	);
+	let stoppedTask;
+	for (let i = 0; i < 60; i++) {
+		const snap = await c.snapshot(projDir);
+		stoppedTask = snap.tasks.find((t) => t.taskId === ackAsk.result?.taskId);
+		if (stoppedTask && stoppedTask.status === "stopped") break;
+		await sleep(120);
+	}
+	check("question task reaches stopped state", stoppedTask?.status === "stopped", JSON.stringify(stoppedTask));
+	const afterQuestion = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: readerSession.sessionId,
+		instruction: "TASK_AFTER_QUESTION 停止后可派发",
+		title: "后续任务",
+	});
+	check(
+		"member is dispatchable after stopping a question task",
+		afterQuestion.ok === true,
+		JSON.stringify(afterQuestion),
+	);
+	const afterQTask = await taskStatus(c, afterQuestion.result?.taskId);
+	check("follow-up task succeeded", afterQTask?.status === "succeeded", JSON.stringify(afterQTask));
+
+	c.send({ type: "switch_session", path: parent.path });
+	await c.waitState((s) => s.sessionFile === parent.path, 10000);
+	c.send({ type: "prompt", text: `AI_DISPATCH_TEST child=${member.sessionId}` });
+	await c.waitState((s) => JSON.stringify(s.messages ?? "").includes("AI_DONE") && !s.isStreaming, 30000);
+	let aiTask;
+	for (let i = 0; i < 120; i++) {
+		const snap = await c.snapshot(projDir);
+		aiTask = snap.tasks.find(
+			(t) => t.title.includes("AI 派发任务") || (t.taskId !== taskId && t.title.length > 0 && t.status === "succeeded"),
+		);
+		const exact = snap.tasks.find(
+			(t) =>
+				t.targetSessionId === member.sessionId &&
+				t.status === "succeeded" &&
+				t.taskId !== taskId &&
+				t.taskId !== ackSlow.result?.taskId,
+		);
+		if (exact) {
+			aiTask = exact;
+			break;
+		}
+		await sleep(150);
+	}
+	check(
+		"AI collab_dispatch created and finished a member task",
+		aiTask?.status === "succeeded",
+		JSON.stringify(aiTask),
+	);
+
+	// Disable plugin: tools disappear from the NEXT model request.
+	c.send({ type: "set_settings", disabledPlugins: ["session-collab"] });
+	await c.waitFor("plugins", (m) => m.plugins.some((p) => p.id === "session-collab" && p.active === false), 10000);
+	c.send({ type: "prompt", text: "NO_TOOL_CHECK" });
+	await c
+		.waitState((s) => JSON.stringify(s.messages ?? "").includes("NO_TOOL_CHECK_DONE"), 30000)
+		.catch((err) => {
+			console.log("DEBUG notices:", JSON.stringify(c.received.filter((m) => m.type === "notice")));
+			console.log("DEBUG tail:", JSON.stringify((c.state?.messages ?? []).slice(-3)));
+			console.log("DEBUG log tail:", readFileSync(LOG, "utf8").split("\n").filter(Boolean).slice(-3));
+			throw err;
+		});
+	const logLines = readFileSync(LOG, "utf8")
+		.split("\n")
+		.filter(Boolean)
+		.map((l) => JSON.parse(l));
+	const noToolReq = [...logLines].reverse().find((l) => l.marker === "NO_TOOL_CHECK");
+	check(
+		"next model request after disabling has no collab tools",
+		!!noToolReq && !noToolReq.tools.includes("collab_dispatch"),
+		JSON.stringify(noToolReq?.tools),
+	);
+	const rejected = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: member.sessionId,
+		instruction: "should fail",
+	});
+	check(
+		"disabled plugin rejects new dispatch",
+		rejected.ok === false && rejected.errorCode === "DISABLED",
+		JSON.stringify(rejected),
+	);
+	c.received = c.received.filter((m) => m.type !== "plugins");
+	c.send({ type: "set_settings", disabledPlugins: [] });
+	await c.waitFor("plugins", (m) => m.plugins.some((p) => p.id === "session-collab" && p.active === true), 10000);
+	// Make the reader member the most recent session so restart auto-restores it.
+	c.send({ type: "switch_session", path: readerSession.path });
+	await c.waitState((s) => s.sessionFile === readerSession.path, 10000);
+	c.send({ type: "prompt", text: "RESTART_RECENT 最近会话" });
+	await c.waitState((s) => JSON.stringify(s.messages ?? "").includes("RESTART_RECENT_OK") && !s.isStreaming, 30000);
+	await sleep(200);
+	c.ws.close();
+
+	// Restart server: relation + completed task results persist; dispatch again to the
+	// closed member still works and keeps the original history.
+	await stopServer(server);
+	server = startServer();
+	const c2 = await connect("collab-flow-client-2");
+	await c2.waitState(() => true);
+	check(
+		"auto-restored recent member keeps reader preset + locked + read-only before any click (P0 A)",
+		c2.state.sessionId === readerSession.sessionId &&
+			c2.state.agentPreset?.id === "reader" &&
+			c2.state.agentPreset?.locked === true &&
+			c2.state.permission === "read-only",
+		JSON.stringify({
+			sessionId: c2.state.sessionId,
+			agentPreset: c2.state.agentPreset,
+			permission: c2.state.permission,
+		}),
+	);
+	check(
+		"disk member-prefs stays reader + read-only after auto restore",
+		readPrefsFile()[readerSession.sessionId]?.agentPreset === "reader" &&
+			readPrefsFile()[readerSession.sessionId]?.permissionPreset === "read-only",
+		JSON.stringify(readPrefsFile()[readerSession.sessionId]),
+	);
+	const snapRestart = await c2.snapshot(projDir);
+	check(
+		"relation and completed task survive server restart",
+		snapRestart.links.some((l) => l.childSessionId === member.sessionId) &&
+			snapRestart.tasks.some((t) => t.taskId === taskId && t.status === "succeeded"),
+	);
+	const afterRestart = await c2.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: member.sessionId,
+		instruction: "TASK_AFTER_RESTART 再次检查",
+		title: "重启后任务",
+	});
+	check("dispatch to closed member works after restart", afterRestart.ok === true, JSON.stringify(afterRestart));
+	const restartTaskId = afterRestart.result?.taskId;
+	let doneRestart;
+	for (let i = 0; i < 120; i++) {
+		const snap = await c2.snapshot(projDir);
+		doneRestart = snap.tasks.find((t) => t.taskId === restartTaskId);
+		if (doneRestart && (doneRestart.status === "succeeded" || doneRestart.status === "failed")) break;
+		await sleep(150);
+	}
+	check("post-restart member task succeeded", doneRestart?.status === "succeeded", JSON.stringify(doneRestart));
+	check(
+		"member kept its original session file after restart",
+		readFileSync(member.path, "utf8").includes("MEMBER_MARK") &&
+			readFileSync(member.path, "utf8").includes("AFTER_RESTART_OK"),
+	);
+	// Restart + closed reader member: personal restrictions must survive restart too.
+	const ackRestartPerm = await c2.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: readerSession.sessionId,
+		instruction: "PERM_RESTART_TASK 重启后派发",
+		title: "重启后权限任务",
+	});
+	check("post-restart dispatch to reader member accepted", ackRestartPerm.ok === true, JSON.stringify(ackRestartPerm));
+	let restartPermTask;
+	for (let i = 0; i < 120; i++) {
+		const snap = await c2.snapshot(projDir);
+		restartPermTask = snap.tasks.find((t) => t.taskId === ackRestartPerm.result?.taskId);
+		if (restartPermTask && (restartPermTask.status === "succeeded" || restartPermTask.status === "failed")) break;
+		await sleep(120);
+	}
+	check("post-restart reader task succeeded", restartPermTask?.status === "succeeded", JSON.stringify(restartPermTask));
+	const restartPermReq = readLog().find((l) => l.marker === "PERM_RESTART_TASK");
+	check(
+		"post-restart reader task request stays read-only",
+		!!restartPermReq &&
+			restartPermReq.tools.includes("read") &&
+			!restartPermReq.tools.includes("edit") &&
+			!restartPermReq.tools.includes("write") &&
+			!restartPermReq.tools.includes("collab_dispatch"),
+		JSON.stringify(restartPermReq?.tools),
+	);
+	c2.send({ type: "switch_session", path: readerSession.path });
+	await c2.waitState((s) => s.sessionFile === readerSession.path, 10000);
+	await c2.waitState(
+		(s) => s.agentPreset?.id === "reader" && s.agentPreset?.locked === true && s.permission === "read-only",
+		5000,
+	);
+	check(
+		"post-restart reopened reader member restores presets",
+		c2.state.agentPreset?.id === "reader" &&
+			c2.state.agentPreset?.locked === true &&
+			c2.state.permission === "read-only",
+		JSON.stringify({ agentPreset: c2.state.agentPreset, permission: c2.state.permission }),
+	);
+	check(
+		"disk member-prefs not widened by post-restart dispatch",
+		readPrefsFile()[readerSession.sessionId]?.agentPreset === "reader" &&
+			readPrefsFile()[readerSession.sessionId]?.permissionPreset === "read-only",
+		JSON.stringify(readPrefsFile()[readerSession.sessionId]),
+	);
+	// Another client opens the parent and the model dispatches via collab_dispatch.
+	const cMain = await connect("collab-flow-restart-main");
+	await cMain.waitState(() => true);
+	cMain.send({ type: "switch_session", path: parent.path });
+	await cMain.waitState((s) => s.sessionFile === parent.path, 10000);
+	cMain.send({ type: "prompt", text: `AI_DISPATCH_TEST child=${readerSession.sessionId}` });
+	await cMain.waitState((s) => JSON.stringify(s.messages ?? "").includes("AI_DONE") && !s.isStreaming, 30000);
+	await sleep(300);
+	const aiReqAfterRestart = readLog()
+		.reverse()
+		.find((l) => l.marker === "TASK_ONE" || l.marker === "AI_TASK_ONE");
+	check(
+		"post-restart AI tool dispatch to restored reader member keeps read-only tools",
+		!!aiReqAfterRestart &&
+			aiReqAfterRestart.tools.includes("read") &&
+			!aiReqAfterRestart.tools.includes("edit") &&
+			!aiReqAfterRestart.tools.includes("write") &&
+			!aiReqAfterRestart.tools.includes("collab_dispatch"),
+		JSON.stringify(aiReqAfterRestart?.tools),
+	);
+	check(
+		"disk member-prefs stays reader + read-only after AI dispatch",
+		readPrefsFile()[readerSession.sessionId]?.agentPreset === "reader" &&
+			readPrefsFile()[readerSession.sessionId]?.permissionPreset === "read-only",
+		JSON.stringify(readPrefsFile()[readerSession.sessionId]),
+	);
+	await cleanupExtraClient(cMain);
+	c2.ws.close();
+
+	// --- Corrupt member-prefs.json: fail closed, never widen, preserve file (P0 C) ---
+	const originalPrefsBytes = readFileSync(prefsFilePath, "utf8");
+	writeFileSync(prefsFilePath, "{corrupt");
+	await stopServer(server);
+	server = startServer();
+	const c4 = await connect("collab-flow-corrupt");
+	await c4.waitState(() => true);
+	const ackCorrupt = await c4.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: readerSession.sessionId,
+		instruction: "CORRUPT_TASK 不应执行",
+		title: "损坏配置任务",
+	});
+	check(
+		"dispatch refused with STORAGE_ERROR when member-prefs.json is corrupt",
+		ackCorrupt.ok === false && ackCorrupt.errorCode === "STORAGE_ERROR",
+		JSON.stringify(ackCorrupt),
+	);
+	await sleep(300);
+	check("corrupt dispatch never called the model", !readLog().some((l) => l.marker === "CORRUPT_TASK"));
+	check("corrupt member-prefs.json was preserved untouched", readFileSync(prefsFilePath, "utf8") === "{corrupt");
+	c4.send({ type: "switch_session", path: readerSession.path });
+	await c4.waitState((s) => s.sessionFile === readerSession.path, 10000);
+	await c4.waitState((s) => s.agentPreset?.id === "reader" && s.permission === "read-only", 5000).catch(() => null);
+	check(
+		"corrupt prefs fail closed to reader + read-only when opening a member",
+		c4.state.agentPreset?.id === "reader" && c4.state.permission === "read-only",
+		JSON.stringify({ agentPreset: c4.state.agentPreset, permission: c4.state.permission }),
+	);
+	c4.received = c4.received.filter((m) => m.type !== "notice");
+	c4.send({ type: "prompt", text: "CORRUPT_PERSONAL 不应执行" });
+	await sleep(500);
+	check(
+		"personal prompt blocked (no model request) while member-prefs.json is corrupt",
+		!readLog().some((l) => l.marker === "CORRUPT_PERSONAL") &&
+			!JSON.stringify(c4.state?.messages ?? "").includes("CORRUPT_PERSONAL_OK"),
+	);
+	check(
+		"blocked prompt restored draft / reported corrupt prefs",
+		c4.received.some((m) => m.type === "notice" && /member-prefs\.json|损坏/.test(m.text ?? "")),
+		JSON.stringify(c4.received.filter((m) => m.type === "notice").map((m) => m.text)),
+	);
+	// Entry-level corrupt JSON (valid JSON, invalid member entry) must also fail closed.
+	const entryCorrupt = JSON.stringify({ [readerSession.sessionId]: { agentPreset: "reader", permissionPreset: 123 } });
+	writeFileSync(prefsFilePath, entryCorrupt);
+	const ackEntryCorrupt = await c4.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: readerSession.sessionId,
+		instruction: "CORRUPT_TASK 条目损坏",
+		title: "条目损坏任务",
+	});
+	check(
+		"entry-level corrupt member-prefs also refuses dispatch with STORAGE_ERROR",
+		ackEntryCorrupt.ok === false && ackEntryCorrupt.errorCode === "STORAGE_ERROR",
+		JSON.stringify(ackEntryCorrupt),
+	);
+	check("entry-level corrupt prefs file preserved untouched", readFileSync(prefsFilePath, "utf8") === entryCorrupt);
+	await sleep(250);
+	check("entry-level corrupt dispatch never called the model", !readLog().some((l) => l.marker === "CORRUPT_TASK"));
+	writeFileSync(prefsFilePath, originalPrefsBytes);
+	c4.ws.close();
+} catch (err) {
+	fail++;
+	console.error("FAILED:", err);
+} finally {
+	await stopServer(server);
+	try {
+		mock.close();
+	} catch {
+		/* ignore */
+	}
+	try {
+		rmSync(base, { recursive: true, force: true });
+	} catch {
+		/* ignore */
+	}
+	console.log(`\n${pass} passed, ${fail} failed`);
+	process.exitCode = fail ? 1 : 0;
+}

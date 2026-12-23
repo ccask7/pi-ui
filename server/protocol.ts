@@ -390,6 +390,105 @@ export interface SwitchPerfTrace {
 	totalMs: number;
 }
 
+// ---------------------------------------------------------------------------
+// Session collaboration (plugin session-collab / server/collaboration)
+// ---------------------------------------------------------------------------
+
+/** One parent → child collaboration relation. A member has at most one direct parent. */
+export interface CollabLink {
+	linkId: string;
+	parentSessionId: string;
+	childSessionId: string;
+	createdAt: number;
+}
+
+export type CollabTaskStatus = "starting" | "running" | "succeeded" | "failed" | "stopped" | "interrupted";
+
+/** Lightweight task summary; full instructions/results stay on the host and are
+ *  only fetched on demand (collab_result / task detail). */
+export interface CollabTaskSummary {
+	taskId: string;
+	linkId: string;
+	parentSessionId: string;
+	targetSessionId: string;
+	title: string;
+	status: CollabTaskStatus;
+	/** Transient pending marker while running (approval / question / retry). */
+	pending?: "approval" | "question" | "retry";
+	errorCode?: string;
+	createdAt: number;
+	startedAt?: number;
+	endedAt?: number;
+}
+
+export interface CollabProjectSnapshot {
+	projectCwd: string;
+	revision: number;
+	links: CollabLink[];
+	tasks: CollabTaskSummary[];
+}
+
+export type CollabCommand =
+	| { kind: "snapshot"; projectCwd: string }
+	| { kind: "create"; parentSessionId: string; name: string; instruction?: string; projectCwd?: string }
+	| {
+			kind: "attach";
+			parentSessionId: string;
+			childSessionId: string;
+			expectedRevision?: number;
+			projectCwd?: string;
+	  }
+	| { kind: "detach"; linkId: string; expectedRevision?: number; projectCwd?: string }
+	| {
+			kind: "dispatch";
+			parentSessionId: string;
+			childSessionId: string;
+			instruction: string;
+			title?: string;
+			projectCwd?: string;
+	  }
+	| { kind: "steer"; taskId: string; instruction: string; projectCwd?: string }
+	| { kind: "stop"; taskId: string; projectCwd?: string }
+	| { kind: "task"; taskId: string; projectCwd?: string }
+	| { kind: "result"; taskId: string; projectCwd?: string };
+
+export type CollabErrorCode =
+	| "DISABLED"
+	| "FORBIDDEN"
+	| "NOT_FOUND"
+	| "DIFFERENT_PROJECT"
+	| "RELATION_CONFLICT"
+	| "BUSY"
+	| "LIMIT_REACHED"
+	| "STORAGE_ERROR"
+	| "RESULT_UNAVAILABLE"
+	| "INVALID";
+
+export interface CollabMemberSummary {
+	childSessionId: string;
+	linkId: string;
+	title: string;
+	busy: boolean;
+	pending?: "approval" | "question" | "retry";
+	lastTaskId?: string;
+	lastStatus?: CollabTaskStatus;
+	lastTaskTitle?: string;
+}
+
+export interface CollabAckPayload {
+	instruction?: string;
+	members?: CollabMemberSummary[];
+	linkId?: string;
+	taskId?: string;
+	childSessionId?: string;
+	parentSessionId?: string;
+	status?: CollabTaskStatus;
+	text?: string;
+	truncated?: boolean;
+	entryId?: string;
+	title?: string;
+}
+
 export type ClientMessage =
 	| { type: "hello"; clientId: string; protocolVersion?: number; locale?: string }
 	/** Browser UI language changed (or first report after hello) — server
@@ -976,6 +1075,9 @@ export type ClientMessage =
 	/** Drop one workspace from this client's recent-project list (UI state
 	 *  only — nothing on disk is touched). */
 	| { type: "remove_project"; path: string }
+	/** 拖动排序完成后提交当前项目排列顺序（完整项目路径列表；服务端校验并持久化，
+	 *  通过现有 projects 消息回传确认后的排列）。 */
+	| { type: "reorder_projects"; paths: string[] }
 	/** Permanently delete a persisted session transcript file (history list). */
 	| { type: "delete_session"; path: string }
 	/** Hide/show a session in the normal history tree without changing its transcript. */
@@ -1014,6 +1116,10 @@ export type ClientMessage =
 			toRunId: string;
 			payload: string;
 	  }
+	// -- session collaboration -------------------------------------------------
+	/** Typed collaboration command from the host UI (create/attach/detach/
+	 *  dispatch/steer/stop/task/snapshot). The server always answers collab_ack. */
+	| { type: "collab_command"; requestId: string; command: CollabCommand }
 	// -- scheduled tasks (issue #184, server/scheduler-tasks.ts) -----------------
 	/** Re-push the built-in scheduler task list (also pushed on attach / change). */
 	| { type: "schedule_list" }
@@ -1032,6 +1138,9 @@ export type ClientMessage =
 
 export interface SessionSummary {
 	path: string;
+	/** Stable SDK session id (persisted in the transcript header). Collaboration
+	 *  relations and runs are keyed by this, never by path or tab/conversation id. */
+	sessionId?: string;
 	name?: string;
 	firstMessage: string;
 	messageCount: number;
@@ -1841,7 +1950,18 @@ export interface UiPluginUi {
  *  dom:anchor = 仅限 anchors 挂载点的范围 DOM（免用户授权，完整 document
  *  仍需 "dom" + 用户授权）。 */
 export type PluginPermissionFamily =
-	"fs" | "fs:read" | "fs:write" | "ui" | "tools" | "http" | "chat" | "llm" | "net" | "dom" | "dom:anchor";
+	| "fs"
+	| "fs:read"
+	| "fs:write"
+	| "ui"
+	| "tools"
+	| "http"
+	| "chat"
+	| "llm"
+	| "net"
+	| "dom"
+	| "dom:anchor"
+	| "collaboration";
 
 /** 插件间事件总线的一条事件（host.events.emit/on）。 */
 export interface PluginBusEvent {
@@ -1955,6 +2075,8 @@ export interface ConversationSummary {
 	isStreaming: boolean;
 	/** 这是子代理对话（左栏带「子代理」徽标；可点开查看/补充/中止）。 */
 	isSubagent: boolean;
+	/** Stable SDK session id (collaboration keying + UI target resolution). */
+	sessionId?: string;
 	/** Agent 预设 id（会话级工具白名单；见 PI_AGENT_PRESETS）。 */
 	agentPreset?: string;
 	/** 预设已锁定（首轮用户发言后；空白会话可切换）。 */
@@ -2758,4 +2880,35 @@ export type ServerMessage =
 	// -- scheduled tasks (issue #184) ----------------------------------------
 	/** Built-in scheduler task list (global, all projects). Pushed on attach,
 	 *  on request (schedule_list) and on every change (save/delete/toggle/run). */
-	| { type: "scheduler_tasks"; tasks: SchedulerTaskView[] };
+	| { type: "scheduler_tasks"; tasks: SchedulerTaskView[] }
+	// -- session collaboration -------------------------------------------------
+	/** Full per-project relation + task summary snapshot (first enter / reconnect /
+	 *  revision gap). Only lightweight summaries — no chat content. */
+	| {
+			type: "collab_snapshot";
+			projectCwd: string;
+			revision: number;
+			links: CollabLink[];
+			tasks: CollabTaskSummary[];
+	  }
+	/** Incremental relation/task change for one project. Receivers drop updates
+	 *  whose base revision they already have and re-request the snapshot on a gap. */
+	| {
+			type: "collab_update";
+			projectCwd: string;
+			baseRevision: number;
+			revision: number;
+			link?: CollabLink;
+			removedLinkId?: string;
+			task?: CollabTaskSummary;
+	  }
+	/** Acknowledgement of a collab_command (accepted, not completion). */
+	| {
+			type: "collab_ack";
+			requestId: string;
+			ok: boolean;
+			revision?: number;
+			errorCode?: CollabErrorCode;
+			error?: string;
+			result?: CollabAckPayload;
+	  };

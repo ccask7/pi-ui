@@ -603,6 +603,10 @@ describe("LeftPanel 会话行快捷操作", () => {
 		sent.length = 0;
 		act(() => archive.click());
 		expect(sent).toEqual([{ type: "archive_session", path: "session-1.jsonl", archived: true }]);
+		expect(archive.disabled).toBe(true);
+		// 请求在途时再次点击不会重复发送。
+		act(() => archive.click());
+		expect(sent).toEqual([{ type: "archive_session", path: "session-1.jsonl", archived: true }]);
 		expect(sent.some((msg: any) => msg.type === "switch_session")).toBe(false);
 		expect(document.querySelector(".confirm-dialog")).toBeNull();
 		expect(document.querySelector(".lp-undo-toast")?.textContent).toContain("已归档「Test Session」");

@@ -304,3 +304,28 @@ pointer-events:none、2.2s 淡出），避免用户以为页面自己在动。�
 点击底栏 Token 数字查看本轮明细。每条 SDK 用户消息开始新一轮，实时统计随运行时保留，不回算历史。主会话费用、输入输出、推理与缓存采用模型上报值，推理可能已含在输出中。另列 SDK 能报告的独立审查、直接派出的子代理初次运行和压缩用量，附加项含缓存读取，勿与主会话重复相加。提示词及工具定义取首个响应时的本地文本长度，工具输出取原始文本，精简量仅对应最近一次请求。字符数不等于账单 Token。
 
 离线回归见 `tests/unit/token-session.test.ts` 和 `tests/unit/token-policy.test.ts`，前者使用临时项目与模拟响应执行真实 SDK 会话。
+
+## 会话协作（session-collab，协议 v29）
+
+宿主侧唯一事实源在 `server/collaboration/`：
+
+- `store.ts`：每项目 `collaboration/v1/<projectKey>/state.json`（`schemaVersion: 1` + 单调 `revision`），只存关系（`Link`）与任务元数据（`Task`，含 `runIds`、`inputEntryId`、`resultEntryId`、幂等 `requests`），不复制聊天正文；单写队列 + 临时文件原子替换 + 跨进程 `state.lock` 检测；首次加载按进程生命周期对账，`starting/running` → `interrupted`。
+- `service.ts`：关系校验（同项目、一级、一父、无环、拒绝已有父级/有下属者作为成员）、鉴权（直属关系，`FORBIDDEN` 不泄漏存在性）、`createMember/attach/detach/dispatch/steer/stop/status/result/wait/taskDetail/snapshot`、3 个并行任务上限、幂等 requestKey、终态只提交一次、`wait` 事件驱动且支持 AbortSignal。`result` 按 `targetSessionId + resultEntryId` 读取，不取「最后一条回复」。
+- `runtime.ts`：运行时宿主契约与结果条目匹配辅助（按角色+时间戳+文本解析持久 entry id）。
+- `projection.ts`：轻量快照（links + task summaries）、按 entry id 流式读取单条 JSONL 文本（8000 字截断）、不读全文。
+
+宿主接线（`server/agent-service.ts` / `server/index.ts`）：
+
+- **稳定身份**：长期主键是 SDK `sessionId`（`SessionInfo.id` / `session.sessionId`），已透传到 `SessionSummary.sessionId`、`ConversationSummary.sessionId`；`c1`、conversationId、tab id、路径只作运行时/展示用途。
+- **后台执行**：AgentService 持有伪客户端 `plugin:session-collab`（`ClientSession.createBackground`，不打开默认会话）。`openMember` 先查所有客户端已有实例（单写者），否则用 `SessionManager.open` 在后台新建 runtime；`createMember` 用 `SessionManager.create`。`collabReserveOpen` 预占名额并把预占数计入 `newChat/switchSession/spawnSubagent(persist)` 的同一个 `MAX_OPEN_CONVERSATIONS` 上限检查。不切前台、不清草稿、不解释斜杠命令。
+- **任务绑定/收口**：`ClientSession.onEvent` 在 `agent_start` / `agent_end` 把绑定任务的事件转发给 `CollaborationService.handleRuntimeEvent`；`agent_end` 用当前上下文的持久 entry id 作为 `resultEntryId` 并回溯 `inputEntryId`；`willRetry` 不结束任务，自动重试沿用 taskId；审批/问卷/重试作为 running 的附属状态（`pending`）展示，不另造终态。
+- **协议**：`collab_command` → `collab_ack`；`collab_snapshot` 在 attach 与前端请求快照时下发；`collab_update` 广播给所有连接，前端按 `projectCwd`、`baseRevision`/`revision` 过滤旧增量与缺口（缺口保留上次快照，重连/切项目重取快照）。
+- **插件权限**：新增 `collaboration` 权限族（`plugin-manifest-validate.ts` / `protocol.ts#PluginPermissionFamily` / `plugin-sdk`）。`host.collaboration` 仅向声明该族的插件开放，且按插件工具调用的 `binding`（`conversationId + sessionId + runId + toolCallId`，由运行时按会话闭包注入，不用全局 toolCallId 猜测）构造 actor 与 `requestKey`。
+- **启停**：服务 `isEnabled` 读取 `pluginMgr.disabledIds()`；停用后用户命令与 AI 工具均被拒绝（`DISABLED`），宿主仍可收尾已启动的任务。快照/树展示不依赖启用状态，便于用户解除归属。
+- **后台执行与前台分离**：成员优先在发起协作的客户端会话里以非活动对话打开（`collabOpenSession`/`collabCreateSession`，不切前台/不清草稿），无法确定发起客户端时才回退伪客户端；`onEvent` 的活跃对话判断使用 `activeId`，无活动对话的后台客户端不再访问 `this.conv`。`collabDispatchTask` 不等待整轮运行完成（立即返回 taskId），结果经 `agent_start/agent_end` 收口；启动前在写入临界区原子核对任务状态与停止意图，失败/已停止则不投递；`run_end` 必须命中本任务绑定同步记录的 `runId`，旧任务迟到事件被忽略。
+- **修订连续与幂等**：所有 `store.mutate` 变更（含停止意图、重试、创建预占/回滚）都广播 `collab_update`，`baseRevision === 上一 revision`；前端遇未知项目/缺口按项目去重请求一次完整快照。`createMember` 创建前按发起者+requestKey+原始参数预占请求记录并合并并发调用，重试返回原成员/任务。
+- **项目标识**：`normalizeProjectCwd` 对 Windows 盘符路径转小写正斜杠、POSIX 保留大小写；快照/增量/前端 `normalizeCollabCwd` 同口径。`listSessions` 在 200 条截断后补齐有成员的父会话；前端父级缺失时成员降级为独立根入口。
+- **停用语义**：插件停用即时落插件管理器并移除工具；服务端仅对新建/添加/派发/补充返回 `DISABLED`，查看任务、停止、解除归属保持可用；左栏成员查看/停止/解除入口在停用期间保留，新建/添加/补充隐藏。
+- **旧工具隔离与权限交集**：`withSubagentOwner` 把调用方会话传给 `getSubagent/listSubagents/steerSubagent/stopSubagent/handoffSubagent`，`ClientSession.collabAccessDenied` + `collabMemberAccessDenied` 拒绝无关主会话访问其他主会话的成员（含其私聊内容/旧任务），用户直接打开会话不受影响；派发前由 `resolveDispatchPolicy` 取发起者权限/预设，打开或复用成员时按更严格者取交集（`collabApplyPolicy`），任务收口恢复原配置，无法确定时拒绝派发。
+- **插件清单一致性**：`PluginManager.decoratePluginList` 统一 attach / list / pushToAll 的 `active` 与 `agentTools` 字段；`pluginsDisabledReader/Writer` 已转交到每个 ClientSession。
+- **测试**：`tests/unit/collaboration-store.test.ts`、`tests/unit/collaboration-service.test.ts`、`tests/unit/collaboration-guard.test.ts`、`tests/collaboration-test.mjs`（协议/启停/重启）、`tests/collaboration-flow-test.mjs`（真实宿主 + 真实 SDK 会话文件 + 本地 mock 模型：后台派发、打开运行中成员、AI 工具派发、停用移除工具、重启后再派发）、`plugins/session-collab/test/collab.test.mjs`。

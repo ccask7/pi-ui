@@ -1761,6 +1761,7 @@ button.session-item.elsewhere-item.confirm {
 	background: transparent;
 }
 .project-tree-scroll {
+	position: relative;
 	padding: 2px 8px 8px;
 }
 .lp-tree-project + .lp-tree-project {
@@ -1938,6 +1939,59 @@ button.session-item.elsewhere-item.confirm {
 }
 .lp-tree-project-row {
 	min-height: 32px;
+}
+/* 项目拖拽排序：原目录行降低透明度，浮层只显示目录图标+名称，指示线用主题强调色。 */
+.lp-tree-project-row.lp-project-dragging {
+	opacity: 0.35;
+	transition: opacity 80ms ease;
+}
+.lp-tree-project-row.lp-project-dragging .project-item {
+	cursor: grabbing;
+}
+.lp-project-drop-indicator {
+	position: absolute;
+	left: 8px;
+	right: 8px;
+	height: 2px;
+	border-radius: 2px;
+	background: var(--accent);
+	box-shadow: 0 0 0 1px color-mix(in srgb, var(--accent) 28%, transparent);
+	pointer-events: none;
+	z-index: 4;
+}
+.lp-project-drag-float {
+	position: fixed;
+	top: 0;
+	left: 0;
+	z-index: 9999;
+	display: inline-flex;
+	align-items: center;
+	gap: 8px;
+	max-width: 240px;
+	padding: 5px 10px;
+	border: 1px solid var(--border);
+	border-radius: 9px;
+	background: var(--bg-elev2);
+	color: var(--text);
+	font-family: var(--sans);
+	font-size: 13px;
+	font-weight: 500;
+	box-shadow: 0 8px 24px rgba(0, 0, 0, 0.28);
+	pointer-events: none;
+	user-select: none;
+	will-change: transform;
+}
+.lp-project-drag-float .project-icon {
+	flex-shrink: 0;
+	font-size: 16px;
+	color: var(--text-dim);
+}
+.lp-project-drag-float .project-name {
+	min-width: 0;
+	font-weight: 500;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
 }
 .lp-tree-toggle {
 	display: inline-flex;
@@ -2151,6 +2205,11 @@ button.session-item.elsewhere-item.confirm {
 .lp-session-action.lp-archive:hover {
 	color: var(--amber);
 	background: color-mix(in srgb, var(--amber) 12%, transparent);
+}
+.lp-session-action:disabled {
+	opacity: 0.45;
+	cursor: default;
+	pointer-events: none;
 }
 /* 归档撤销提示：归档立即生效，5 秒内可撤销 */
 .lp-undo-toast {
@@ -4784,9 +4843,13 @@ button.status-token-stats:enabled:hover {
 	font-size: 11px;
 	cursor: pointer;
 }
-.cwd-newbtn:hover {
+.cwd-newbtn:hover:not(:disabled) {
 	color: var(--accent);
 	border-color: var(--accent);
+}
+.cwd-newbtn:disabled {
+	opacity: 0.45;
+	cursor: default;
 }
 
 .cwd-newrow {
@@ -15360,4 +15423,222 @@ body {
 }
 .adv-tool-list {
 	padding: 2px 0 6px 14px;
+}
+
+/* ---- 会话协作（session-collab） ---- */
+.lp-collab-group {
+	display: flex;
+	flex-direction: column;
+}
+.lp-collab-root {
+	position: relative;
+	display: flex;
+	flex-direction: column;
+}
+.lp-collab-root > .lp-row {
+	padding-left: 18px;
+}
+.lp-collab-toggle {
+	position: absolute;
+	left: 2px;
+	top: 7px;
+	z-index: 2;
+	width: 16px;
+	height: 18px;
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	padding: 0;
+	border: none;
+	background: transparent;
+	color: var(--text-dim);
+	cursor: pointer;
+}
+.lp-collab-toggle:hover {
+	color: var(--text);
+}
+.lp-collab-running-count {
+	align-self: flex-end;
+	margin: -2px 10px 2px;
+	font-size: 11px;
+	color: var(--text-dim);
+}
+.lp-collab-member {
+	padding-left: 22px;
+}
+.lp-collab-member .session-item {
+	font-size: 12px;
+}
+.lp-collab-task-status {
+	font-size: 11px;
+	color: var(--text-dim);
+	white-space: nowrap;
+}
+.lp-collab-task-status.running,
+.lp-collab-task-status.starting {
+	color: var(--accent);
+}
+.lp-collab-task-status.failed,
+.lp-collab-task-status.interrupted {
+	color: var(--red);
+}
+.lp-collab-task-status.succeeded {
+	color: var(--green);
+}
+.lp-collab-task-status.pending-approval,
+.lp-collab-task-status.pending-question,
+.lp-collab-task-status.pending-retry {
+	color: var(--amber);
+}
+.lp-collab-banner,
+.lp-collab-error {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	margin: 4px 8px;
+	padding: 6px 8px;
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	background: var(--bg-elev);
+	font-size: 12px;
+	color: var(--text);
+}
+.lp-collab-banner-text {
+	flex: 1;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.lp-collab-error {
+	border-color: var(--red);
+	color: var(--red);
+}
+.lp-collab-error span {
+	flex: 1;
+}
+.lp-collab-error button {
+	border: none;
+	background: transparent;
+	color: inherit;
+	cursor: pointer;
+}
+.lp-collab-btn {
+	padding: 4px 10px;
+	border: 1px solid var(--border);
+	border-radius: 5px;
+	background: var(--bg-elev2);
+	color: var(--text);
+	font-size: 12px;
+	cursor: pointer;
+}
+.lp-collab-btn.primary {
+	border-color: var(--accent);
+	color: var(--accent);
+}
+.lp-collab-btn:disabled {
+	opacity: 0.5;
+	cursor: default;
+}
+.lp-collab-dialog-backdrop {
+	position: fixed;
+	inset: 0;
+	z-index: 200;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	background: rgba(0, 0, 0, 0.45);
+}
+.lp-collab-dialog {
+	width: min(440px, 92vw);
+	max-height: 80vh;
+	overflow: auto;
+	display: flex;
+	flex-direction: column;
+	gap: 10px;
+	padding: 14px;
+	border: 1px solid var(--border);
+	border-radius: 8px;
+	background: var(--bg-elev);
+	color: var(--text);
+	font-size: 13px;
+}
+.lp-collab-dialog-title {
+	font-weight: 600;
+}
+.lp-collab-field {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+.lp-collab-field input,
+.lp-collab-field textarea {
+	padding: 6px 8px;
+	border: 1px solid var(--border);
+	border-radius: 5px;
+	background: var(--bg-elev2);
+	color: var(--text);
+	font: inherit;
+	resize: vertical;
+}
+.lp-collab-candidates {
+	display: flex;
+	flex-direction: column;
+	gap: 4px;
+}
+.lp-collab-candidate {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 5px 6px;
+	border: 1px solid var(--border-soft);
+	border-radius: 5px;
+	cursor: pointer;
+}
+.lp-collab-candidate-title {
+	flex: 1;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+}
+.lp-collab-candidate-time {
+	font-size: 11px;
+	color: var(--text-faint);
+}
+.lp-collab-empty {
+	color: var(--text-dim);
+}
+.lp-collab-dialog-error {
+	color: var(--red);
+	font-size: 12px;
+}
+.lp-collab-dialog-actions {
+	display: flex;
+	justify-content: flex-end;
+	gap: 8px;
+}
+.lp-collab-task-detail {
+	display: flex;
+	flex-direction: column;
+	gap: 6px;
+}
+.lp-collab-task-title {
+	font-weight: 600;
+}
+.lp-collab-task-status-line {
+	font-size: 12px;
+	color: var(--text-dim);
+}
+.lp-collab-task-section {
+	font-size: 12px;
+	color: var(--text-dim);
+}
+.lp-collab-task-text {
+	margin: 0;
+	padding: 8px;
+	border: 1px solid var(--border-soft);
+	border-radius: 5px;
+	background: var(--bg-elev2);
+	white-space: pre-wrap;
+	word-break: break-word;
+	font-size: 12px;
 }

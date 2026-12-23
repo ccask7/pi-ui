@@ -1,0 +1,183 @@
+{
+  "schema": 1,
+  "runId": "screen-iso-2",
+  "recordedAt": "2026-12-22T18:04:34.660Z",
+  "build": {
+    "commit": "11425c57ad4cfbe17315957bd513efb979e999b0",
+    "version": "0.0.20",
+    "inputDigest": "b684c3025d54beb926b32d6aa0c30ed0964fdaae7fa8507d23ecdfd112327f1a",
+    "lockfileSha256": "9521bcd0b6efdb569104635270ce86f1ed8a7a18ec8104f0cc54afad2155c83e",
+    "versions": {
+      "app": "0.0.20",
+      "node": "v24.14.0",
+      "npm": "11.9.0",
+      "electron": "44.9.0",
+      "electronBuilder": "26.15.3"
+    }
+  },
+  "groups": [
+    {
+      "group": "A",
+      "error": null,
+      "exeBytes": 261312910,
+      "exeMiB": 249.21,
+      "unpackedBytes": 929984308,
+      "unpackedMiB": 886.9,
+      "files": 21052,
+      "filterViolationCount": 0,
+      "validationOk": true,
+      "totalSeconds": 199.993,
+      "cacheHit": true,
+      "signingStatus": "NotSigned",
+      "phases": [
+        {
+          "name": "runtimePreparation",
+          "seconds": 3.104
+        },
+        {
+          "name": "fileCollectionAndArchive",
+          "seconds": 8.421
+        },
+        {
+          "name": "installer",
+          "seconds": 181.096
+        },
+        {
+          "name": "blockmap",
+          "seconds": 7.372
+        }
+      ],
+      "dir": "release/bench/screen-iso-2/A"
+    },
+    {
+      "group": "B",
+      "error": null,
+      "exeBytes": 179838549,
+      "exeMiB": 171.51,
+      "unpackedBytes": 644237524,
+      "unpackedMiB": 614.39,
+      "files": 20993,
+      "filterViolationCount": 0,
+      "validationOk": true,
+      "totalSeconds": 176.996,
+      "cacheHit": true,
+      "signingStatus": "NotSigned",
+      "phases": [
+        {
+          "name": "runtimePreparation",
+          "seconds": 2.9
+        },
+        {
+          "name": "fileCollectionAndArchive",
+          "seconds": 8.585
+        },
+        {
+          "name": "installer",
+          "seconds": 160.301
+        },
+        {
+          "name": "blockmap",
+          "seconds": 5.21
+        }
+      ],
+      "dir": "release/bench/screen-iso-2/B"
+    },
+    {
+      "group": "C",
+      "error": null,
+      "exeBytes": 160891391,
+      "exeMiB": 153.44,
+      "unpackedBytes": 558359940,
+      "unpackedMiB": 532.49,
+      "files": 20887,
+      "filterViolationCount": 0,
+      "validationOk": true,
+      "totalSeconds": 160.607,
+      "cacheHit": true,
+      "signingStatus": "NotSigned",
+      "phases": [
+        {
+          "name": "runtimePreparation",
+          "seconds": 2.975
+        },
+        {
+          "name": "fileCollectionAndArchive",
+          "seconds": 8.218
+        },
+        {
+          "name": "installer",
+          "seconds": 144.805
+        },
+        {
+          "name": "blockmap",
+          "seconds": 4.609
+        }
+      ],
+      "dir": "release/bench/screen-iso-2/C"
+    },
+    {
+      "group": "D",
+      "error": null,
+      "exeBytes": 152733898,
+      "exeMiB": 145.66,
+      "unpackedBytes": 517785792,
+      "unpackedMiB": 493.8,
+      "files": 17011,
+      "filterViolationCount": 0,
+      "validationOk": true,
+      "totalSeconds": 133.993,
+      "cacheHit": true,
+      "signingStatus": "NotSigned",
+      "phases": [
+        {
+          "name": "runtimePreparation",
+          "seconds": 2.829
+        },
+        {
+          "name": "fileCollectionAndArchive",
+          "seconds": 7.615
+        },
+        {
+          "name": "installer",
+          "seconds": 119.131
+        },
+        {
+          "name": "blockmap",
+          "seconds": 4.418
+        }
+      ],
+      "dir": "release/bench/screen-iso-2/D"
+    },
+    {
+      "group": "E",
+      "error": null,
+      "exeBytes": 122670745,
+      "exeMiB": 116.99,
+      "unpackedBytes": 517785792,
+      "unpackedMiB": 493.8,
+      "files": 17011,
+      "filterViolationCount": 0,
+      "validationOk": true,
+      "totalSeconds": 207.528,
+      "cacheHit": true,
+      "signingStatus": "NotSigned",
+      "phases": [
+        {
+          "name": "runtimePreparation",
+          "seconds": 2.858
+        },
+        {
+          "name": "fileCollectionAndArchive",
+          "seconds": 7.767
+        },
+        {
+          "name": "installer",
+          "seconds": 196.903
+        }
+      ],
+      "dir": "release/bench/screen-iso-2/E"
+    }
+  ],
+  "totalSeconds": 888.871,
+  "failed": false
+}

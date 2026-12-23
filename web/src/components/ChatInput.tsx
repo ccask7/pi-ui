@@ -63,8 +63,8 @@ const COMPOSER_H_KEY = "ccui:composer-height";
 interface ChatInputProps {
 	/** 输入框前置区条目（composer.leading 槽位：纯插件，无内置条目；渲染在文件上传按钮左侧）。 */
 	composerLeading?: import("../ui-slots").UiSlotEntry[];
-	/** 输入框动作区条目（composer.actions 槽位：内置 + 插件的最终结果）。 */
-	composerActions?: import("../ui-slots").UiSlotEntry[];
+	/** 输入框动作区条目（composer.actions 槽位：内置 + 插件的最终结果，必传）。 */
+	composerActions: import("../ui-slots").UiSlotEntry[];
 	/** 点击一个条目：view 由宿主切视图，其余（action/select）交给贡献它的插件
 	 *  （select 切选项时第二个参数带选中的 value）。 */
 	onUiAction?: (item: import("../ui-slots").UiSlotEntry, value?: string) => void;
@@ -1293,24 +1293,14 @@ export const ChatInput = memo(function ChatInput({
 		connected &&
 		(text.trim() !== "" || attachments.some((a) => a.imageData || a.fileData || a.mode === "conversation"));
 
-	// 插件输入框动作按 align 分组（未接线回落用；接线后统一走下面的 composerGroups）。
-	const pluginActions = useMemo(
-		() => groupByAlign((composerActions ?? []).filter((it) => it.source !== "host" && !it.hidden)),
-		[composerActions],
-	);
 	// 输入框前置区（composer.leading）：纯插件槽位，按合并后的顺序整串渲染在上传按钮左侧。
 	const leadingActions = useMemo(
 		() => (composerLeading ?? []).filter((it) => it.source !== "host" && !it.hidden),
 		[composerLeading],
 	);
-	// 输入框槽位是否已接线（App 传全量 slot 数组，含 hidden；单测/未传时回落旧硬编码顺序）。
-	const composerWired = composerActions !== undefined;
-	// 接线后的统一分组：宿主内置（上传/模板/模型/思考/DSH/发送）+ 插件贡献按合并顺序来，
+	// 统一分组：宿主内置（上传/模板/模型/思考/DSH/发送）+ 插件贡献按合并顺序来，
 	// hidden 已滤掉；align=start 落左列，center 居中，end 落右列（发送簇 align=end）。
-	const composerGroups = useMemo(
-		() => groupByAlign((composerActions ?? []).filter((it) => !it.hidden)),
-		[composerActions],
-	);
+	const composerGroups = useMemo(() => groupByAlign(composerActions.filter((it) => !it.hidden)), [composerActions]);
 	const renderPluginAction = (it: import("../ui-slots").UiSlotEntry) => {
 		// kind="select"：下拉框（当前值取 value ?? options[0]；切换直接回插件，不等确认）。
 		if (it.kind === "select" && it.options?.length) {
@@ -1407,7 +1397,6 @@ export const ChatInput = memo(function ChatInput({
 	const inlineStartEntries = composerGroups.start.filter(
 		(it) => it.source === "host" || it.kind !== "action" || !plusVisible,
 	);
-	const fallbackPlusPlugins = pluginActions.start.filter((it) => it.kind === "action");
 	const permAvailable = !!permOptions && permOptions.length > 0 && permDefault !== undefined;
 	const presetAvailable = !!agentPresets && agentPresets.length > 0 && presetDefault !== undefined;
 	const plusMenu = (plugins: import("../ui-slots").UiSlotEntry[]) => (
@@ -1782,34 +1771,14 @@ export const ChatInput = memo(function ChatInput({
 				{/* 底部工具条（ChatGPT 风格）：附件 / 模型 / 思考强度 在左，
 				    发送 / 停止 在右，全部收进输入框容器内。 */}
 				<div className="composer-tools">
-					{composerWired ? (
-						<>
-							<div className="composer-tools-left">
-								{leadingActions.map(renderPluginAction)}
-								{inlineStartEntries.map(renderComposerEntry)}
-							</div>
-							{composerGroups.center.length > 0 && (
-								<div className="composer-tools-center">{composerGroups.center.map(renderComposerEntry)}</div>
-							)}
-							<div className="composer-tools-right">{composerGroups.end.map(renderComposerEntry)}</div>
-						</>
-					) : (
-						<>
-							<div className="composer-tools-left">
-								{leadingActions.map(renderPluginAction)}
-								{plusMenu(fallbackPlusPlugins)}
-								{modelThinkingNode(true)}
-								{composerModeNode}
-							</div>
-							{pluginActions.center.length > 0 && (
-								<div className="composer-tools-center">{pluginActions.center.map(renderPluginAction)}</div>
-							)}
-							<div className="composer-tools-right">
-								{pluginActions.end.map(renderPluginAction)}
-								{renderActions()}
-							</div>
-						</>
+					<div className="composer-tools-left">
+						{leadingActions.map(renderPluginAction)}
+						{inlineStartEntries.map(renderComposerEntry)}
+					</div>
+					{composerGroups.center.length > 0 && (
+						<div className="composer-tools-center">{composerGroups.center.map(renderComposerEntry)}</div>
 					)}
+					<div className="composer-tools-right">{composerGroups.end.map(renderComposerEntry)}</div>
 				</div>
 			</div>
 		</div>

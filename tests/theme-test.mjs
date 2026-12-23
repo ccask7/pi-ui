@@ -2,7 +2,7 @@
  * Theme switching smoke test (pure `:root` palette override).
  *
  * Scenarios:
- *   1. /api/themes lists the builtin palette themes (vs-code-*/dark-teal)
+ *   1. /api/themes lists the builtin palette themes (vs-code-* and dark-teal)
  *   2. choosing a theme injects a <link> and applies its palette
  *   3. the choice persists across reload
  *   4. switching back to default removes the injected link
