@@ -287,6 +287,11 @@ export function snapshotMessageForExport(
 	clone.style.paddingLeft = "";
 	clone.removeAttribute("id");
 	clone.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
+	// Never carry transient on-demand image reference attributes into an export.
+	clone.querySelectorAll("[data-image-ref], [data-image-pending]").forEach((n) => {
+		n.removeAttribute("data-image-ref");
+		n.removeAttribute("data-image-pending");
+	});
 	return clone;
 }
 

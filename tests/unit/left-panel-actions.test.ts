@@ -583,6 +583,38 @@ describe("LeftPanel 会话行内嵌区", () => {
 		expect(container.querySelectorAll(".lp-tree-session-row")).toHaveLength(1);
 		expect(container.querySelector(".pinned-sessions-list .lp-tree-session-row")).not.toBeNull();
 	});
+
+	it("点击置顶会话后，运行中的对话不会把置顶会话重新合入项目列表", () => {
+		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
+		const pinned = {
+			path: "/test/a.jsonl",
+			sessionId: "s1",
+			name: "置顶会话",
+			firstMessage: "",
+			messageCount: 1,
+			modified: 1,
+			pinned: true,
+		};
+		const { container } = mountLeftPanel({
+			pinnedSessions: [pinned],
+			sessions: [pinned],
+			projectSessions: { "/test": [pinned] },
+			activeConversationId: "c1",
+			conversations: [
+				{
+					id: "c1",
+					sessionId: "s1",
+					sessionFile: "/test/a.jsonl",
+					title: "置顶会话",
+					messageCount: 1,
+					cwd: "/test",
+				},
+			],
+		});
+		expect(container.querySelector(".pinned-sessions-list .lp-tree-session-row")).not.toBeNull();
+		expect(container.querySelector(".project-tree-scroll .lp-tree-session-row")).toBeNull();
+		expect(container.querySelectorAll(".lp-tree-session-row")).toHaveLength(1);
+	});
 });
 
 describe("LeftPanel 会话行快捷操作", () => {

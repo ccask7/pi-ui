@@ -36,6 +36,7 @@ import { localFileLink } from "../local-file-link";
 import { StreamMarkdown } from "./StreamMarkdown";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCallBlock } from "./ToolCallBlock";
+import { OnDemandImage } from "./OnDemandImage";
 import { ActivityGroup } from "./ActivityGroup";
 import { asThinking, asToolCall, isStageAssistantMessage, type TurnActivity } from "../activity-turns";
 import { useT, type Translate } from "../i18n";
@@ -48,6 +49,9 @@ import { hasMessageWidget } from "../plugin-fence";
 import { openRollbackDialog } from "../rollback-state";
 import type { UiSlotEntry } from "../ui-slots";
 import { appSend } from "../app-globals";
+import { blobToDataUrl, resolveImageBlockDataUrl } from "../image-store";
+import { appUrl } from "../base-url";
+import type { EditPromptAttachment } from "../question-attachments";
 
 /** 编辑重问编辑器里直接拖入/粘贴文件的上限（与服务端 MAX_UPLOAD_BYTES 一致）。 */
 const MAX_EDIT_UPLOAD_BYTES = 20 * 1024 * 1024;
@@ -63,7 +67,9 @@ export function asText(block: UiContentBlock): UiTextBlock | null {
 }
 
 export function asImage(block: UiContentBlock): UiImageBlock | null {
-	return block.type === "image" && typeof (block as UiImageBlock).dataUrl === "string" ? (block as UiImageBlock) : null;
+	if (block.type !== "image") return null;
+	const img = block as UiImageBlock;
+	return typeof img.dataUrl === "string" || typeof img.imageRef === "string" ? img : null;
 }
 
 export function asBash(block: UiContentBlock): UiBashBlock | null {
@@ -73,16 +79,16 @@ export function asBash(block: UiContentBlock): UiBashBlock | null {
 /** Editor chip kind: raster image (thumb), restored upload (uploadPath),
  *  newly-added raw file (fileData) or workspace-path attachment. */
 type EditAttKind = "image" | "upload" | "file" | "path";
-function editAttKind(att: PromptAttachment): EditAttKind {
-	if (att.imageData) return "image";
+function editAttKind(att: EditPromptAttachment): EditAttKind {
+	if (att.imageData || att.imageRef || att.imageUrl) return "image";
 	if (att.uploadPath) return "upload";
 	if (att.fileData) return "file";
 	return "path";
 }
 
 /** Tooltip label for an editor chip (reuses the chat-input attachment i18n). */
-function editAttLabel(att: PromptAttachment, t: Translate): string {
-	if (att.imageData) return t("attachImage", { name: att.name ?? "image" });
+function editAttLabel(att: EditPromptAttachment, t: Translate): string {
+	if (att.imageData || att.imageRef || att.imageUrl) return t("attachImage", { name: att.name ?? "image" });
 	if (att.uploadPath) return t("attachFile", { name: att.name ?? att.uploadPath });
 	if (att.fileData) return t("attachFile", { name: att.name ?? "file" });
 	const base = att.path.split("/").pop() ?? att.path;
@@ -219,6 +225,9 @@ interface MessageProps {
 	message: UiMessage;
 	/** 这条消息所属对话 ID；随插件动作目标透传，用于多会话精确回溯来源。 */
 	conversationId?: string;
+	/** 会话稳定标识/文件：编辑提交时随请求发送，旧提交在切换/重开后由服务端拒绝。 */
+	sessionId?: string;
+	sessionFile?: string;
 	/** 同一用户回合的聚合工作记录；未提供时兼容单消息独立渲染。 */
 	turnActivity?: TurnActivity;
 	/** toolResult messages by toolCallId (precomputed in MessageList, memoized). */
@@ -235,13 +244,18 @@ interface MessageProps {
 	/** Edit-and-re-ask handler (user messages only). Stable identity — Message is memoized.
 	 *  Attachments are the images kept from the original message plus any newly
 	 *  pasted/dropped ones; they re-fill the visual context the fork drops. */
-	onEdit?: (messageId: string, text: string, attachments?: PromptAttachment[]) => void;
+	onEdit?: (
+		messageId: string,
+		text: string,
+		attachments?: PromptAttachment[],
+		target?: { conversationId?: string; sessionId?: string; sessionFile?: string },
+	) => boolean | void;
 	/** Original attachments attached to this question (precomputed in MessageList
 	 *  from the attachment-card run that follows it): pasted/uploaded images
-	 *  (imageData), uploaded files (uploadPath) and workspace-path attachments
-	 *  (path+mode) — restored in the editor because fork(entry.parent) drops
-	 *  the persisted attachment asides. */
-	questionAttachments?: PromptAttachment[];
+	 *  (imageData or temporary imageRef), uploaded files (uploadPath) and
+	 *  workspace-path attachments (path+mode) — restored in the editor because
+	 *  fork(entry.parent) drops the persisted attachment asides. */
+	questionAttachments?: EditPromptAttachment[];
 	/** Kill the running bash command from its tool card (agent run continues). */
 	onKillBash?: () => void;
 	/** Manually retry the last failed model call (red error on the LAST message
@@ -290,6 +304,8 @@ interface MessageProps {
 export const Message = memo(function Message({
 	message,
 	conversationId,
+	sessionId,
+	sessionFile,
 	turnActivity,
 	toolResults,
 	liveOutputs,
@@ -325,7 +341,27 @@ export const Message = memo(function Message({
 	// the old branch past the fork point), extended by paste/drop. Mix of
 	// imageData (pasted images), uploadPath (restored uploads), fileData
 	// (newly added files) and path+mode (workspace attachments).
-	const [editAttachments, setEditAttachments] = useState<PromptAttachment[]>([]);
+	const [editAttachments, setEditAttachments] = useState<EditPromptAttachment[]>([]);
+	const [editSubmitting, setEditSubmitting] = useState(false);
+	const streamingRef = useRef(isConversationStreaming);
+	streamingRef.current = isConversationStreaming;
+	const editTokenRef = useRef(0);
+	const editAbortRef = useRef<AbortController | null>(null);
+	const editTargetRef = useRef({ conversationId, sessionId, sessionFile });
+	editTargetRef.current = { conversationId, sessionId, sessionFile };
+	const invalidateEdit = () => {
+		editTokenRef.current += 1;
+		editAbortRef.current?.abort();
+		editAbortRef.current = null;
+	};
+	useEffect(
+		() => () => {
+			editTokenRef.current += 1;
+			editAbortRef.current?.abort();
+			editAbortRef.current = null;
+		},
+		[conversationId, sessionId, sessionFile],
+	);
 	const [editDragOver, setEditDragOver] = useState(false);
 	// Transient inline notice for the editor (oversized/unreadable dropped
 	// files) — Message has no toast access, so it renders under the chips.
@@ -369,7 +405,12 @@ export const Message = memo(function Message({
 
 	// 生成期间历史用户消息仍显示入口，但禁用（见下方 disabled）；正在生成的消息不显示。
 	const canEdit = message.role === "user" && !isMessageStreaming && !isEmptyStreaming && !!onEdit;
-	const editLocked = isConversationStreaming;
+	const editLocked = isConversationStreaming || editSubmitting;
+	const cancelEdit = () => {
+		invalidateEdit();
+		setEditSubmitting(false);
+		setEditing(false);
+	};
 	/** Paste/drop handler inside the edit composer — same downscale pipeline
 	 *  as the main input bar so payloads stay under the server's cap. */
 	const addEditImageFiles = async (files: File[]) => {
@@ -429,6 +470,8 @@ export const Message = memo(function Message({
 		if (imgs.length > 0) await addEditImageFiles(imgs);
 	};
 	const startEdit = () => {
+		invalidateEdit();
+		setEditSubmitting(false);
 		setDraft(
 			skillBlock
 				? `/skill:${skillBlock.name}${skillBlock.userMessage ? ` ${skillBlock.userMessage}` : ""}`
@@ -440,23 +483,102 @@ export const Message = memo(function Message({
 		setEditAttachments(questionAttachments ?? []);
 		setEditing(true);
 	};
+	const stripTempRefs = (attachments: EditPromptAttachment[]): PromptAttachment[] =>
+		attachments.map((att) => {
+			const { imageRef: _ref, imageUrl: _url, ...rest } = att;
+			return rest;
+		});
 	const submitEdit = () => {
 		const text = draft.trim();
-		if (!text) return;
+		if (!text || editSubmitting) return;
 		if (isConversationStreaming) {
 			// 生成期间不关闭编辑器、不丢草稿：结束时仍可直接提交。
 			pushEditNotice(t("actionsBusyHint"));
 			return;
 		}
-		onEdit?.(
-			message.id,
-			text,
-			// Original attachments (images / uploads / path refs) are always
-			// preserved — restoring the visual context the fork would drop; a
-			// text-only edit with none stays undefined.
-			editAttachments.length > 0 ? editAttachments : undefined,
-		);
-		setEditing(false);
+		const token = editTokenRef.current;
+		const target = { ...editTargetRef.current };
+		const isCurrent = () =>
+			editTokenRef.current === token &&
+			editTargetRef.current.conversationId === target.conversationId &&
+			editTargetRef.current.sessionId === target.sessionId &&
+			editTargetRef.current.sessionFile === target.sessionFile;
+		const sendEdit = (atts?: PromptAttachment[]): boolean => {
+			const result = onEdit?.(message.id, text, atts, target);
+			if (result === false) {
+				pushEditNotice(t("editSendFailed"));
+				return false;
+			}
+			if (isCurrent()) setEditing(false);
+			return true;
+		};
+		const needsResolve = editAttachments.some((att) => !att.imageData && (!!att.imageRef || !!att.imageUrl));
+		if (!needsResolve) {
+			if (!isCurrent()) return;
+			sendEdit(editAttachments.length > 0 ? stripTempRefs(editAttachments) : undefined);
+			return;
+		}
+		setEditSubmitting(true);
+		const ac = new AbortController();
+		editAbortRef.current = ac;
+		void (async () => {
+			try {
+				const resolved: PromptAttachment[] = [];
+				for (const att of editAttachments) {
+					if (!isCurrent() || ac.signal.aborted) return;
+					const isImageSource = !att.imageData && (!!att.imageRef || !!att.imageUrl);
+					if (!isImageSource) {
+						const { imageRef: _ref, imageUrl: _url, ...rest } = att;
+						resolved.push(rest);
+						continue;
+					}
+					let dataUrl: string;
+					let fallbackMime: string | undefined;
+					try {
+						if (att.imageRef) {
+							const res = await resolveImageBlockDataUrl({ imageRef: att.imageRef, mimeType: att.mimeType }, ac.signal);
+							dataUrl = res.dataUrl;
+						} else if (att.imageUrl && /^\/api\/attachment\/[a-f0-9]{8,}$/i.test(att.imageUrl)) {
+							const res = await fetch(appUrl(att.imageUrl), { signal: ac.signal, credentials: "same-origin" });
+							if (!res.ok) throw new Error(`attachment HTTP ${res.status}`);
+							const blob = await res.blob();
+							if (!blob.size) throw new Error("empty attachment");
+							fallbackMime = blob.type || undefined;
+							dataUrl = await blobToDataUrl(blob, att.mimeType ?? fallbackMime, ac.signal);
+						} else {
+							throw new Error("unsupported attachment image source");
+						}
+					} catch {
+						if (!isCurrent() || ac.signal.aborted) return;
+						pushEditNotice(t("imageLoadFailed", { name: att.name ?? "image" }));
+						return;
+					}
+					if (!isCurrent() || ac.signal.aborted) return;
+					const mm = /^data:([^;]*);base64,(.+)$/.exec(dataUrl);
+					if (!mm) {
+						pushEditNotice(t("imageLoadFailed", { name: att.name ?? "image" }));
+						return;
+					}
+					const { imageRef: _ref, imageUrl: _url, ...rest } = att;
+					resolved.push({
+						...rest,
+						imageData: mm[2],
+						mimeType: att.mimeType ?? fallbackMime ?? mm[1] ?? "image/png",
+					});
+				}
+				if (!isCurrent() || ac.signal.aborted) return;
+				if (streamingRef.current) {
+					pushEditNotice(t("actionsBusyHint"));
+					return;
+				}
+				sendEdit(resolved.length > 0 ? resolved : undefined);
+			} finally {
+				if (editTokenRef.current === token) {
+					setEditSubmitting(false);
+					if (editAbortRef.current === ac) editAbortRef.current = null;
+				}
+			}
+		})();
 	};
 
 	// ---- 宿主 UI 扩展点（issue #146）：message.actions 工具条 + contextmenu.message ----
@@ -752,6 +874,8 @@ export const Message = memo(function Message({
 						liveOutputs={liveOutputs}
 						toolStatuses={toolStatuses}
 						streaming={turnActivity?.streaming ?? ((isConversationStreaming || isMessageStreaming) && isLast)}
+						stopReason={turnActivity ? turnActivity.stopReason : message.stopReason}
+						errorMessage={turnActivity ? turnActivity.errorMessage : message.errorMessage}
 						onKillBash={onKillBash}
 						toolImages={toolImages}
 						thinkingWrap={thinkingWrap}
@@ -878,7 +1002,18 @@ export const Message = memo(function Message({
 											title={editAttLabel(att, t)}
 										>
 											{kind === "image" ? (
-												<img src={`data:${att.mimeType ?? "image/png"};base64,${att.imageData}`} alt={att.name} />
+												att.imageData ? (
+													<img src={`data:${att.mimeType ?? "image/png"};base64,${att.imageData}`} alt={att.name} />
+												) : att.imageRef ? (
+													<OnDemandImage
+														image={{ type: "image", imageRef: att.imageRef, mimeType: att.mimeType }}
+														alt={att.name ?? "image"}
+														variant="editor"
+														priority="user"
+													/>
+												) : att.imageUrl ? (
+													<img src={appUrl(att.imageUrl)} alt={att.name} />
+												) : null
 											) : (
 												<span className="msg-editor-file">
 													<span className="msg-editor-file-icon">
@@ -931,7 +1066,7 @@ export const Message = memo(function Message({
 									e.preventDefault();
 									submitEdit();
 								} else if (e.key === "Escape") {
-									setEditing(false);
+									cancelEdit();
 								}
 							}}
 						/>
@@ -939,7 +1074,7 @@ export const Message = memo(function Message({
 							<span className="msg-editor-hint">
 								<FiImage /> {t("editAttachmentHint")}
 							</span>
-							<button type="button" className="chip" onClick={() => setEditing(false)}>
+							<button type="button" className="chip" onClick={cancelEdit}>
 								{t("cancel")}
 							</button>
 							<button
@@ -1032,7 +1167,8 @@ function AttachmentCard({ message, forceOpen = false }: { message: UiMessage; fo
 		.map((b) => b.text)
 		.join("\n");
 	const clean = stripFileWrapper(text);
-	const image = message.content.find((b) => b.type === "image") as { type: "image"; dataUrl?: string } | undefined;
+	const image = asImage(message.content.find((b) => b.type === "image") ?? { type: "" }) ?? undefined;
+	const imageSrcAvailable = !!image && (typeof image.dataUrl === "string" || typeof image.imageRef === "string");
 	const lines = clean.split("\n").length;
 	const canCopy = !isReference && !isPage && !isConversation && clean.length > 0;
 
@@ -1128,16 +1264,16 @@ function AttachmentCard({ message, forceOpen = false }: { message: UiMessage; fo
 				(isBridged ? (
 					<>
 						<div className="attachcard-bridgenote">{t("bridgedVisionDetail")}</div>
-						{image?.dataUrl && (
+						{imageSrcAvailable && image && (
 							<div className="attachcard-image">
-								<img src={image.dataUrl} alt={name} />
+								<OnDemandImage image={image} alt={name} variant="attachment" />
 							</div>
 						)}
 						{clean && <pre className="attachcard-content">{clean}</pre>}
 					</>
-				) : image?.dataUrl ? (
+				) : imageSrcAvailable && image ? (
 					<div className="attachcard-image">
-						<img src={image.dataUrl} alt={name} />
+						<OnDemandImage image={image} alt={name} variant="attachment" />
 					</div>
 				) : (
 					<pre className="attachcard-content">{clean}</pre>
@@ -1444,10 +1580,10 @@ function Block({
 	}
 
 	const image = asImage(block);
-	if (image && image.dataUrl) {
+	if (image) {
 		return (
 			<div className="msg-image">
-				<img src={image.dataUrl} alt="attachment" />
+				<OnDemandImage image={image} alt="attachment" variant="message" />
 			</div>
 		);
 	}

@@ -240,6 +240,10 @@ export const zh = {
 	archivedHistory: "已归档会话",
 	noArchivedSessions: "暂无已归档会话",
 	unarchiveSession: "恢复",
+	deleteSelected: "删除所选（{n}）",
+	deleteSelectedTitle: "批量删除会话",
+	deleteSelectedConfirmBody: "确定永久删除选中的 {n} 个已归档会话吗？此操作不可恢复。",
+	selectSession: "选择会话「{name}」",
 	pinnedSessions: "置顶会话",
 	pinSession: "置顶会话",
 	unpinSession: "取消置顶",
@@ -338,6 +342,7 @@ export const zh = {
 	forkBadge: "分支",
 	forkBadgeTip: "派生自",
 	reaskFromHere: "从此处重新提问",
+	editSendFailed: "发送失败，编辑内容已保留",
 	editPlaceholder: "修改问题内容…",
 	editAttachmentHint: "原附件已保留，可粘贴/拖入新图片或文件 · ⌘/Ctrl+Enter 提交 · Esc 取消",
 
@@ -789,6 +794,8 @@ export const zh = {
 	thinkingPreview: "思考：{preview}",
 	activityWorking: "正在工作 · {action}",
 	activityWorked: "已工作 {duration}",
+	activityStopped: "已停止",
+	activityFailed: "工作失败",
 
 	/* terminal panel */
 	commands: "命令",
@@ -1684,6 +1691,17 @@ export const zh = {
 	collabParentLabel: "主会话",
 	collabMembersLabel: "成员",
 	collabPendingLabel: "待处理",
+	collabStatusExecuting: "正在执行",
+	collabStatusWaitingMembers: "等待子会话",
+	collabCountTooltip: "{running} 项运行中，{pending} 项待回答/待审批",
+	collabCountTooltipRunning: "{running} 项运行中",
+	collabCountTooltipPending: "{pending} 项待回答/待审批",
+	collabDispatchedFromParent: "主会话派发",
+	collabTaskNotStarted: "未执行",
+	collabTaskReason: "原因：{reason}",
+	collabTaskDetailUnavailable: "任务详情不可用",
+	collabErrorNotStarted: "没有启动模型（输入可能被扩展接管或投递被取消）",
+	collabErrorDispatchFailed: "投递失败",
 } as const;
 
 /* ------------------------------------------------------------------ */
@@ -1925,6 +1943,10 @@ const en: Record<keyof typeof zh, string> = {
 	archivedHistory: "Archived sessions",
 	noArchivedSessions: "No archived sessions",
 	unarchiveSession: "Restore",
+	deleteSelected: "Delete selected ({n})",
+	deleteSelectedTitle: "Delete selected sessions",
+	deleteSelectedConfirmBody: "Permanently delete {n} selected archived sessions? This cannot be undone.",
+	selectSession: "Select session “{name}”",
 	pinnedSessions: "Pinned sessions",
 	pinSession: "Pin session",
 	unpinSession: "Unpin session",
@@ -2027,6 +2049,7 @@ const en: Record<keyof typeof zh, string> = {
 	forkBadge: "Branch",
 	forkBadgeTip: "Forked from",
 	reaskFromHere: "Re-ask from here",
+	editSendFailed: "Send failed — your edit is kept",
 	editPlaceholder: "Edit the question…",
 	editAttachmentHint: "Original attachments kept — paste/drop images or files · ⌘/Ctrl+Enter to submit · Esc to cancel",
 
@@ -2483,6 +2506,8 @@ const en: Record<keyof typeof zh, string> = {
 	thinkingPreview: "Thinking: {preview}",
 	activityWorking: "Working · {action}",
 	activityWorked: "Worked for {duration}",
+	activityStopped: "Stopped",
+	activityFailed: "Work failed",
 
 	/* terminal panel */
 	commands: "Commands",
@@ -3418,6 +3443,17 @@ const en: Record<keyof typeof zh, string> = {
 	collabParentLabel: "Parent",
 	collabMembersLabel: "Members",
 	collabPendingLabel: "Pending",
+	collabStatusExecuting: "Running",
+	collabStatusWaitingMembers: "Waiting for members",
+	collabCountTooltip: "{running} running, {pending} awaiting user",
+	collabCountTooltipRunning: "{running} running",
+	collabCountTooltipPending: "{pending} awaiting user",
+	collabDispatchedFromParent: "Dispatched by parent",
+	collabTaskNotStarted: "Not started",
+	collabTaskReason: "Reason: {reason}",
+	collabTaskDetailUnavailable: "Task detail unavailable",
+	collabErrorNotStarted: "The model did not start (input may have been handled by an extension or delivery cancelled)",
+	collabErrorDispatchFailed: "Delivery failed",
 };
 
 /* ------------------------------------------------------------------ */

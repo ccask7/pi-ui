@@ -19,6 +19,11 @@
 /** PromptAttachment 的结构化镜像（与 server/protocol.ts 一致）。 */
 export interface EditPromptAttachment {
 	path: string;
+	/** Temporary snapshot image reference (resolved to imageData before sending). */
+	imageRef?: string;
+	/** Local CAS attachment URL (/api/attachment/<hash>) retained for legacy
+	 *  cards without inline bytes; resolved to imageData at submit time. */
+	imageUrl?: string;
 	mode?: "inline" | "reference" | "lines" | "page" | "conversation";
 	conversationId?: string;
 	sessionPath?: string;
@@ -35,9 +40,11 @@ export interface EditPromptAttachment {
 interface ImageBlock {
 	type: "image";
 	dataUrl?: string;
+	imageRef?: string;
+	mimeType?: string;
 }
 
-/** 从 image 块还原 imageData 附件（dataUrl → 纯 base64）；有图片块返回 true。 */
+/** 从 image 块还原 imageData 附件（dataUrl → 纯 base64；引用块保留临时 imageRef）；有图片块返回 true。 */
 function pushImageAttachments(
 	atts: EditPromptAttachment[],
 	content: readonly unknown[],
@@ -46,17 +53,43 @@ function pushImageAttachments(
 	let hasImage = false;
 	for (const b of content) {
 		const img = b as ImageBlock;
-		if (img.type !== "image" || typeof img.dataUrl !== "string") continue;
-		if (!img.dataUrl.startsWith("data:")) continue;
-		const mm = img.dataUrl.match(/^data:([^;]*);base64,(.+)$/);
-		if (!mm) continue;
-		hasImage = true;
-		atts.push({
-			path: "",
-			imageData: mm[2],
-			mimeType: mm[1] || "image/png",
-			name: fallbackName ?? `image.${(mm[1] || "image/png").split("/")[1] ?? "png"}`,
-		});
+		if (img.type !== "image") continue;
+		if (typeof img.dataUrl === "string" && img.dataUrl.startsWith("data:")) {
+			const mm = img.dataUrl.match(/^data:([^;]*);base64,(.+)$/);
+			if (!mm) continue;
+			hasImage = true;
+			atts.push({
+				path: "",
+				imageData: mm[2],
+				mimeType: mm[1] || "image/png",
+				name: fallbackName ?? `image.${(mm[1] || "image/png").split("/")[1] ?? "png"}`,
+			});
+			continue;
+		}
+		if (typeof img.imageRef === "string" && img.imageRef) {
+			const mime = img.mimeType || "image/jpeg";
+			hasImage = true;
+			atts.push({
+				path: "",
+				imageRef: img.imageRef,
+				mimeType: mime,
+				name: fallbackName ?? `image.${mime.split("/")[1] ?? "jpg"}`,
+			});
+			continue;
+		}
+		// Legacy attachment cards that persisted only the local CAS URL (no inline
+		// data/imageRef). Only same-app /api/attachment/<hash> paths are accepted;
+		// arbitrary external URLs are never fetched automatically.
+		if (typeof img.dataUrl === "string" && /^\/api\/attachment\/[a-f0-9]{8,}$/i.test(img.dataUrl)) {
+			const mime = img.mimeType;
+			hasImage = true;
+			atts.push({
+				path: "",
+				imageUrl: img.dataUrl,
+				...(mime ? { mimeType: mime } : {}),
+				name: fallbackName ?? `image.${mime?.split("/")[1] ?? "png"}`,
+			});
+		}
 	}
 	return hasImage;
 }
@@ -94,8 +127,20 @@ export function collectQuestionAttachments(
 				endLine?: number;
 				upload?: boolean;
 			};
-			// 1) Image card (pasted/uploaded images incl. bridged thumbnails) —
-			//    the raw base64 lives in the image blocks.
+			// 1) Path-backed image card: restoring as a workspace path preserves the
+			//    original bytes/MIME without turning a 2–5 MiB path image into a
+			//    pasted imageData attachment (which has a smaller 2 MiB cap).
+			if (details.path && !details.upload && (details.mode === "image" || details.mode === "bridged")) {
+				atts.push({
+					path: details.path,
+					mode: "reference",
+					name: details.name ?? details.path.split("/").pop() ?? details.path,
+					size: details.size,
+				});
+				continue;
+			}
+			// 2) Inline / reference image card (pasted/uploaded images incl.
+			//    bridged thumbnails) — prefer embedded bytes / imageRef / local CAS URL.
 			if (pushImageAttachments(atts, messages[j].content, details.name)) continue;
 			// 2) Uploaded file (fileData) — re-send the server-generated upload
 			//    path; the server re-reads the persisted bytes from disk.

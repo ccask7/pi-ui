@@ -55,7 +55,9 @@ type ImageBlockLike = {
 function imageBlockToUi(b: unknown, cap = Number.POSITIVE_INFINITY): UiImageBlock | undefined {
 	const img = b as unknown as ImageBlockLike;
 	const src = img.source;
-	if (typeof src?.url === "string" && src.url) return { type: "image", dataUrl: src.url };
+	// Prefer embedded image bytes over a display/CAS URL: attachment cards carry
+	// both `data` and `source.url` (local /api/attachment/<hash>), and historical
+	// restore/edit must retain the original bytes/MIME rather than a URL string.
 	if (typeof img.data === "string" && img.data.length > 0) {
 		const dataUrl = `data:${img.mimeType ?? "image/png"};base64,${img.data}`;
 		if (dataUrl.length > cap) return undefined;
@@ -66,6 +68,7 @@ function imageBlockToUi(b: unknown, cap = Number.POSITIVE_INFINITY): UiImageBloc
 		if (dataUrl.length > cap) return undefined;
 		return { type: "image", dataUrl, mimeType: src.mediaType };
 	}
+	if (typeof src?.url === "string" && src.url) return { type: "image", dataUrl: src.url };
 	return undefined;
 }
 

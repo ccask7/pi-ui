@@ -14,9 +14,19 @@
 // Usage: node tests/collaboration-flow-test.mjs
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+	existsSync,
+	mkdirSync,
+	mkdtempSync,
+	readdirSync,
+	readFileSync,
+	realpathSync,
+	rmSync,
+	statSync,
+	writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import WebSocket from "ws";
@@ -52,11 +62,55 @@ const note = (line) => {
 		/* ignore */
 	}
 };
+const sessionFiles = () => {
+	const out = [];
+	const walk = (dir) => {
+		let entries;
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const e of entries) {
+			const full = join(dir, e.name);
+			if (e.isDirectory()) walk(full);
+			else if (e.isFile() && e.name.endsWith(".jsonl")) out.push(full);
+		}
+	};
+	walk(join(agentDir, "sessions"));
+	return out;
+};
+const normFile = (f) => resolve(f).replace(/\\/g, "/").toLowerCase();
 const readLog = () =>
 	readFileSync(LOG, "utf8")
 		.split(String.fromCharCode(10))
 		.filter(Boolean)
 		.map((l) => JSON.parse(l));
+/** All *.jsonl session files under the agent sessions root containing marker. */
+const sessionFilesContaining = (marker) => {
+	const out = [];
+	const walk = (dir) => {
+		let entries;
+		try {
+			entries = readdirSync(dir, { withFileTypes: true });
+		} catch {
+			return;
+		}
+		for (const e of entries) {
+			const full = join(dir, e.name);
+			if (e.isDirectory()) walk(full);
+			else if (e.isFile() && e.name.endsWith(".jsonl")) {
+				try {
+					if (statSync(full).size > 0 && readFileSync(full, "utf8").includes(marker)) out.push(full);
+				} catch {
+					// ignore unreadable files
+				}
+			}
+		}
+	};
+	walk(join(agentDir, "sessions"));
+	return out;
+};
 /** Text along the current leaf branch of a session JSONL file. */
 const branchText = (file) => {
 	const entries = readFileSync(file, "utf8")
@@ -163,6 +217,14 @@ const mock = createServer(async (req, res) => {
 	const userTexts = messages.filter((m) => m.role === "user").map((m) => JSON.stringify(m.content ?? ""));
 	const lastUserText =
 		[...userTexts].reverse().find((t) => !t.includes("System reminder")) ?? userTexts[userTexts.length - 1] ?? "";
+	const turnToolTexts = messages
+		.slice(lastUserIdx + 1)
+		.filter((m) => m.role === "tool")
+		.map((m) =>
+			Array.isArray(m.content)
+				? m.content.map((c) => (c && typeof c === "object" && "text" in c ? String(c.text ?? "") : "")).join("")
+				: String(m.content ?? ""),
+		);
 	note(
 		JSON.stringify({
 			marker:
@@ -176,6 +238,102 @@ const mock = createServer(async (req, res) => {
 		}),
 	);
 
+	if (lastUserText.includes("AI_CREATE_NEW_WAIT_STOP")) {
+		if (!hasToolResult) {
+			sse(res, [
+				toolCall(payload.model, "collab_create", {
+					name: "新成员等待",
+					instruction: "TASK_NEW_WAIT_HOOK 等待中停止",
+				}),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+			return;
+		}
+		const waitResult = turnToolTexts.find((t) => t.includes('"tasks"'));
+		if (!waitResult) {
+			const createResult = turnToolTexts.find((t) => t.includes('"taskId"')) ?? "";
+			const taskId = /"taskId"\s*:\s*"([^"]+)"/.exec(createResult)?.[1] ?? "";
+			sse(res, [
+				toolCall(payload.model, "collab_wait", { taskIds: [taskId], timeoutMs: 8000 }),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+			return;
+		}
+		sse(res, [delta(payload.model, { content: "AI_WAIT_NEW_DONE" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("AI_CREATE_NEW_STOP")) {
+		if (!hasToolResult) {
+			sse(res, [
+				toolCall(payload.model, "collab_create", {
+					name: "新成员P0",
+					instruction: "TASK_NEW_STOP_HOOK 新成员不应执行",
+				}),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+			return;
+		}
+		sse(res, [delta(payload.model, { content: "AI_CREATE_NEW_STOP_DONE" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("AI_CREATE_NEW_HANDLED_RESTART")) {
+		if (!hasToolResult) {
+			sse(res, [
+				toolCall(payload.model, "collab_create", {
+					name: "新成员P2",
+					instruction: "TASK_HANDLED_NO_START 重启前新成员",
+				}),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+			return;
+		}
+		sse(res, [
+			delta(payload.model, { content: "AI_CREATE_NEW_HANDLED_RESTART_DONE" }),
+			delta(payload.model, {}, "stop"),
+		]);
+		return;
+	}
+	if (lastUserText.includes("AI_CREATE_NEW_HANDLED")) {
+		if (!hasToolResult) {
+			sse(res, [
+				toolCall(payload.model, "collab_create", {
+					name: "新成员P1",
+					instruction: "TASK_HANDLED_NO_START 新成员输入被接管",
+				}),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+			return;
+		}
+		sse(res, [delta(payload.model, { content: "AI_CREATE_NEW_HANDLED_DONE" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("TASK_STEER_INPUT") || lastUserText.includes("STEER_NOTE")) {
+		note(
+			JSON.stringify({
+				marker: "TASK_STEER_INPUT",
+				tools: toolNames,
+				hasToolResult,
+				steer: lastUserText.includes("STEER_NOTE"),
+			}),
+		);
+		if (lastUserText.includes("STEER_NOTE")) {
+			sse(res, [delta(payload.model, { content: "STEER_TASK_STEERED_OK" }), delta(payload.model, {}, "stop")]);
+			return;
+		}
+		await sleep(900);
+		sse(res, [delta(payload.model, { content: "STEER_TASK_FIRST_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("TASK_AFTER_PRE_STOP")) {
+		await sleep(150);
+		sse(res, [delta(payload.model, { content: "PRE_STOP_NEXT_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("TASK_AFTER_RESTART_NEW_PENDING")) {
+		await sleep(150);
+		sse(res, [delta(payload.model, { content: "RESTART_NEW_PENDING_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
 	if (lastUserText.includes("ASK_TASK")) {
 		if (!hasToolResult) {
 			if (toolNames.includes("ask_user_question")) {
@@ -353,6 +511,27 @@ writeFileSync(
 			},
 		},
 	}),
+);
+const extDir = join(agentDir, "extensions");
+mkdirSync(extDir, { recursive: true });
+writeFileSync(
+	join(extDir, "collab-lifecycle-hooks.ts"),
+	`export default function (pi: any) {
+	pi.on("input", async (event: any) => {
+		const text = String(event?.text ?? "");
+		if (text.includes("TASK_HANDLED_NO_START")) return { action: "handled" };
+		if (text.includes("TASK_NEW_STOP_HOOK") || text.includes("TASK_NEW_WAIT_HOOK")) {
+			await new Promise((r) => setTimeout(r, 1800));
+			return { action: "continue" };
+		}
+		if (text.includes("TASK_SLOW_HOOK")) {
+			await new Promise((r) => setTimeout(r, 900));
+			return { action: "continue" };
+		}
+		return { action: "continue" };
+	});
+}
+`,
 );
 
 // Seed history older than the 200-entry cap: a linked pair must still be
@@ -1245,8 +1424,417 @@ try {
 	const afterQTask = await taskStatus(c, afterQuestion.result?.taskId);
 	check("follow-up task succeeded", afterQTask?.status === "succeeded", JSON.stringify(afterQTask));
 
+	// --- Lifecycle: starting until real run_start, handled input, pre-start stop, input binding ---
+	const ackHandled = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: member.sessionId,
+		instruction: "TASK_HANDLED_NO_START 不应执行",
+		title: "输入被接管",
+	});
+	check("handled-input dispatch accepted", ackHandled.ok === true, JSON.stringify(ackHandled));
+	const handledTaskId = ackHandled.result?.taskId;
+	let handledTask;
+	for (let i = 0; i < 120; i++) {
+		const snap = await c.snapshot(projDir);
+		handledTask = snap.tasks.find((t) => t.taskId === handledTaskId);
+		if (handledTask && handledTask.status !== "starting" && handledTask.status !== "running") break;
+		await sleep(100);
+	}
+	check(
+		"handled input ends as failed with explicit reason",
+		handledTask?.status === "failed" && (handledTask?.errorCode === "NOT_STARTED" || !!handledTask?.errorMessage),
+		JSON.stringify(handledTask),
+	);
+	await sleep(250);
+	check("handled input never called the model", !readLog().some((l) => l.marker === "TASK_HANDLED_NO_START"));
+	const handledDetail = await c.command({ kind: "task", taskId: handledTaskId });
+	check(
+		"failed task detail still returns the original instruction",
+		handledDetail.ok === true && handledDetail.result?.instruction === "TASK_HANDLED_NO_START 不应执行",
+		JSON.stringify(handledDetail),
+	);
+
+	const ackSlowHook = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: member.sessionId,
+		instruction: "TASK_SLOW_HOOK 启动前暂停",
+		title: "启动中任务",
+	});
+	check("pre-start task accepted", ackSlowHook.ok === true, JSON.stringify(ackSlowHook));
+	const slowHookId = ackSlowHook.result?.taskId;
+	let preTask;
+	for (let i = 0; i < 30; i++) {
+		const snap = await c.snapshot(projDir);
+		preTask = snap.tasks.find((t) => t.taskId === slowHookId);
+		if (preTask?.status === "starting") break;
+		await sleep(30);
+	}
+	check("task stays starting until the real agent_start", preTask?.status === "starting", JSON.stringify(preTask));
+	const preDetail = await c.command({ kind: "task", taskId: slowHookId });
+	check(
+		"task detail exposes instruction while still starting",
+		preDetail.ok === true &&
+			preDetail.result?.instruction === "TASK_SLOW_HOOK 启动前暂停" &&
+			preDetail.result?.task?.status === "starting",
+		JSON.stringify(preDetail),
+	);
+	const stopPreStart = Date.now();
+	const stopPreAck = await c
+		.command({ kind: "stop", taskId: slowHookId }, 5000)
+		.catch((err) => ({ ok: false, error: String(err) }));
+	const stopPreMs = Date.now() - stopPreStart;
+	check(
+		"stop during starting returns promptly as stopped",
+		stopPreAck.ok === true && stopPreAck.result?.status === "stopped" && stopPreMs < 2500,
+		`${stopPreMs}ms ${JSON.stringify(stopPreAck)}`,
+	);
+	let stoppedPreTask;
+	for (let i = 0; i < 60; i++) {
+		const snap = await c.snapshot(projDir);
+		stoppedPreTask = snap.tasks.find((t) => t.taskId === slowHookId);
+		if (stoppedPreTask?.status === "stopped") break;
+		await sleep(80);
+	}
+	check(
+		"pre-start stopped task reaches stopped state",
+		stoppedPreTask?.status === "stopped",
+		JSON.stringify(stoppedPreTask),
+	);
+	const ackAfterPreStop = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: member.sessionId,
+		instruction: "TASK_AFTER_PRE_STOP 停止后可派发",
+		title: "停止后任务",
+	});
+	check(
+		"dispatch works immediately after pre-start stop",
+		ackAfterPreStop.ok === true,
+		JSON.stringify(ackAfterPreStop),
+	);
+	const afterPreTask = await taskStatus(c, ackAfterPreStop.result?.taskId);
+	check("post-pre-stop task succeeded", afterPreTask?.status === "succeeded", JSON.stringify(afterPreTask));
+	await sleep(1100);
+	check("stopped pre-start task never called the model", !readLog().some((l) => l.marker === "TASK_SLOW_HOOK"));
+	check(
+		"stopped pre-start task wrote no task input to the transcript",
+		!readFileSync(member.path, "utf8").includes("TASK_SLOW_HOOK"),
+	);
+
+	const ackSteer = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: member.sessionId,
+		instruction: "TASK_STEER_INPUT 原始任务",
+		title: "输入绑定任务",
+	});
+	check("steer-input task accepted", ackSteer.ok === true, JSON.stringify(ackSteer));
+	const steerTaskId = ackSteer.result?.taskId;
+	for (let i = 0; i < 60; i++) {
+		const snap = await c.snapshot(projDir);
+		const t = snap.tasks.find((x) => x.taskId === steerTaskId);
+		if (t?.status === "running") break;
+		await sleep(50);
+	}
+	const steerAck = await c.command({ kind: "steer", taskId: steerTaskId, instruction: "STEER_NOTE 补充说明" });
+	check("steer accepted while running", steerAck.ok === true, JSON.stringify(steerAck));
+	const steeredTask = await taskStatus(c, steerTaskId);
+	check("steered task succeeded", steeredTask?.status === "succeeded", JSON.stringify(steeredTask));
+	const steerDetail = await c.command({ kind: "task", taskId: steerTaskId });
+	const boundInputId = steerDetail.result?.task?.inputEntryId;
+	let boundEntry;
+	try {
+		boundEntry = readFileSync(member.path, "utf8")
+			.split(String.fromCharCode(10))
+			.filter(Boolean)
+			.map((l) => JSON.parse(l))
+			.find((e) => e && e.id === boundInputId);
+	} catch {
+		boundEntry = undefined;
+	}
+	check(
+		"task inputEntryId points at the original task input, not the later steer",
+		!!boundInputId &&
+			!!boundEntry &&
+			JSON.stringify(boundEntry.message?.content ?? "").includes("TASK_STEER_INPUT") &&
+			!JSON.stringify(boundEntry.message?.content ?? "").includes("STEER_NOTE"),
+		JSON.stringify({ boundInputId, boundEntry: boundEntry?.message?.content }),
+	);
+
 	c.send({ type: "switch_session", path: parent.path });
 	await c.waitState((s) => s.sessionFile === parent.path, 10000);
+
+	// --- P0: AI-created (never persisted) member stopped before start keeps its own identity ---
+	const findNewTaskByTitle = async (title, wantTerminal = false) => {
+		for (let i = 0; i < 100; i++) {
+			const snap = await c.snapshot(projDir);
+			const task = snap.tasks.filter((t) => t.title === title).sort((a, b) => b.createdAt - a.createdAt)[0];
+			if (task && (!wantTerminal || (task.status !== "starting" && task.status !== "running"))) return task;
+			await sleep(50);
+		}
+		return undefined;
+	};
+	c.send({ type: "prompt", text: "AI_CREATE_NEW_STOP 首轮停止新成员" });
+	await c.waitState(
+		(s) => JSON.stringify(s.messages ?? "").includes("AI_CREATE_NEW_STOP_DONE") && !s.isStreaming,
+		30000,
+	);
+	const p0Task = await findNewTaskByTitle("新成员P0");
+	const p0Sid = p0Task?.targetSessionId;
+	const p0TaskId = p0Task?.taskId;
+	check(
+		"AI collab_create created a new starting member task",
+		!!p0Sid && p0Sid !== parent.sessionId && !!p0TaskId && p0Task?.status === "starting",
+		JSON.stringify(p0Task),
+	);
+	const p0ConvMsg = await c.waitFor("conversations", (m) => m.conversations.some((x) => x.sessionId === p0Sid), 5000);
+	const p0Conv = p0ConvMsg.conversations.find((x) => x.sessionId === p0Sid);
+	const p0Path = p0Conv?.sessionFile ?? "";
+	check(
+		"new member has an assigned file path that is not written yet",
+		!!p0Path && !existsSync(p0Path),
+		JSON.stringify({ p0Path }),
+	);
+	c.send({ type: "switch_session", path: p0Path });
+	await c.waitState((s) => s.sessionFile === p0Path && s.sessionId === p0Sid, 10000);
+	check(
+		"foreground open of unpersisted member keeps its own session identity",
+		c.state.sessionId === p0Sid && c.state.sessionFile === p0Path && p0Path !== parent.path,
+		JSON.stringify({ sid: c.state.sessionId, file: c.state.sessionFile }),
+	);
+	const p0StopAck = await c.command({ kind: "stop", taskId: p0TaskId }, 5000).catch((err) => ({
+		ok: false,
+		error: String(err),
+	}));
+	check(
+		"pre-start stop of new member accepted as stopped",
+		p0StopAck.ok === true && p0StopAck.result?.status === "stopped",
+		JSON.stringify(p0StopAck),
+	);
+	await sleep(150);
+	check(
+		"pre-start stopped new member keeps its original sessionId/file (never main/recent)",
+		c.state.conversationId === p0Conv?.id &&
+			c.state.sessionId === p0Sid &&
+			c.state.sessionFile === p0Path &&
+			!JSON.stringify(c.state.messages ?? "").includes("PARENT_MARK"),
+		JSON.stringify({ sid: c.state.sessionId, file: c.state.sessionFile, conv: c.state.conversationId }),
+	);
+	c.send({ type: "prompt", text: "PERSONAL_NEW_MEMBER_MARK 只写给成员" });
+	await c.waitState(
+		(s) => JSON.stringify(s.messages ?? "").includes("PERSONAL_NEW_MEMBER_MARK") && !s.isStreaming,
+		15000,
+	);
+	const p0UserMsg = (c.state.messages ?? []).find(
+		(m) => m.role === "user" && JSON.stringify(m.content ?? "").includes("PERSONAL_NEW_MEMBER_MARK"),
+	);
+	let p0UserEntry;
+	try {
+		p0UserEntry = readFileSync(p0Path, "utf8")
+			.split(String.fromCharCode(10))
+			.filter(Boolean)
+			.map((l) => JSON.parse(l))
+			.find((e) => e && e.id === p0UserMsg?.entryId);
+	} catch {
+		p0UserEntry = undefined;
+	}
+	check(
+		"UI snapshot user message carries persistent entryId for task-input correlation",
+		!!p0UserMsg?.entryId &&
+			!!p0UserEntry &&
+			JSON.stringify(p0UserEntry.message?.content ?? "").includes("PERSONAL_NEW_MEMBER_MARK"),
+		JSON.stringify({ entryId: p0UserMsg?.entryId, entry: p0UserEntry?.message?.content }),
+	);
+	const p0Files = sessionFilesContaining("PERSONAL_NEW_MEMBER_MARK");
+	check(
+		"personal message after pre-start stop writes ONLY to the target member file",
+		p0Files.length === 1 &&
+			normFile(p0Files[0]) === normFile(p0Path) &&
+			!readFileSync(parent.path, "utf8").includes("PERSONAL_NEW_MEMBER_MARK") &&
+			!readFileSync(front.path, "utf8").includes("PERSONAL_NEW_MEMBER_MARK"),
+		JSON.stringify({ p0Files, p0Path, parent: parent.path }),
+	);
+	await sleep(1900);
+	const p0BadFiles = sessionFilesContaining("TASK_NEW_STOP_HOOK").filter((f) => normFile(f) !== normFile(parent.path));
+	check(
+		"stopped pre-start new-member prompt never reached the model or member transcript",
+		!readLog().some((l) => l.marker === "TASK_NEW_STOP_HOOK") && p0BadFiles.length === 0,
+		JSON.stringify({ logs: readLog().filter((l) => l.marker === "TASK_NEW_STOP_HOOK"), p0BadFiles }),
+	);
+
+	// --- P0 variant: main model waiting in collab_wait while new member is stopped pre-start ---
+	c.send({ type: "switch_session", path: parent.path });
+	await c.waitState((s) => s.sessionFile === parent.path, 10000);
+	c.send({ type: "prompt", text: "AI_CREATE_NEW_WAIT_STOP 等待时停止新成员" });
+	const waitNewTask = await findNewTaskByTitle("新成员等待");
+	const waitNewSid = waitNewTask?.targetSessionId;
+	const waitNewTaskId = waitNewTask?.taskId;
+	check(
+		"waiting-flow AI create produced a new starting member",
+		!!waitNewSid && waitNewSid !== parent.sessionId && !!waitNewTaskId && waitNewTask?.status === "starting",
+		JSON.stringify(waitNewTask),
+	);
+	const waitStopAck = await c.command({ kind: "stop", taskId: waitNewTaskId }, 5000).catch((err) => ({
+		ok: false,
+		error: String(err),
+	}));
+	check("stop while main model is in collab_wait accepted", waitStopAck.ok === true, JSON.stringify(waitStopAck));
+	await c.waitState((s) => JSON.stringify(s.messages ?? "").includes("AI_WAIT_NEW_DONE") && !s.isStreaming, 30000);
+	check(
+		"main session stayed on its own identity after stopping waiting new member",
+		c.state.sessionId === parent.sessionId && c.state.sessionFile === parent.path,
+		JSON.stringify({ sid: c.state.sessionId, file: c.state.sessionFile }),
+	);
+	const waitNewStopped = (await c.snapshot(projDir)).tasks.find((t) => t.taskId === waitNewTaskId);
+	check(
+		"waiting-flow new member task settled stopped",
+		waitNewStopped?.status === "stopped",
+		JSON.stringify(waitNewStopped),
+	);
+	await sleep(1900);
+	const waitBadFiles = sessionFilesContaining("TASK_NEW_WAIT_HOOK").filter(
+		(f) => normFile(f) !== normFile(parent.path),
+	);
+	check(
+		"waiting-flow stopped prompt never reached model or member transcript",
+		!readLog().some((l) => l.marker === "TASK_NEW_WAIT_HOOK") && waitBadFiles.length === 0,
+		JSON.stringify({ logs: readLog().filter((l) => l.marker === "TASK_NEW_WAIT_HOOK"), waitBadFiles }),
+	);
+
+	// --- P1: new member whose first input is handled (NOT_STARTED) can open/re-dispatch ---
+	c.send({ type: "prompt", text: "AI_CREATE_NEW_HANDLED 首轮输入被接管" });
+	await c.waitState(
+		(s) => JSON.stringify(s.messages ?? "").includes("AI_CREATE_NEW_HANDLED_DONE") && !s.isStreaming,
+		30000,
+	);
+	const p1Task = await findNewTaskByTitle("新成员P1", true);
+	const p1Sid = p1Task?.targetSessionId;
+	const p1TaskId = p1Task?.taskId;
+	check(
+		"handled first input on new member ends failed/NOT_STARTED",
+		!!p1Sid && p1Task?.status === "failed" && (p1Task?.errorCode === "NOT_STARTED" || !!p1Task?.errorMessage),
+		JSON.stringify(p1Task),
+	);
+	const p1ConvMsg = await c
+		.waitFor("conversations", (m) => m.conversations.some((x) => x.sessionId === p1Sid), 4000)
+		.catch(() => null);
+	const p1Conv = p1ConvMsg?.conversations.find((x) => x.sessionId === p1Sid);
+	const p1Path = p1Conv?.sessionFile ?? "";
+	await sleep(250);
+	check(
+		"failed unstarted new member has no persisted session file",
+		!!p1Path &&
+			!existsSync(p1Path) &&
+			!sessionFiles().some((f) => normFile(f).endsWith(`${String(p1Sid).toLowerCase()}.jsonl`)),
+		JSON.stringify({ p1Path }),
+	);
+	const p1FailedDetail = await c.command({ kind: "task", taskId: p1TaskId });
+	check(
+		"first failed task keeps instruction and failure reason",
+		p1FailedDetail.ok === true &&
+			p1FailedDetail.result?.instruction?.includes("TASK_HANDLED_NO_START") &&
+			p1FailedDetail.result?.task?.status === "failed" &&
+			(p1FailedDetail.result?.task?.errorCode === "NOT_STARTED" || !!p1FailedDetail.result?.task?.errorMessage),
+		JSON.stringify(p1FailedDetail),
+	);
+	c.send({ type: "switch_session", path: "", sessionId: p1Sid });
+	await c.waitState((s) => s.sessionId === p1Sid, 8000);
+	check(
+		"pathless pending member opens foreground with its stable identity",
+		c.state.sessionId === p1Sid &&
+			c.state.sessionFile === p1Path &&
+			!JSON.stringify(c.state.messages ?? "").includes("PARENT_MARK"),
+		JSON.stringify({ sid: c.state.sessionId, file: c.state.sessionFile }),
+	);
+	c.send({ type: "switch_session", path: parent.path });
+	await c.waitState((s) => s.sessionFile === parent.path, 10000);
+	const p1Redispatch = await c.command(
+		{
+			kind: "dispatch",
+			parentSessionId: parent.sessionId,
+			childSessionId: p1Sid,
+			instruction: "TASK_AFTER_PRE_STOP 重派未启动新成员",
+			title: "重派任务",
+		},
+		10000,
+	);
+	check(
+		"re-dispatch to unstarted new member by original id succeeds",
+		p1Redispatch.ok === true,
+		JSON.stringify(p1Redispatch),
+	);
+	const p1RedispatchTask = await taskStatus(c, p1Redispatch.result?.taskId);
+	check(
+		"re-dispatched task succeeds with its own inputEntryId",
+		p1RedispatchTask?.status === "succeeded" && !!p1RedispatchTask?.inputEntryId,
+		JSON.stringify(p1RedispatchTask),
+	);
+	const p1Transcript = existsSync(p1Path) ? readFileSync(p1Path, "utf8") : "";
+	check(
+		"re-dispatched member file contains only the new task input, not the failed first one",
+		p1Transcript.includes("TASK_AFTER_PRE_STOP") &&
+			p1Transcript.includes("PRE_STOP_NEXT_OK") &&
+			!p1Transcript.includes("TASK_HANDLED_NO_START"),
+	);
+	const p1RedispatchDetail = await c.command({ kind: "task", taskId: p1Redispatch.result?.taskId });
+	const p1NewInputId = p1RedispatchDetail.result?.task?.inputEntryId;
+	const p1Entry = p1Transcript
+		.split(String.fromCharCode(10))
+		.filter(Boolean)
+		.map((l) => JSON.parse(l))
+		.find((e) => e && e.id === p1NewInputId);
+	check(
+		"subsequent task inputEntryId points to its own instruction entry",
+		!!p1Entry && JSON.stringify(p1Entry.message?.content ?? "").includes("TASK_AFTER_PRE_STOP"),
+		JSON.stringify({ p1NewInputId, entry: p1Entry?.message?.content }),
+	);
+	const p1Second = await c.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: p1Sid,
+		instruction: "TASK_AFTER_PRE_STOP 第二次任务",
+		title: "第二次任务",
+	});
+	const p1SecondTask = await taskStatus(c, p1Second.result?.taskId);
+	check(
+		"later task gets a distinct inputEntryId",
+		p1SecondTask?.status === "succeeded" &&
+			!!p1SecondTask?.inputEntryId &&
+			p1SecondTask.inputEntryId !== p1RedispatchTask?.inputEntryId,
+		JSON.stringify({ first: p1RedispatchTask?.inputEntryId, second: p1SecondTask?.inputEntryId }),
+	);
+	const p1FailedDetailAfter = await c.command({ kind: "task", taskId: p1TaskId });
+	check(
+		"first failed task detail/reason remains after re-dispatch",
+		p1FailedDetailAfter.ok === true &&
+			p1FailedDetailAfter.result?.instruction?.includes("TASK_HANDLED_NO_START") &&
+			p1FailedDetailAfter.result?.task?.status === "failed",
+		JSON.stringify(p1FailedDetailAfter),
+	);
+
+	// --- P1 variant: handled first input on a new member, then server restart re-dispatch ---
+	c.send({ type: "prompt", text: "AI_CREATE_NEW_HANDLED_RESTART 重启前首轮被接管" });
+	await c.waitState(
+		(s) => JSON.stringify(s.messages ?? "").includes("AI_CREATE_NEW_HANDLED_RESTART_DONE") && !s.isStreaming,
+		30000,
+	);
+	const p2Task = await findNewTaskByTitle("新成员P2", true);
+	const p2Sid = p2Task?.targetSessionId;
+	const p2TaskId = p2Task?.taskId;
+	check(
+		"restart-flow new member first task failed/NOT_STARTED",
+		!!p2Sid && p2Task?.status === "failed" && (p2Task?.errorCode === "NOT_STARTED" || !!p2Task?.errorMessage),
+		JSON.stringify(p2Task),
+	);
+	const p2ConvMsg = await c
+		.waitFor("conversations", (m) => m.conversations.some((x) => x.sessionId === p2Sid), 4000)
+		.catch(() => null);
+	const p2Path = p2ConvMsg?.conversations.find((x) => x.sessionId === p2Sid)?.sessionFile ?? "";
+	await sleep(250);
+	check("restart-flow unstarted member file is not persisted yet", !!p2Path && !existsSync(p2Path), p2Path);
+
 	c.send({ type: "prompt", text: `AI_DISPATCH_TEST child=${member.sessionId}` });
 	await c.waitState((s) => JSON.stringify(s.messages ?? "").includes("AI_DONE") && !s.isStreaming, 30000);
 	let aiTask;
@@ -1347,6 +1935,51 @@ try {
 		"relation and completed task survive server restart",
 		snapRestart.links.some((l) => l.childSessionId === member.sessionId) &&
 			snapRestart.tasks.some((t) => t.taskId === taskId && t.status === "succeeded"),
+	);
+	const ackRestartPending = await c2.command(
+		{
+			kind: "dispatch",
+			parentSessionId: parent.sessionId,
+			childSessionId: p2Sid,
+			instruction: "TASK_AFTER_RESTART_NEW_PENDING 重启后重派未启动成员",
+			title: "重启后重派新成员",
+		},
+		10000,
+	);
+	check(
+		"post-restart dispatch to unstarted new member by original id succeeds",
+		ackRestartPending.ok === true,
+		JSON.stringify(ackRestartPending),
+	);
+	let doneRestartPending;
+	for (let i = 0; i < 120; i++) {
+		const snap = await c2.snapshot(projDir);
+		doneRestartPending = snap.tasks.find((t) => t.taskId === ackRestartPending.result?.taskId);
+		if (doneRestartPending && (doneRestartPending.status === "succeeded" || doneRestartPending.status === "failed"))
+			break;
+		await sleep(120);
+	}
+	check(
+		"post-restart re-dispatched new member task succeeded with its own input entry",
+		doneRestartPending?.status === "succeeded" &&
+			!!doneRestartPending?.inputEntryId &&
+			doneRestartPending.targetSessionId === p2Sid,
+		JSON.stringify(doneRestartPending),
+	);
+	check(
+		"post-restart newly restored member file contains its task reply",
+		existsSync(p2Path) &&
+			readFileSync(p2Path, "utf8").includes("TASK_AFTER_RESTART_NEW_PENDING") &&
+			readFileSync(p2Path, "utf8").includes("RESTART_NEW_PENDING_OK"),
+		p2Path,
+	);
+	const p2FailedAfterRestart = await c2.command({ kind: "task", taskId: p2TaskId });
+	check(
+		"first failed task detail/reason survives restart and re-dispatch",
+		p2FailedAfterRestart.ok === true &&
+			p2FailedAfterRestart.result?.instruction?.includes("TASK_HANDLED_NO_START") &&
+			p2FailedAfterRestart.result?.task?.status === "failed",
+		JSON.stringify(p2FailedAfterRestart),
 	);
 	const afterRestart = await c2.command({
 		kind: "dispatch",

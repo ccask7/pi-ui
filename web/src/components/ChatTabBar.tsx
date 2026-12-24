@@ -1,9 +1,12 @@
 import { useMemo, useState } from "react";
 import { FiMessageSquare, FiSettings, FiX } from "react-icons/fi";
 import { PluginIcon } from "../plugin-icon";
-import type { ConversationSummary, ElsewhereRunning } from "../types";
+import type { CollabLink, CollabTaskSummary, ConversationSummary, ElsewhereRunning } from "../types";
 import { useT } from "../i18n";
 import { ConfirmDialog } from "./ConfirmDialog";
+import { normalizeCollabCwd } from "../collab-client";
+import { resolveSessionStatus } from "../collab-status";
+import { CollabStatusIcon } from "./CollabStatusIcon";
 
 /**
  * 顶部标签栏（VS Code 式）：显示「运行的对话」，替代原先左栏的
@@ -30,6 +33,10 @@ interface ChatTabBarProps {
 		icon?: string;
 		iconSvg?: string;
 	} | null;
+	/** Collaboration projections keyed by canonical project cwd (for member grouping/status). */
+	collab?: Record<string, { revision: number; links: CollabLink[]; tasks: CollabTaskSummary[] }>;
+	/** Conversation id currently waiting on a tool approval. */
+	approvalId?: string;
 	onActivatePage?: () => void;
 	onClosePage?: () => void;
 	panelSend: (msg: ChatPanelMessage) => boolean;
@@ -50,16 +57,37 @@ interface TabRow {
 	depth: number;
 }
 
-/** 按 parentId 铺平（父在前、子随后，深度用于标题缩进提示）。 */
-function flattenTabs(conversations: ConversationSummary[], elsewhere: ElsewhereRunning[]): TabRow[] {
+/** 按 parentId / 会话协作关系铺平（父在前、子随后，深度用于标题缩进提示）。 */
+function flattenTabs(
+	conversations: ConversationSummary[],
+	elsewhere: ElsewhereRunning[],
+	collab?: Record<string, { revision: number; links: CollabLink[]; tasks: CollabTaskSummary[] }>,
+): TabRow[] {
 	const byId = new Map(conversations.map((c) => [c.id, c]));
+	const bySid = new Map(conversations.filter((c) => c.sessionId).map((c) => [c.sessionId!, c]));
+	const collabParent = new Map<string, string>();
+	if (collab) {
+		for (const st of Object.values(collab)) {
+			for (const link of st.links) {
+				const parent = bySid.get(link.parentSessionId);
+				const child = bySid.get(link.childSessionId);
+				if (parent && child && parent.id !== child.id) collabParent.set(child.id, parent.id);
+			}
+		}
+	}
+	const parentOf = (c: ConversationSummary): string | undefined => {
+		if (c.parentId && byId.has(c.parentId)) return c.parentId;
+		const cp = collabParent.get(c.id);
+		return cp && byId.has(cp) ? cp : undefined;
+	};
 	const kids = new Map<string, ConversationSummary[]>();
 	const roots: ConversationSummary[] = [];
 	for (const c of conversations) {
-		if (c.parentId && byId.has(c.parentId)) {
-			const arr = kids.get(c.parentId) ?? [];
+		const pid = parentOf(c);
+		if (pid) {
+			const arr = kids.get(pid) ?? [];
 			arr.push(c);
-			kids.set(c.parentId, arr);
+			kids.set(pid, arr);
 		} else roots.push(c);
 	}
 	const rows: TabRow[] = [];
@@ -99,6 +127,8 @@ function subagentCount(conversations: ConversationSummary[], id: string): number
 export function ChatTabBar({
 	conversations,
 	elsewhere,
+	collab,
+	approvalId,
 	activeConversationId,
 	page,
 	onActivatePage,
@@ -106,7 +136,15 @@ export function ChatTabBar({
 	panelSend,
 }: ChatTabBarProps) {
 	const t = useT();
-	const rows = useMemo(() => flattenTabs(conversations, elsewhere), [conversations, elsewhere]);
+	const rows = useMemo(() => flattenTabs(conversations, elsewhere, collab), [conversations, elsewhere, collab]);
+	const latestTaskFor = (c: ConversationSummary): CollabTaskSummary | undefined => {
+		if (!c.sessionId || !collab) return undefined;
+		const st = collab[normalizeCollabCwd(c.cwd)];
+		if (!st) return undefined;
+		const link = st.links.find((l) => l.childSessionId === c.sessionId);
+		if (!link) return undefined;
+		return st.tasks.filter((x) => x.linkId === link.linkId).sort((a, b) => b.createdAt - a.createdAt)[0];
+	};
 	/** 已「点过一次」的别处会话标签（过户确认）。 */
 	const [armed, setArmed] = useState<string | null>(null);
 	const [pendingClose, setPendingClose] = useState<ConversationSummary | null>(null);
@@ -174,6 +212,11 @@ export function ChatTabBar({
 				// ---- 本客户端的会话 ----
 				const c = row.conv as ConversationSummary;
 				const active = !page && c.id === activeConversationId;
+				const status = resolveSessionStatus({
+					task: latestTaskFor(c),
+					conv: c,
+					isApproval: !!approvalId && approvalId === c.id,
+				});
 				return (
 					<div
 						key={row.key}
@@ -204,13 +247,7 @@ export function ChatTabBar({
 							{c.isSubagent && <span className="chat-tab-flag">{t("subagentBadge")}</span>}
 							{c.isEphemeral && <span className="chat-tab-flag">{t("ephemeralBadge")}</span>}
 							<span className="chat-tab-title">{c.title}</span>
-							{c.error && <span className="chat-tab-dot error" title={t("convErrorBadge", { error: c.error })} />}
-							{c.hasQuestion && (
-								<span className="chat-tab-badge question" title={t("waitingQuestionBadge")}>
-									?
-								</span>
-							)}
-							{c.isStreaming && <span className="chat-tab-dot streaming" title={t("streaming")} />}
+							<CollabStatusIcon status={status} className="chat-tab-status" />
 						</button>
 						<button
 							type="button"

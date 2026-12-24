@@ -117,6 +117,36 @@ describe("按用户回合聚合工作记录", () => {
 		expect(collectTurnActivities([blank, failed], false).get("blank")?.headerId).toBe("error");
 	});
 
+	it("回合终止信息取最后一条助手消息，不被中途工具失败覆盖", () => {
+		const base = [
+			message("u1", "user", [{ type: "text", text: "任务" }]),
+			{
+				...message("a1", "assistant", [{ type: "toolCall", id: "t1", name: "read", arguments: {} }], 2000),
+				stopReason: "toolUse",
+			},
+			message("r1", "toolResult", [{ type: "text", text: "err" }], 3000),
+		];
+		const ok = collectTurnActivities(
+			[...base, { ...message("a2", "assistant", [{ type: "text", text: "完成" }], 4000), stopReason: "stop" }],
+			false,
+		).get("a1");
+		expect(ok?.stopReason).toBe("stop");
+		expect(ok?.errorMessage).toBeUndefined();
+		const failed = collectTurnActivities(
+			[
+				...base,
+				{
+					...message("a2", "assistant", [], 4000),
+					stopReason: "error",
+					errorMessage: "provider 500",
+				},
+			],
+			false,
+		).get("a1");
+		expect(failed?.stopReason).toBe("error");
+		expect(failed?.errorMessage).toBe("provider 500");
+	});
+
 	it("没有过程块的消息不创建工作记录", () => {
 		const groups = collectTurnActivities(
 			[

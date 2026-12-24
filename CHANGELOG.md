@@ -8,6 +8,35 @@
 每个版本的内容按"实际合入该版本发布的提交"归档（以 `package.json` 的 version 变更提交为准），
 而不是按提交日期聚类——连续快速发布的 patch 版本以此为准最准确。
 
+## [0.0.22] — 2026-12-25
+
+### Added
+
+- 历史图片引用化与按需加载（协议 v30）：`hello.imageRefs` 协商后，快照/增量中的历史图片改为连接绑定的 `imageRef`，按需通过 `get_image` / `image_data` / `image_error` 分块取回；前端进入视口才加载并维护 LRU 缓存，切换/重连自动撤销引用；编辑重问、导出图片与本地图片/路径附件在提交前按序还原并校验目标会话，失败不派生也不降级为纯文字；旧客户端/未协商连接继续使用内联 `dataUrl`。
+- 左栏归档会话支持多选与批量永久删除（协议 `delete_sessions`），并完善确认提示与状态文案。
+- 协作任务状态显示优化：左栏/顶部标签统一状态图标（运行/待处理/未执行/失败）与待处理计数提示，任务详情按 `taskId` 订阅并在终态展示结果或失败原因。
+
+### Changed（AI 创建与任务显示优化）
+
+- 协作任务派发后先保持 `starting`（左栏静态时钟、可看指令、可停止），真实 `agent_start` 才进入 `running`；扩展接管输入/投递失败/启动中停止有明确终态与原因，停止未启动任务不再等待永不出现的 `agent_end`，并隔离旧 prompt 保证不写转录、不调用模型、立即可再次派发。任务 `inputEntryId` 绑定该任务首条用户输入，不会被后续补充指令覆盖；运行事件带 `taskId` 防止迟到事件误收口新任务。协议 v32 同步任务摘要 `errorMessage/inputEntryId`、任务详情 `task/instruction`、会话 `collabWaiting/lastRunKind/lastRunAt`。
+- 进入成员会话时从派发开始显示“主会话派发”临时指令卡片，正式任务输入落库后只显示一次正式消息；派发流程不再出现空会话模板，失败未执行显示原因并可查看原指令；切换任务/会话丢弃迟到响应。
+- 左栏按规范化项目 + 稳定会话 ID 合并历史/置顶/运行实例/任务摘要（每个会话一行，置顶主会话带整组，空项目首轮有成员不再显示无历史），AI 新成员自动展开一次且不抢焦点；左栏与顶部标签共用四种状态图标（运行圆环/静态时钟/黄色问号/红色感叹号），完成或主动停止清除；父级展开不再常驻运行文字，折叠时显示未完成子任务数字及待处理明细；`collab_wait` 阻塞时主会话显示静态时钟；悬停/收窄时优先截短标题保留图标。
+
+### Fixed（AI 创建与任务显示复验整改）
+
+- 修复未落盘新成员在启动前停止时被强重置误加载最近/主会话的问题：新成员持久记录最小恢复元数据（原 ID、名称、路径、模型），重建仅打开校验过的自身文件，或按原 ID/路径创建空成员；身份或历史无法确认时拒绝重建并保留写入保护，不再调用 `continueRecent`；重建后显式绑定目标会话（不再绑定当前前台），成功后刷新 leaf 并才释放旧投递。
+- 修复首轮输入被扩展接管（`failed/NOT_STARTED`）的新成员在后台清理后无法按原 ID 打开/重派及重启后丢失的问题：`openMember`/前台打开支持从元数据恢复未落盘成员，左栏无路径成员点击通过 `switch_session { path: "", sessionId }` 打开；协议升至 v33（`switch_session.sessionId`、`UiMessage.entryId`）。
+- 修复左栏仅置顶成员时无法点击打开（项目池保留完整行信息，成员按根分区只显示一次，点击按路径/实例/稳定 ID 打开）；修复选中成员手动折叠父级后状态刷新又自动展开；派发临时卡片改为按持久消息 `entryId` 精确替换（不再用时间戳）；任务详情弹窗按打开的 `taskId` 订阅摘要并在终态读取结果或展示失败原因，不跳到新任务。
+
+### i18n
+
+- 前端新增 18 条协作状态、任务详情、批量删除与编辑失败中英文案（`zh`/`en` 同步；8 个扩展语言包缺 key 时自动回退英文）。
+
+### Tests
+
+- 新增 `tests/unit/image-refs.test.ts`、`tests/unit/image-store.test.ts`、`tests/unit/message-image-ref.test.ts`、`tests/unit/edit-message-target.test.ts`、`tests/unit/save-image-dialog.test.ts`、`tests/image-refs-ws-test.mjs`（已进 `run-smoke`）、`tests/image-refs-rapid-test.mjs`，以及 `tests/unit/collaboration-ui-status.test.ts`；`tests/session-switch-perf-test.mjs` 增加图片套件。
+- 新增 `tests/unit/collaboration-store.test.ts`、`tests/unit/collaboration-service.test.ts`、`tests/unit/collaboration-guard.test.ts`、`tests/unit/collaboration-ui-status.test.ts`（含置顶成员打开、无路径成员按 ID 打开、手动折叠保持、任务弹窗终态更新、派发卡片按 entryId 替换）、`tests/collaboration-test.mjs`、`tests/collaboration-flow-test.mjs`（已进 `run-smoke`，新增真实 AI 创建未落盘新成员的启动前停止/前后台/主模型等待与结束、输入条目绑定、首轮输入被接管后的同 ID 重派/重启重派与独立输入条目等，共 139 项）、`plugins/session-collab/test/collab.test.mjs`（已进 `test:plugins`）。
+
 ## [0.0.21] — 2026-12-24
 
 ### Added

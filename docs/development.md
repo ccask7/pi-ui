@@ -23,10 +23,10 @@ npm run test:freeze  # 冻结/重连回归测试（Playwright，需要本机 chr
 
 制定任务、开发和复验时，根据实际影响选择检查。跨模块改动按涉及的风险补测。提交前核对最终差异和检查结果，已有证据覆盖的部分无需重复执行。
 
-| 改动 | 日常验收 |
-| --- | --- |
-| 轻量（文档、文案、样式、局部布局） | 核对差异、链接或受影响的界面。用户可见文案改动跑 `npm run i18n:diff`，新增样式变量跑 `css-tokens.test.ts`。 |
-| 常规（局部功能、一般缺陷、插件行为） | 跑相关单测，验证主流程和关键异常。涉及类型或调用契约时跑 `npm run typecheck`。改动交互时在浏览器验证受影响的操作。 |
+| 改动                                         | 日常验收                                                                                                                                                                                     |
+| -------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 轻量（文档、文案、样式、局部布局）           | 核对差异、链接或受影响的界面。用户可见文案改动跑 `npm run i18n:diff`，新增样式变量跑 `css-tokens.test.ts`。                                                                                  |
+| 常规（局部功能、一般缺陷、插件行为）         | 跑相关单测，验证主流程和关键异常。涉及类型或调用契约时跑 `npm run typecheck`。改动交互时在浏览器验证受影响的操作。                                                                           |
 | 核心（会话读写、共享状态、协议、权限、并发） | 跑类型检查、相关单测和集成回归，覆盖可能的数据丢失、越权或串台路径。协议改动必跑 `npm run check:protocol` 和相关协议冒烟。共享机制影响广或难以界定时，扩大到全量单测及相应的冒烟、插件测试。 |
 
 ### 何时结束验收
@@ -39,7 +39,7 @@ npm run test:freeze  # 冻结/重连回归测试（Playwright，需要本机 chr
 
 超长上下文、大规模数据压测、长时间稳定性测试和重复性能采样只在专项优化、复现已知问题或用户明确要求时执行。选择能说明问题的样本，不把其他任务的耗时阈值、重复次数、平台和场景组合沿用为默认要求。保留已有低成本边界单测，不能仅凭样本条数决定跳过。
 
-会话切换性能脚本为 `tests/session-switch-perf-test.mjs`。按问题选择 `core`、`large`、`single`、`rapid` 或 `memory`。例如排查历史正文过大造成的卡顿时可用 `large`，修改侧栏样式无需运行该脚本。
+会话切换性能脚本为 `tests/session-switch-perf-test.mjs`。按问题选择 `core`、`large`、`single`、`rapid`、`memory` 或 `images`。`images` 套件用浏览器 canvas 生成可解码的 512KiB JPEG 对照数据：`--group=a`（100 个纯文本会话）、`--group=b`（100 个会话，三个 50 图目标分别覆盖历史图/末屏 2 图/同回合 50 图，另带原始 `images-before.json` 与 `images-after.json` 对比）、`--group=c`（100 个会话共 ≥2GiB 压力组，空间不足会打印跳过原因）；未知套件/组直接失败。`--mode=prod --port=8977` 为隔离生产模式；脚本输出首屏绘制/填满/可见图片完成时间、快照字节、在途请求、缓存/堆/服务端 RSS，以及目录指纹列表刷新（cold/warm/TTL/single-change/search）。专项测试还包括 `tests/image-refs-ws-test.mjs`（协议能力协商、越权/伪造/撤销/分块）和 `tests/image-refs-rapid-test.mjs`（100 次快速图片会话切换 + 导出预览）。例如排查历史正文过大造成的卡顿时可用 `large`，修改侧栏样式无需运行该脚本。
 
 ### 正式发布
 
@@ -84,6 +84,7 @@ spawn 后记录 `server.pid`，测试收尾（含异常 catch 路径）用 `proc
 ### 自包含 vs 外部依赖
 
 能进 `tests/run-smoke.mjs` 清单的测试必须**自起 server + 自清理**；不进清单的分两类（原因写在 run-smoke.mjs 头部注释）：
+
 - ①attach 型需外部已运行 server——ws-session-test / file-upload-test / image-paste-test / commands-test(8791) / edit-reask-test / projects-test
 - ②需真模型——goal-abort-test / goal-autostart-test / goal-wizard-test / goal-wizard-cancel-test / tool-status-test（title-jsonl-test 已修复可本地跑；win32 下 terminal-smoke / restart-handoff 自动跳过）
 
@@ -98,13 +99,13 @@ spawn 后记录 `server.pid`，测试收尾（含异常 catch 路径）用 `proc
 
 ### 测试家族速查
 
-| 测试组 | 说明 |
-| --- | --- |
-| **goal 家族** | `goal-test`=协议冒烟；`goal-prefs-test`=偏好持久化；`goal-pill-test`=GoalBar UI；`goal-rounds-test`=最大轮数输入；`goal-autostart-test`=自动触发生成；`goal-abort-test`=Stop 清除 goal；`goal-wizard-test`=问卷收敛；`goal-wizard-cancel-test`=调研取消/超时；`goal-review-loop-test`=锁定+无限轮数审查循环（需真模型） |
-| **settings 家族** | `settings-test.mjs`（端口 8931）：设置面板协议冒烟——settings_state 推送 / get_settings / set_settings / save_preset / apply_preset / delete_preset / 重连持久化 |
-| **global-search 家族** | `global-search-test.mjs`（端口 8962）=search_files 协议冒烟；`global-search-ui-test.mjs`（端口 8963）=真 Chrome headless UI 测试 |
-| **scm 家族** | `scm-features-test.mjs`=SCM v2 功能协议测试（懒加载 history / 远程分支 / git-dir watcher）；`scm-test.mjs`=SCM 面板 E2E（真 Chrome headless） |
-| **其他** | `message-pagination-test.mjs`=消息分页、搜索、跳转与图片预览（独立 Chrome，内存构建）；`terminal-bash-test.mjs`=终端接管 bash 回归；`quiesce-test.mjs`（端口 8911）=安全加固冒烟；`fetch-models-test.mjs`（端口 8955）=模型列表自动获取；`clone-provider-test.mjs`（端口 8965）=内置供应商复制；`model-config-ui-test.mjs`=模型管理 UI（真 Chrome）；`vision-bridge-test.mjs`（端口 8945）=视觉桥端到端；`vision-bridge-ui-test.mjs`=视觉桥设置面板 UI（真 Chrome） |
+| 测试组                 | 说明                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **goal 家族**          | `goal-test`=协议冒烟；`goal-prefs-test`=偏好持久化；`goal-pill-test`=GoalBar UI；`goal-rounds-test`=最大轮数输入；`goal-autostart-test`=自动触发生成；`goal-abort-test`=Stop 清除 goal；`goal-wizard-test`=问卷收敛；`goal-wizard-cancel-test`=调研取消/超时；`goal-review-loop-test`=锁定+无限轮数审查循环（需真模型）                                                                                                                                             |
+| **settings 家族**      | `settings-test.mjs`（端口 8931）：设置面板协议冒烟——settings_state 推送 / get_settings / set_settings / save_preset / apply_preset / delete_preset / 重连持久化                                                                                                                                                                                                                                                                                                     |
+| **global-search 家族** | `global-search-test.mjs`（端口 8962）=search_files 协议冒烟；`global-search-ui-test.mjs`（端口 8963）=真 Chrome headless UI 测试                                                                                                                                                                                                                                                                                                                                    |
+| **scm 家族**           | `scm-features-test.mjs`=SCM v2 功能协议测试（懒加载 history / 远程分支 / git-dir watcher）；`scm-test.mjs`=SCM 面板 E2E（真 Chrome headless）                                                                                                                                                                                                                                                                                                                       |
+| **其他**               | `message-pagination-test.mjs`=消息分页、搜索、跳转与图片预览（独立 Chrome，内存构建）；`terminal-bash-test.mjs`=终端接管 bash 回归；`quiesce-test.mjs`（端口 8911）=安全加固冒烟；`fetch-models-test.mjs`（端口 8955）=模型列表自动获取；`clone-provider-test.mjs`（端口 8965）=内置供应商复制；`model-config-ui-test.mjs`=模型管理 UI（真 Chrome）；`vision-bridge-test.mjs`（端口 8945）=视觉桥端到端；`vision-bridge-ui-test.mjs`=视觉桥设置面板 UI（真 Chrome） |
 
 **Playwright 脚本**：Chrome 路径不再写死——`tests/lib/chrome.mjs` 逐平台探测（`PI_WEB_CHROME` 可覆盖）。跨平台两条硬规则：① 脚本里取仓库根用 `fileURLToPath(new URL("..", import.meta.url))`，`URL.pathname` 在 Windows 上是 `/E:/...`，`spawn` 的 cwd/脚本参数都会 ENOENT；② 服务端进程清理在 win32 用 `tests/lib/port-utils.mjs` 的 `freePort(port)`（Windows 没有负数 PID 的进程组，`process.kill(-pid)` 静默失败会留下监听进程）。
 

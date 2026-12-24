@@ -21,6 +21,7 @@ import {
 	appendFileSync,
 	createReadStream,
 	existsSync,
+	readdirSync,
 	readFileSync,
 	rmSync,
 	statSync,
@@ -97,7 +98,7 @@ import type {
 	CollabRuntimeEvent,
 	CollabRuntimeHost,
 } from "./collaboration/runtime.js";
-import { normalizeProjectCwd } from "./collaboration/store.js";
+import { normalizeProjectCwd, type PendingMemberMeta } from "./collaboration/store.js";
 import { legacySubagentAccessDenied } from "./collaboration/runtime.js";
 import { readEntryText as readProjectionEntryText } from "./collaboration/projection.js";
 import { SettingsService } from "./settings-service.js";
@@ -1556,32 +1557,6 @@ function pluginToolToDefinition(
 	} as unknown as ToolDefinition;
 }
 
-/**
- * Cheap per-message discriminator for the serialization cache key. Persisted
- * message content never changes, so this is stable across snapshots, while
- * several same-role messages created within one millisecond (attachment
- * asides) get distinct keys. Text blocks are fingerprinted by a short hash of
- * their head (paths embedded in <file> tags can share long prefixes — e.g.
- * uploads created in the same millisecond differ only at the tail); image
- * payloads by data length (identical lengths within the same ms are far too
- * unlikely to matter).
- */
-function contentFingerprint(m: AgentMessage): string {
-	const content = (m as unknown as { content?: unknown }).content;
-	if (!Array.isArray(content) || content.length === 0) return "empty";
-	const first = content[0] as { type?: string; text?: string; data?: string };
-	if (first?.type === "image") {
-		return `img:${(first.data ?? "").length}`;
-	}
-	const text = typeof first?.text === "string" ? first.text : "";
-	// djb2 — fast enough to run per snapshot, distinct enough for asides.
-	let h = 5381;
-	for (let i = 0; i < text.length && i < 512; i++) {
-		h = ((h << 5) + h + text.charCodeAt(i)) >>> 0;
-	}
-	return `txt:${h.toString(36)}:${text.length}`;
-}
-
 // ---------------------------------------------------------------------------
 // Web UI context adapter — bridges extension UI calls (setWidget/notify) to the
 // browser. Extensions like rpiv-todo render a TUI widget via
@@ -1738,6 +1713,11 @@ export interface Conversation {
 	// these must never be shared across conversations.
 	msgIds: Map<string, number>;
 	nextMsgId: number;
+	/** Stable per-message object identity inside this conversation (used for
+	 * cache keys; distinguishes same-ms equal-length image messages without
+	 * hashing full payloads). */
+	messageIdentity: WeakMap<object, number>;
+	nextMessageIdentity: number;
 	/** `role:timestamp` → 1-based seq（驱动 `u-/a-/b-/c-/bs-/cs-<ts>-<seq>` 的后序号）。
 	 *  每个带 id 后序号的角色各自独立计数，见 UID_SEQ_ROLES。 */
 	idSeqByRoleTs: Map<string, number>;
@@ -1788,6 +1768,17 @@ export interface Conversation {
 	collabTaskId?: string;
 	collabTaskStartedAt?: number;
 	collabTaskInstruction?: string;
+	/** First user message emitted for the current collaboration task (before any steer). */
+	collabTaskInputMessage?: unknown;
+	collabTaskInputTaskId?: string;
+	collabTaskInputEntryId?: string;
+	/** Current delivery attempt state (gates canceled pre-start prompts + keeps busy). */
+	collabDelivery?: { taskId: string; settled: boolean; canceled: boolean; runStarted: boolean };
+	/** Last run source/start time (UI clears stale failure icons on new runs). */
+	lastRunKind?: "personal" | "collab";
+	lastRunAt?: number;
+	/** Main model currently blocked inside collab_wait (static clock in UI). */
+	collabWaiting?: boolean;
 	/** 协作任务施加的临时权限/预设交集；任务收口后恢复（不改变用户个人配置）。 */
 	collabPolicyBackup?: { permissionPreset?: string; agentPreset?: string };
 }
@@ -2227,7 +2218,8 @@ export function sameCwd(a: string, b: string): boolean {
 }
 
 export class ClientSession {
-	readonly clientId: string;
+	/** May change on orphan adoption (browser reconnect takes over a residual session). */
+	clientId: string;
 	/** 由 AgentService 接线：本连接保存设置成功后通知其它连接的 ClientSession 重新读取全局设置。 */
 	onClientSettingsChanged?: () => void;
 	/** Set by AgentService.attach: reflects the SERVICE-wide quiesce flag
@@ -2348,6 +2340,10 @@ export class ClientSession {
 	) => void;
 	/** True when the project's member prefs file is corrupt (cannot be trusted). */
 	collabMemberPrefsCorruptReader?: (cwd: string, sessionId: string) => boolean;
+	/** Recovery metadata for a newly-created member whose session file is not written yet. */
+	collabPendingMemberReader?: (cwd: string, sessionId: string) => PendingMemberMeta | null;
+	/** Called when a member's session file actually exists on disk (drop recovery metadata). */
+	collabMemberPersistedNotifier?: (cwd: string, sessionId: string) => void;
 	pendingCollabOpens: ((cwd: string) => number) | undefined = undefined;
 	reserveCollabOpen: ((cwd: string) => boolean) | undefined = undefined;
 	releaseCollabOpen: ((cwd: string) => void) | undefined = undefined;
@@ -3418,7 +3414,7 @@ export class ClientSession {
 	/** Snapshot revision counter (see emitSnapshotNow / protocol snapshot_delta). */
 	private snapRev = 0;
 	/** Next full snapshot carries the switch timing trace when dev tracing is on. */
-	private pendingSwitchTrace: { id: string; t2: number; t3: number } | null = null;
+	private pendingSwitchTrace: { id: string; t2: number; t3: number; reused?: boolean } | null = null;
 	/** Next full snapshot carries the navigation ack for the last switch request. */
 	private pendingSwitchAck: {
 		requestId: number;
@@ -4300,6 +4296,8 @@ export class ClientSession {
 			terminals,
 			msgIds: new Map(),
 			nextMsgId: 1,
+			messageIdentity: new WeakMap(),
+			nextMessageIdentity: 1,
 			idSeqByRoleTs: new Map(),
 			uiMessageCache: new Map(),
 			lastMessagesSig: "",
@@ -5178,6 +5176,7 @@ export class ClientSession {
 		try {
 			const ev = event as unknown as { type: string; willRetry?: boolean; messages?: unknown[] };
 			const willRetry = !!ev.willRetry;
+			const taskId = conv.collabTaskId;
 			let lastAssistant: { stopReason?: string; errorMessage?: string; content?: unknown } | undefined;
 			const msgs = Array.isArray(ev.messages) ? ev.messages : [];
 			for (let i = msgs.length - 1; i >= 0; i--) {
@@ -5191,24 +5190,33 @@ export class ClientSession {
 			const stopReason = lastAssistant?.stopReason;
 			const errorMessage = typeof lastAssistant?.errorMessage === "string" ? lastAssistant.errorMessage : undefined;
 			const resultEntryId = willRetry || !lastAssistant ? null : this.resolveEntryIdForMessage(conv, lastAssistant);
+			// Resolve the task's OWN initial user message (never a later steer message).
 			let inputEntryId: string | null = null;
-			try {
-				const entries = conv.session.sessionManager.buildContextEntries() as unknown as Array<{
-					id?: string;
-					type?: string;
-					message?: { role?: string };
-				}>;
-				let resultIdx = resultEntryId ? entries.findIndex((e) => e.id === resultEntryId) : -1;
-				if (resultIdx < 0) resultIdx = entries.length;
-				for (let i = resultIdx - 1; i >= 0; i--) {
-					const e = entries[i];
-					if (e?.type === "message" && e.message?.role === "user" && e.id) {
-						inputEntryId = e.id;
-						break;
+			const initialMsg = conv.collabTaskInputMessage;
+			const initialMatches = !!initialMsg && (!conv.collabTaskInputTaskId || conv.collabTaskInputTaskId === taskId);
+			if (initialMatches) {
+				inputEntryId = this.resolveEntryIdForMessage(conv, initialMsg) ?? null;
+				if (!inputEntryId && conv.collabTaskInputEntryId) inputEntryId = conv.collabTaskInputEntryId;
+			}
+			if (!initialMsg) {
+				try {
+					const entries = conv.session.sessionManager.buildContextEntries() as unknown as Array<{
+						id?: string;
+						type?: string;
+						message?: { role?: string };
+					}>;
+					let resultIdx = resultEntryId ? entries.findIndex((e) => e.id === resultEntryId) : -1;
+					if (resultIdx < 0) resultIdx = entries.length;
+					for (let i = resultIdx - 1; i >= 0; i--) {
+						const e = entries[i];
+						if (e?.type === "message" && e.message?.role === "user" && e.id) {
+							inputEntryId = e.id;
+							break;
+						}
 					}
+				} catch {
+					inputEntryId = null;
 				}
-			} catch {
-				inputEntryId = null;
 			}
 			const outcome: "succeeded" | "failed" | "stopped" =
 				stopReason === "aborted" || stopReason === "cancelled"
@@ -5221,18 +5229,22 @@ export class ClientSession {
 				kind: "run_end",
 				conversationId: conv.id,
 				sessionId: conv.session.sessionId,
+				...(taskId ? { taskId } : {}),
 				runId,
 				willRetry,
 				outcome,
 				text,
 				resultEntryId,
 				inputEntryId,
-				...(outcome === "failed" ? { errorCode: "RUN_FAILED" } : {}),
+				...(outcome === "failed" ? { errorCode: "RUN_FAILED", errorMessage: errorMessage ?? text.slice(0, 500) } : {}),
 			});
 			if (!willRetry) {
 				conv.collabTaskId = undefined;
 				conv.collabTaskStartedAt = undefined;
 				conv.collabTaskInstruction = undefined;
+				conv.collabTaskInputMessage = undefined;
+				conv.collabTaskInputTaskId = undefined;
+				conv.collabTaskInputEntryId = undefined;
 			}
 		} catch {
 			// never break the normal event pipeline because of collaboration bookkeeping
@@ -5470,6 +5482,7 @@ export class ClientSession {
 				if (conv.collabTaskId) {
 					this.forwardCollabRunEnd(conv, event);
 				}
+				this.notifyCollabMemberPersisted(conv);
 				this.notifyLeafChanged(conv);
 				if (!(event as unknown as { willRetry?: boolean }).willRetry) {
 					this.releasePromptWriteFor(conv);
@@ -5632,6 +5645,38 @@ export class ClientSession {
 			}
 			case "message_end": {
 				this.notifyLeafChanged(conv);
+				try {
+					const incoming = event.message as { role?: string };
+					if (incoming?.role === "user" && conv.collabTaskId && conv.collabDelivery && !conv.collabTaskInputMessage) {
+						const taskId = conv.collabTaskId;
+						const sid = conv.session.sessionId;
+						const msgRef = event.message;
+						conv.collabTaskInputMessage = msgRef;
+						conv.collabTaskInputTaskId = taskId;
+						// SDK persists message_end right after notifying listeners; resolve the
+						// entry id on the next macrotask, then tell the service.
+						setTimeout(() => {
+							try {
+								if (conv.collabTaskInputTaskId !== taskId) return;
+								if ((conv.session.sessionId ?? "") !== sid) return;
+								const entryId = this.resolveEntryIdForMessage(conv, msgRef);
+								if (!entryId) return;
+								conv.collabTaskInputEntryId = entryId;
+								this.onCollabEvent?.({
+									kind: "input",
+									conversationId: conv.id,
+									sessionId: sid,
+									taskId,
+									inputEntryId: entryId,
+								});
+							} catch {
+								// best effort
+							}
+						}, 0);
+					}
+				} catch {
+					// best effort
+				}
 				if (
 					meters.get(conv.session)?.observe(event.message, conv.session) &&
 					this.settingsSvc.current.tokenPolicy?.loopWarning !== false
@@ -5675,11 +5720,24 @@ export class ClientSession {
 				conv.pendingTaskAt = undefined;
 				this.convRunIds.set(conv.id, `r${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`);
 				if (conv.collabTaskId) {
+					const taskId = conv.collabTaskId;
+					const delivery =
+						conv.collabDelivery && conv.collabDelivery.taskId === taskId ? conv.collabDelivery : undefined;
+					if (delivery) delivery.runStarted = true;
+					if (delivery?.canceled) {
+						// Stop requested before this run started: abort as early as possible.
+						try {
+							void conv.session.abort().catch(() => {});
+						} catch {
+							// best effort
+						}
+					}
 					try {
 						this.onCollabEvent?.({
 							kind: "run_start",
 							conversationId: conv.id,
 							sessionId: conv.session.sessionId,
+							...(taskId ? { taskId } : {}),
 							runId: this.convRunIds.get(conv.id),
 						});
 					} catch {
@@ -5815,7 +5873,22 @@ export class ClientSession {
 		// timestamp alone collides in the cache and only the first one renders
 		// — append a cheap content fingerprint to keep them distinct while
 		// staying stable across snapshots (content never changes once persisted).
-		const key = m.role === "toolResult" ? `t:${m.toolCallId}` : `${m.role}:${m.timestamp}:${contentFingerprint(m)}`;
+		let key: string;
+		if (m.role === "toolResult") {
+			key = `t:${m.toolCallId}`;
+		} else {
+			// Use a stable per-object identity assigned once per conversation.
+			// Two same-ms messages with equal-length different images (or text
+			// asides) must not share a cache entry; no full payload hashing.
+			conv.messageIdentity ??= new WeakMap();
+			let token = conv.messageIdentity.get(m as unknown as object);
+			if (token === undefined) {
+				token = conv.nextMessageIdentity ?? 1;
+				conv.nextMessageIdentity = token + 1;
+				conv.messageIdentity.set(m as unknown as object, token);
+			}
+			key = `${m.role}:${m.timestamp}:obj${token}`;
+		}
 		let n = conv.msgIds.get(key);
 		if (n === undefined) {
 			n = conv.nextMsgId++;
@@ -5857,16 +5930,46 @@ export class ClientSession {
 		return this.messagesOf(this.conv);
 	}
 
+	/** Persistent SDK entry id keyed by the live message object (for stable UI
+	 *  correlation such as collaboration task inputEntryId). */
+	private entryIdsForMessages(conv: Conversation): WeakMap<object, string> | null {
+		try {
+			const entries = conv.session.sessionManager.buildContextEntries() as unknown as Array<{
+				id?: string;
+				type?: string;
+				message?: unknown;
+			}>;
+			const map = new WeakMap<object, string>();
+			for (const e of entries) {
+				if (e?.type !== "message" || !e.id || !e.message || typeof e.message !== "object") continue;
+				map.set(e.message as object, e.id);
+			}
+			return map;
+		} catch {
+			return null;
+		}
+	}
+
 	/** currentMessages 的按对话版本（插件快照读非活跃对话用）。 */
 	private messagesOf(conv: Conversation): UiMessage[] {
 		// 一次扫描同时收齐「当前转写里的全部缓存键」（live 集合，供
 		// pruneMessageCache 精确回收死条目）与各自的序列化结果。
 		const live = new Set<string>();
+		const entryIds = this.entryIdsForMessages(conv);
 		let rawMessages = conv.session.agent.state.messages
 			.map((m) => {
 				const k = this.uiMessageKey(conv, m);
 				live.add(k.cacheKey);
-				return this.serializeCachedFor(conv, m, k);
+				const out = this.serializeCachedFor(conv, m, k);
+				if (out && !out.entryId && entryIds) {
+					const entryId = entryIds.get(m as unknown as object);
+					if (entryId) {
+						const withId: UiMessage = { ...out, entryId };
+						conv.uiMessageCache.set(k.cacheKey, withId);
+						return withId;
+					}
+				}
+				return out;
 			})
 			.filter((m): m is NonNullable<typeof m> => m !== null);
 		// 自动重试等待期：SDK 暂留在 state 末尾的 error 气泡只是中间态（随后被
@@ -6076,6 +6179,7 @@ export class ClientSession {
 							readyMs: trace.t3 - trace.t2,
 							emitMs: t4 - trace.t3,
 							totalMs: t4 - trace.t2,
+							reused: trace.reused === true,
 						};
 						console.log("[switch-perf:server]", JSON.stringify(value));
 						return value;
@@ -6840,7 +6944,7 @@ export class ClientSession {
 	}
 
 	private flushSwitchSnapshot(
-		trace: { id: string; t2: number; t3: number } | null,
+		trace: { id: string; t2: number; t3: number; reused?: boolean } | null,
 		ack?: { requestId: number; ok: boolean; kind: "session" | "conversation"; target: string } | null,
 	): void {
 		if (trace) this.pendingSwitchTrace = trace;
@@ -7898,7 +8002,8 @@ export class ClientSession {
 	}
 
 	/** 被新标签认领后首帧即被告之（pendingNotices 随 attachSink 下发）。 */
-	noteAdopted(): void {
+	noteAdopted(newClientId?: string): void {
+		if (newClientId) this.clientId = newClientId;
 		this.pendingNotices.push({
 			type: "notice",
 			level: "info",
@@ -7942,6 +8047,7 @@ export class ClientSession {
 		 * after the current turn settles, skipping remaining planned tool calls.
 		 */
 		queue = false,
+		preparedAsides?: Awaited<ReturnType<typeof buildAttachmentMessages>>,
 	): Promise<void> {
 		// Captured at the START (before any await): the conversation being
 		// addressed by this prompt. See the naming block below — a concurrent
@@ -8294,6 +8400,8 @@ export class ClientSession {
 				conv.presetLocked = true;
 				this.saveCollabPrefs(conv.id, false, true);
 			}
+			conv.lastRunKind = "personal";
+			conv.lastRunAt = Date.now();
 			// 轨迹用：暂存本轮任务文本，下一轮 agent_start 消费（steer/内部续跑
 			// 不经此处，届时 task 缺省，插件回退为「继续执行」）。
 			conv.pendingTask = text.trim() ? truncRun(text.trim(), RUN_TASK_CAP) : undefined;
@@ -8345,18 +8453,20 @@ export class ClientSession {
 			};
 			// Attach files as independent nextTurn context messages (asides) so the
 			// user message stays clean; they render as separate attachment cards.
-			const asides = await buildAttachmentMessages(
-				{
-					cwd: conv.cwd,
-					clientId: this.clientId,
-					emit: (msg) => this.emit(msg),
-					settings: this.settingsSvc.current,
-					session: s,
-					// issue #91：附件/视觉桥文案按客户端 UI 语言出中英（英文默认）。
-					getLang: () => this.getLang(),
-				},
-				attachments,
-			);
+			const asides =
+				preparedAsides ??
+				(await buildAttachmentMessages(
+					{
+						cwd: conv.cwd,
+						clientId: this.clientId,
+						emit: (msg) => this.emit(msg),
+						settings: this.settingsSvc.current,
+						session: s,
+						// issue #91：附件/视觉桥文案按客户端 UI 语言出中英（英文默认）。
+						getLang: () => this.getLang(),
+					},
+					attachments,
+				));
 			if (promptAc.signal.aborted) {
 				conv.activePromptAc = undefined;
 				if (promptSid) this.releasePromptWrite?.(conv.id, promptSid);
@@ -8807,13 +8917,51 @@ export class ClientSession {
 		if (!ended && !conv.session.isIdle) force();
 	}
 
+	/** Rebind SDK extensions/subscription/overrides to a SPECIFIC conversation
+	 *  (never implicitly the foreground `this.conv`). Snapshot/UI refresh only
+	 *  happens when the target is still the active conversation. */
+	private async bindConversationRuntime(conv: Conversation): Promise<void> {
+		conv.unsubscribe?.();
+		conv.unsubscribe = undefined;
+		conv.session = conv.runtime.session;
+		await conv.session.bindExtensions({
+			mode: "rpc",
+			uiContext: this.webUi,
+			onError: this.makeExtensionErrorReporter(),
+		});
+		conv.unsubscribe = conv.session.subscribe((event) => this.onEvent(conv, event));
+		this.applyRetryOverrides();
+		this.applyCompactionOverrides();
+		this.startWidgetsTimer();
+		this.startStallTimer();
+		if (conv.id === this.activeId) {
+			this.scheduleSnapshot();
+			this.webUi.refresh();
+		} else {
+			this.emitConversations();
+		}
+	}
+
 	/** Force-reset a conversation: dispose the stuck runtime (kills the hung
-	 *  model stream / child processes) and rebuild it from the most recent
-	 *  persisted session. The conversation record itself is kept (same id,
-	 *  same cwd, same serialization caches), so the UI stays attached. */
-	private async forceResetConversation(conv: Conversation, reason: string): Promise<void> {
-		// #280：先记下本次对话自己的会话文件——重建必须回到同一个文件，
-		// 不能用 continueRecent(cwd) 按 mtime 取「最近」（同 cwd 多会话时会接错文件）。
+	 *  model stream / child processes) and rebuild ONLY from this conversation's
+	 *  own verified session file (or, for an explicitly tracked not-yet-persisted
+	 *  new member, with its original sessionId/file path). Never falls back to
+	 *  the most recent project session and never substitutes a blank session for
+	 *  a member with uncertain/lost history. Returns true only on success. */
+	private async forceResetConversation(
+		conv: Conversation,
+		reason: string,
+		opts: { silent?: boolean } = {},
+	): Promise<boolean> {
+		const targetConvId = conv.id;
+		const targetCwd = conv.cwd;
+		const targetSid = (() => {
+			try {
+				return conv.session.sessionId ?? "";
+			} catch {
+				return "";
+			}
+		})();
 		const ownFile = (() => {
 			try {
 				const f = conv.session.sessionFile;
@@ -8822,6 +8970,24 @@ export class ClientSession {
 				return undefined;
 			}
 		})();
+		const ownFileExists = !!ownFile && existsSync(ownFile);
+		const collabResetTaskId = conv.collabTaskId;
+		const pendingMeta = targetSid ? (this.collabPendingMemberReader?.(targetCwd, targetSid) ?? null) : null;
+		let priorMsgCount = 0;
+		try {
+			priorMsgCount = conv.session.getSessionStats().totalMessages;
+		} catch {
+			priorMsgCount = 1;
+		}
+		if (!targetSid) {
+			this.emit({
+				type: "notice",
+				level: "error",
+				text: "强制重置失败：无法确认目标会话 ID，已拒绝重建",
+				textEn: "Force reset failed: target session identity is unknown; rebuild refused",
+			});
+			return false;
+		}
 		try {
 			conv.unsubscribe?.();
 			conv.unsubscribe = undefined;
@@ -8829,36 +8995,102 @@ export class ClientSession {
 			conv.toolStartTimes.clear();
 			disposeEvalSession(conv.id);
 			await conv.runtime.dispose();
-			// #280：dispose 丢弃了内存里的在飞状态（未落盘的工具结果蒸发），
-			// 文件尾可能留下一个悬空 toolCall——先补合成 toolResult 再重建，
-			// 否则重建后的 prompt 会把非法转录链喂给 provider（零落盘黑洞）。
 			let healedCount = 0;
-			if (ownFile && existsSync(ownFile)) {
+			let repair: SessionFileRepair | null = null;
+			let runtime: AgentSessionRuntime;
+			const makeRuntime = (m: SessionManager) =>
+				createAgentSessionRuntime(this.makeRuntimeFactory(conv.terminals, undefined, conv.id), {
+					cwd: targetCwd,
+					agentDir: this.agentDir,
+					sessionManager: m,
+				});
+			if (ownFileExists && ownFile) {
 				try {
 					const n = healDanglingToolCallFile(ownFile);
 					if (n > 0) healedCount = n;
 				} catch {
-					// best-effort：修不好就按原路径重建，下面的守卫会在 prompt 前再拦。
+					// best-effort: repair failure surfaces through the runtime open
 				}
+				const opened = await this.openManagerAndRuntime(
+					() => {
+						const manager = SessionManager.open(ownFile);
+						if (manager.getSessionId() !== targetSid) {
+							throw new Error(`会话 ID 不匹配（期望 ${targetSid}，实际 ${manager.getSessionId() || "未知"}）`);
+						}
+						if (!sameCwd(manager.getCwd(), targetCwd)) {
+							throw new Error("会话记录所属项目不匹配，已拒绝重建");
+						}
+						return manager;
+					},
+					makeRuntime,
+					async () => ownFile,
+				);
+				runtime = opened.runtime;
+				repair = opened.repair;
+			} else if (pendingMeta && pendingMeta.sessionId === targetSid) {
+				// Explicitly tracked new member that has never been written to disk yet:
+				// recreate an empty session with the ORIGINAL id/file path (no fake user message).
+				const manager = SessionManager.create(targetCwd, undefined, { id: targetSid });
+				const desiredFile = pendingMeta.sessionFile || ownFile;
+				if (desiredFile) {
+					(manager as unknown as { sessionFile?: string }).sessionFile = desiredFile;
+				}
+				if (manager.getSessionId() !== targetSid) {
+					throw new Error(`会话 ID 不匹配（期望 ${targetSid}，实际 ${manager.getSessionId() || "未知"}）`);
+				}
+				try {
+					const sm = manager as unknown as { appendSessionInfo?: (n: string) => unknown };
+					if (pendingMeta.title) sm.appendSessionInfo?.(pendingMeta.title);
+				} catch {
+					// naming best effort
+				}
+				runtime = await makeRuntime(manager);
+			} else if (!collabResetTaskId && priorMsgCount <= 0) {
+				// Ordinary blank chat whose file was never written: safe to recreate empty
+				// with the SAME id; never use SessionManager.continueRecent.
+				const manager = SessionManager.create(targetCwd, undefined, { id: targetSid });
+				if (ownFile) (manager as unknown as { sessionFile?: string }).sessionFile = ownFile;
+				if (manager.getSessionId() !== targetSid) {
+					throw new Error(`会话 ID 不匹配（期望 ${targetSid}，实际 ${manager.getSessionId() || "未知"}）`);
+				}
+				runtime = await makeRuntime(manager);
+			} else {
+				throw new Error("会话记录缺失或身份无法确认，已拒绝重建为空白会话");
 			}
-			// #235：转录链损坏时修一次再试（见 openManagerAndRuntime）。
-			const opened = await this.openManagerAndRuntime(
-				() => (ownFile && existsSync(ownFile) ? SessionManager.open(ownFile) : SessionManager.continueRecent(conv.cwd)),
-				(m) =>
-					createAgentSessionRuntime(this.makeRuntimeFactory(conv.terminals, undefined, conv.id), {
-						cwd: conv.cwd,
-						agentDir: this.agentDir,
-						sessionManager: m,
-					}),
-				async () => (ownFile && existsSync(ownFile) ? ownFile : (await SessionManager.list(conv.cwd))[0]?.path),
-			);
-			const runtime = opened.runtime;
-			if (opened.repair) {
-				for (const n of this.transcriptRepairNotices(opened.repair)) this.emit(n);
+			if (runtime.session.sessionId !== targetSid) {
+				await runtime.dispose().catch(() => {});
+				throw new Error(`重建后的会话 ID 不匹配（期望 ${targetSid}，实际 ${runtime.session.sessionId || "未知"}）`);
+			}
+			if (this.convs.get(targetConvId) !== conv) {
+				await runtime.dispose().catch(() => {});
+				return false;
+			}
+			if (repair) {
+				for (const n of this.transcriptRepairNotices(repair)) this.emit(n);
 			}
 			conv.runtime = runtime;
 			conv.session = runtime.session;
+			if (pendingMeta && pendingMeta.sessionId === targetSid && pendingMeta.title && !conv.title) {
+				conv.title = pendingMeta.title;
+			}
+			if (collabResetTaskId) {
+				conv.collabTaskId = undefined;
+				conv.collabTaskStartedAt = undefined;
+				conv.collabTaskInstruction = undefined;
+				conv.collabTaskInputMessage = undefined;
+				conv.collabTaskInputTaskId = undefined;
+				conv.collabTaskInputEntryId = undefined;
+				const oldDelivery = conv.collabDelivery;
+				if (oldDelivery) oldDelivery.settled = true;
+				conv.collabDelivery = undefined;
+			}
+			if (conv.collabPolicyBackup) this.collabRestorePolicy(conv);
 			this.applySavedMemberPrefs(conv);
+			try {
+				this.applyToolGating(conv.session, conv.agentPreset);
+			} catch {
+				// best effort
+			}
 			if (healedCount > 0) {
 				this.emit({
 					type: "notice",
@@ -8867,25 +9099,43 @@ export class ClientSession {
 					textEn: `The last run was force-terminated; ${healedCount} tool call(s) without results were filled with synthetic results (transcript healed). Verify task state and re-run the tool if needed.`,
 				});
 			}
-			// #280：重建后复查——新 runtime 仍以悬空 toolCall 开头说明修复没落盘
-			// （文件被删/只读等），此时响亮拒绝后续 prompt 而不是静默黑洞。
 			try {
 				const msgs = conv.session.agent.state.messages as unknown[];
 				const still = Array.isArray(msgs) ? findTrailingDanglingToolCalls(msgs) : [];
 				if (still.length > 0) conv.transcriptBlocked = true;
 				else conv.transcriptBlocked = false;
 			} catch {
-				// ignore：守卫是兜底，查不到就让 prompt 路径再查。
+				// ignore guard probe failure
 			}
-			this.emit({
-				type: "notice",
-				level: "warning",
-				text: reason,
-				textEn: `${reason} (forced reset: run did not terminate)`,
-			});
-			await this.bindSession();
+			if (!opts.silent) {
+				this.emit({
+					type: "notice",
+					level: "warning",
+					text: reason,
+					textEn: `${reason} (forced reset: run did not terminate)`,
+				});
+			}
+			await this.bindConversationRuntime(conv);
+			this.notifyLeafChanged(conv);
+			this.notifyCollabMemberPersisted(conv);
+			if (collabResetTaskId) {
+				// Release the old delivery only after the new runtime is verified,
+				// bound to THIS conversation and isolated from the old prompt.
+				try {
+					this.onCollabEvent?.({
+						kind: "delivery_settled",
+						conversationId: conv.id,
+						sessionId: targetSid,
+						taskId: collabResetTaskId,
+						canceled: true,
+					});
+				} catch {
+					// best effort
+				}
+			}
 			this.emitConversations();
 			void this.pushSlashCommands();
+			return true;
 		} catch (err) {
 			this.emit({
 				type: "notice",
@@ -8893,6 +9143,7 @@ export class ClientSession {
 				text: `强制中断失败：${(err as Error).message}`,
 				textEn: `Force-stop failed: ${(err as Error).message}`,
 			});
+			return false;
 		}
 	}
 
@@ -9594,7 +9845,7 @@ export class ClientSession {
 		}
 		// 当前打开对话变了 → 插件重拉（轨迹视图切会话后即刷新，不等轮询）。
 		this.notifyConversationChanged();
-		this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3: performance.now() } : null, ack(true));
+		this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3: performance.now(), reused: true } : null, ack(true));
 	}
 
 	/** 左栏「运行的对话」的展示口径（issue #140）。
@@ -9678,6 +9929,8 @@ export class ClientSession {
 						return {};
 					}
 				})(),
+				...(conv.collabWaiting ? { collabWaiting: true as const } : {}),
+				...(conv.lastRunKind ? { lastRunKind: conv.lastRunKind, lastRunAt: conv.lastRunAt ?? 0 } : {}),
 				// 子代理带 error 标记：左栏红点提示（普通对话不参与）。
 				...(conv.isSubagent ? this.subagentRunOutcome(conv) : {}),
 				// 等答复的问卷：左栏「?」角标（主对话/子代理各自挂名下，切过去即可回答）。
@@ -9738,6 +9991,12 @@ export class ClientSession {
 	private sessionInfosCache: { key: string; infos: SessionInfo[]; at: number } | null = null;
 	private sessionReads = new Map<string, Promise<SessionInfo[]>>();
 	private static readonly SESSION_INFO_CACHE_TTL = 3000;
+	/** Directory-stat fingerprint cache for the left list. Stores only lightweight
+	 * summaries (never allMessagesText/images); unchanged directories avoid
+	 * re-reading session bodies. Any change falls back to authoritative SDK list. */
+	private sessionDirFingerprintCache?: Map<string, { signal: string; entries: CachedSessionSummary[] }>;
+	private sessionDirFingerprintDisabled = new Set<string>();
+	private lastEmittedSessions = new Map<string, SessionSummary[]>();
 
 	/** 轻量摘要缓存：按 cwd 保存最近一次列表的摘要路径，按路径保存归档/置顶所需摘要。
 	 *  不缓存 SessionInfo.allMessagesText，避免多项目展开时内存膨胀。 */
@@ -9815,12 +10074,12 @@ export class ClientSession {
 		return parsed;
 	}
 
-	private async loadSessionInfos(cwd = this.cwd): Promise<SessionInfo[]> {
+	private async loadSessionInfos(cwd = this.cwd, force = false): Promise<SessionInfo[]> {
 		const root = piSessionsRoot();
 		const key = JSON.stringify([root, cwd]);
 		const now = Date.now();
 		const c = this.sessionInfosCache;
-		if (c && c.key === key && now - c.at < ClientSession.SESSION_INFO_CACHE_TTL) return c.infos;
+		if (!force && c && c.key === key && now - c.at < ClientSession.SESSION_INFO_CACHE_TTL) return c.infos;
 		const reads = this.sessionReads;
 		const pending = reads.get(key);
 		if (pending) return pending;
@@ -9837,6 +10096,166 @@ export class ClientSession {
 		return read;
 	}
 
+	/** Resolve the directory the SDK list scans for this project and its cache key. */
+	private sessionListDirInfo(cwd: string): { dir: string; customRoot: boolean; key: string } {
+		const root = piSessionsRoot();
+		const resolvedCwd = resolve(cwd);
+		if (root) {
+			return {
+				dir: resolve(root),
+				customRoot: true,
+				key: JSON.stringify(["custom", resolve(root), resolvedCwd]),
+			};
+		}
+		const safe = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+		return {
+			dir: join(this.agentDir, "sessions", safe),
+			customRoot: false,
+			key: JSON.stringify(["default", resolve(this.agentDir), resolvedCwd]),
+		};
+	}
+
+	/** Cheap directory fingerprint: file names + size + ns mtime/ctime + dev/ino.
+	 * No transcript body is read here. */
+	private fingerprintSessionDir(
+		cwd: string,
+	): { ok: true; signal: string; files: string[] } | { ok: false; error: string } {
+		const info = this.sessionListDirInfo(cwd);
+		let names: string[];
+		try {
+			names = readdirSync(info.dir, { withFileTypes: true })
+				.filter((entry) => (entry.isFile() || entry.isSymbolicLink()) && String(entry.name).endsWith(".jsonl"))
+				.map((entry) => String(entry.name))
+				.sort();
+		} catch (err) {
+			const code = (err as NodeJS.ErrnoException).code;
+			if (code === "ENOENT" && !info.customRoot) return { ok: true, signal: "", files: [] };
+			return { ok: false, error: err instanceof Error ? err.message : String(err) };
+		}
+		const parts: string[] = [];
+		const files: string[] = [];
+		for (const name of names) {
+			const abs = join(info.dir, name);
+			try {
+				const st = statSync(abs, { bigint: true });
+				parts.push(`${name}:${st.dev}:${st.ino}:${st.size}:${st.mtimeNs}:${st.ctimeNs}`);
+				files.push(abs);
+			} catch (err) {
+				return { ok: false, error: err instanceof Error ? err.message : String(err) };
+			}
+		}
+		return { ok: true, signal: parts.join("|"), files };
+	}
+
+	private rememberSessionDirFingerprint(key: string, value: { signal: string; entries: CachedSessionSummary[] }): void {
+		const cache = (this.sessionDirFingerprintCache ??= new Map());
+		cache.delete(key);
+		cache.set(key, value);
+		while (cache.size > ClientSession.SESSION_SUMMARY_CACHE_MAX_CWDS) {
+			const oldest = cache.keys().next().value;
+			if (oldest === undefined) break;
+			cache.delete(oldest);
+		}
+	}
+
+	private disableSessionDirFingerprint(key: string): void {
+		(this.sessionDirFingerprintDisabled ??= new Set()).add(key);
+		this.sessionDirFingerprintCache?.delete(key);
+	}
+
+	/** Synchronous fingerprint-cache hit check for list refreshes (keeps metadata
+	 * refresh ordering stable without reading any transcript body). */
+	private cachedSessionSummariesForList(cwd: string): CachedSessionSummary[] | null {
+		const info = this.sessionListDirInfo(cwd);
+		if (this.sessionDirFingerprintDisabled?.has(info.key)) return null;
+		const before = this.fingerprintSessionDir(cwd);
+		if (!before.ok) return null;
+		const cached = this.sessionDirFingerprintCache?.get(info.key);
+		return cached && cached.signal === before.signal ? cached.entries : null;
+	}
+
+	/** Lightweight list summaries: reuse cached summaries when directory stats are
+	 * unchanged (zero transcript body reads); any change/error goes back to the
+	 * authoritative SDK list (full refresh, never a fake one-file parse). */
+	private async loadSessionSummariesForList(cwd = this.cwd): Promise<CachedSessionSummary[]> {
+		const info = this.sessionListDirInfo(cwd);
+		const toRows = (infos: SessionInfo[]): CachedSessionSummary[] =>
+			infos.map((s) => ({ summary: sessionSummary(s), cwd: typeof s.cwd === "string" ? s.cwd : "" }));
+		if (this.sessionDirFingerprintDisabled?.has(info.key)) {
+			return toRows(await this.loadSessionInfos(cwd, true));
+		}
+		const before = this.fingerprintSessionDir(cwd);
+		if (!before.ok) {
+			// Permission/stat anomaly: disable the new cache for this project and
+			// fall back to the SDK path.
+			this.disableSessionDirFingerprint(info.key);
+			return toRows(await this.loadSessionInfos(cwd, true));
+		}
+		const cached = this.sessionDirFingerprintCache?.get(info.key);
+		if (cached && cached.signal === before.signal) return cached.entries;
+		const prevEntries = cached?.entries ?? [];
+		const finalizeStable = (
+			infos: SessionInfo[],
+			fingerprint: { signal: string; files: string[] },
+		): CachedSessionSummary[] => {
+			const rows = toRows(infos);
+			const parsedPaths = new Set(rows.map((r) => resolve(r.summary.path)));
+			const existingPaths = new Set(fingerprint.files.map((p) => resolve(p)));
+			// SDK list may silently return []/partial when a JSONL is truncated or
+			// temporarily half-written. If previously valid files still exist on
+			// disk but disappeared from the SDK result, keep their last valid
+			// summaries, do not poison the cache, and allow a later retry.
+			const missingExisting = prevEntries.filter((entry) => {
+				const path = resolve(entry.summary.path);
+				return existingPaths.has(path) && !parsedPaths.has(path);
+			});
+			if (missingExisting.length > 0) {
+				this.sessionInfosCache = null;
+				const merged = new Map<string, CachedSessionSummary>();
+				for (const row of rows) merged.set(resolve(row.summary.path), row);
+				for (const entry of missingExisting) merged.set(resolve(entry.summary.path), entry);
+				return [...merged.values()].sort((a, b) => b.summary.modified - a.summary.modified);
+			}
+			// Default per-project dir with files present but zero parseable
+			// sessions is also a transient corruption; don't cache an empty list.
+			if (rows.length === 0 && fingerprint.files.length > 0 && !info.customRoot) {
+				this.sessionInfosCache = null;
+				return prevEntries.filter((entry) => existingPaths.has(resolve(entry.summary.path)));
+			}
+			this.rememberSessionDirFingerprint(info.key, { signal: fingerprint.signal, entries: rows });
+			return rows;
+		};
+		let infos: SessionInfo[];
+		try {
+			infos = await this.loadSessionInfos(cwd, true);
+		} catch (err) {
+			this.disableSessionDirFingerprint(info.key);
+			throw err;
+		}
+		const after = this.fingerprintSessionDir(cwd);
+		if (!after.ok) {
+			this.disableSessionDirFingerprint(info.key);
+			return toRows(infos);
+		}
+		if (after.signal !== before.signal) {
+			// Directory changed while the SDK was reading: re-read once; cache only
+			// when the surrounding fingerprint is stable.
+			let retryInfos: SessionInfo[];
+			try {
+				retryInfos = await this.loadSessionInfos(cwd, true);
+			} catch (err) {
+				this.disableSessionDirFingerprint(info.key);
+				throw err;
+			}
+			const retryAfter = this.fingerprintSessionDir(cwd);
+			if (retryAfter.ok && retryAfter.signal === after.signal) {
+				return finalizeStable(retryInfos, retryAfter);
+			}
+			return toRows(retryInfos);
+		}
+		return finalizeStable(infos, after);
+	}
+
 	/** Session files on disk changed (delete / new-transcript) — drop the brief
 	 *  TTL fridge so the NEXT listing re-reads the directory instead of serving
 	 *  the pre-mutation snapshot (delete-then-refresh commonly runs inside the
@@ -9846,6 +10265,7 @@ export class ClientSession {
 		this.sessionReads = new Map();
 		this.sessionListCache = undefined;
 		this.sessionSummaryCache = undefined;
+		this.sessionDirFingerprintCache = undefined;
 	}
 
 	/** Push the persisted session list to the client (client-requested). */
@@ -9944,20 +10364,25 @@ export class ClientSession {
 		let flags: ReturnType<typeof readFlags> | undefined;
 		const push = async (path: string) => {
 			let sessions: SessionSummary[] = [];
-			try {
-				const cached = opts?.metadataOnly ? this.cachedSessionEntries(path) : undefined;
-				if (cached) {
+			let failed = false;
+			const direct = opts?.metadataOnly ? this.cachedSessionSummariesForList(path) : null;
+			if (direct) {
+				if (!flags || flags.reads !== this.sessionReads) flags = readFlags();
+				sessions = this.listSessionEntries(direct, flags.archives, flags.pins, path);
+			} else {
+				try {
+					const rows = await this.loadSessionSummariesForList(path);
 					if (!flags || flags.reads !== this.sessionReads) flags = readFlags();
-					sessions = this.listSessionEntries(cached, flags.archives, flags.pins, path);
-				} else {
-					const infos = await this.loadSessionInfos(path);
-					if (!flags || flags.reads !== this.sessionReads) flags = readFlags();
-					sessions = this.listSessions(infos, flags.archives, flags.pins, path);
+					sessions = this.listSessionEntries(rows, flags.archives, flags.pins, path);
+				} catch {
+					// A failed project read must not suppress the other lists, and must
+					// not replace a previously valid list with an abnormal empty one.
+					failed = true;
+					sessions = this.lastEmittedSessions?.get(`${path}\u0001${cwd}`) ?? [];
 				}
-			} catch {
-				// A failed project read must not suppress the other lists.
 			}
 			if ((this.sessionMetadataEpoch ?? 0) !== epoch) return;
+			if (!failed) (this.lastEmittedSessions ??= new Map()).set(`${path}\u0001${cwd}`, sessions);
 			if (!project && path === cwd && cwd === this.cwd) this.emit({ type: "sessions", sessions });
 			if (this.projectSessionsRequested.has(path)) this.emit({ type: "project_sessions", path, sessions });
 		};
@@ -10133,6 +10558,74 @@ export class ClientSession {
 				level: "error",
 				text: `删除会话失败：${(err as Error).message}`,
 				textEn: `Failed to delete session: ${(err as Error).message}`,
+			});
+		}
+	}
+
+	/** 批量永久删除会话转录（已归档会话批量删除）：整批先校验路径，
+	 *  仍被运行中/后台对话持有的条目跳过并提示；删除后只刷新一次列表。 */
+	async deleteSessions(paths: string[]): Promise<void> {
+		try {
+			if (!Array.isArray(paths) || paths.length === 0) return;
+			const targets: string[] = [];
+			for (const raw of paths) {
+				if (typeof raw !== "string") continue;
+				const trimmed = raw.trim();
+				if (!trimmed) continue;
+				const abs = resolve(trimmed);
+				if (!isInsideSessionsDir(this.agentDir, abs)) {
+					this.emit({
+						type: "notice",
+						level: "error",
+						text: "只能删除会话目录中的对话记录",
+						textEn: "Only transcripts inside the session directory can be deleted",
+					});
+					return;
+				}
+				if (!targets.includes(abs)) targets.push(abs);
+			}
+			if (targets.length === 0) return;
+			const held = (abs: string): boolean =>
+				[...this.convs.values()].some((conv) => {
+					const file = conv.session.sessionFile;
+					return file !== undefined && resolve(file) === abs;
+				});
+			let removed = 0;
+			let skipped = 0;
+			for (const abs of targets) {
+				// 活动或后台对话仍持有转录时不硬删，避免撕掉运行中会话的文件。
+				if (held(abs)) {
+					skipped++;
+					continue;
+				}
+				rmSync(abs, { force: true });
+				this.sessionArchives.set(abs, false);
+				this.sessionPins.set(abs, false);
+				removeTouchSidecar(abs);
+				try {
+					this.drafts.pruneSessionFile(abs);
+				} catch {
+					// ignore
+				}
+				removed++;
+			}
+			if (skipped > 0) {
+				this.emit({
+					type: "notice",
+					level: "warning",
+					text: `有 ${skipped} 个会话正在使用，已跳过删除；请先停止或切换这些对话后再试`,
+					textEn: `Skipped ${skipped} session(s) still in use — stop or switch away from them and retry`,
+				});
+			}
+			if (removed === 0) return;
+			this.invalidateSessionInfos();
+			await Promise.all([this.refreshSessions(), this.refreshSavedSessions("both")]);
+		} catch (err) {
+			this.emit({
+				type: "notice",
+				level: "error",
+				text: `批量删除会话失败：${(err as Error).message}`,
+				textEn: `Failed to delete sessions: ${(err as Error).message}`,
 			});
 		}
 	}
@@ -10906,6 +11399,203 @@ export class ClientSession {
 		return this.runNavigation(seq, opts?.requestId, "session", path, () => this.performSwitchSession(path, opts, seq));
 	}
 
+	/** Open an explicitly tracked, not-yet-persisted collaboration member in
+	 *  the foreground by stable sessionId (pathless synthetic left-panel rows). */
+	switchPendingMemberSession(sessionId: string, opts?: { traceId?: string; requestId?: number }): Promise<void> {
+		const sid = String(sessionId ?? "").trim();
+		const seq = this.nextNavigationSeq();
+		return this.runNavigation(seq, opts?.requestId, "session", sid, () =>
+			this.performSwitchPendingMember(sid, opts, seq),
+		);
+	}
+
+	private async performSwitchPendingMember(
+		sessionId: string,
+		opts: { traceId?: string; requestId?: number } | undefined,
+		seq: number,
+	): Promise<void> {
+		const requestId = opts?.requestId;
+		const ack = (ok: boolean) =>
+			requestId !== undefined ? { requestId, ok, kind: "session" as const, target: sessionId } : null;
+		if (this.quiesceBlocked()) {
+			if (requestId !== undefined) this.flushSwitchSnapshot(null, ack(false));
+			return;
+		}
+		const existing = [...this.convs.values()].find((c) => {
+			try {
+				return c.session.sessionId === sessionId;
+			} catch {
+				return false;
+			}
+		});
+		if (existing) {
+			if (existing.id === this.activeId) {
+				if (requestId !== undefined) this.flushSwitchSnapshot(null, ack(true));
+				return;
+			}
+			await this.performSwitchConversation(existing.id, opts, seq);
+			return;
+		}
+		const meta = sessionId ? (this.collabPendingMemberReader?.(this.cwd, sessionId) ?? null) : null;
+		if (!meta || meta.sessionId !== sessionId) {
+			this.emit({
+				type: "notice",
+				level: "error",
+				text: "成员会话不存在或尚未保存，无法打开",
+				textEn: "The member session does not exist or has not been saved yet and cannot be opened",
+			});
+			if (requestId !== undefined) this.flushSwitchSnapshot(null, ack(false));
+			return;
+		}
+		const targetCwd = meta.cwd || this.cwd;
+		if (!sameCwd(targetCwd, this.cwd) && !this.isKnownProject(targetCwd)) {
+			this.emit({
+				type: "notice",
+				level: "error",
+				text: "成员会话不属于当前项目，无法打开",
+				textEn: "The member session does not belong to the current project and cannot be opened",
+			});
+			if (requestId !== undefined) this.flushSwitchSnapshot(null, ack(false));
+			return;
+		}
+		if (meta.sessionFile) {
+			try {
+				const owner = this.findSessionOwner?.(resolve(meta.sessionFile));
+				if (owner && owner.isStreaming) {
+					this.emit({
+						type: "notice",
+						level: "warning",
+						text: `该成员会话正在另一处运行中（「${owner.title}」），已停止打开。请等它结束后再试，或回到原窗口继续。`,
+						textEn: `This member session is running in another window ("${owner.title}"); opening it here was blocked.`,
+					});
+					this.flushSwitchSnapshot(null, ack(false));
+					return;
+				}
+			} catch {
+				// ignore owner probe errors
+			}
+		}
+		const traceId = opts?.traceId;
+		const t2 = traceId ? performance.now() : 0;
+		let t3 = t2;
+		let switchOk = false;
+		let openedRuntime: AgentSessionRuntime | null = null;
+		let openedTerminals: TerminalManager | null = null;
+		try {
+			const conversationId = this.nextConversationId();
+			openedTerminals = this.makeTerminalManager(conversationId, targetCwd);
+			const sessionManager = SessionManager.create(targetCwd, undefined, { id: sessionId });
+			if (meta.sessionFile) {
+				(sessionManager as unknown as { sessionFile?: string }).sessionFile = meta.sessionFile;
+			}
+			if (sessionManager.getSessionId() !== sessionId) {
+				throw new Error(`会话 ID 不匹配（期望 ${sessionId}，实际 ${sessionManager.getSessionId() || "未知"}）`);
+			}
+			openedRuntime = await createAgentSessionRuntime(
+				this.makeRuntimeFactory(openedTerminals, undefined, conversationId),
+				{ cwd: targetCwd, agentDir: this.agentDir, sessionManager },
+			);
+			if (openedRuntime.session.sessionId !== sessionId) {
+				throw new Error(`会话 ID 不匹配（期望 ${sessionId}，实际 ${openedRuntime.session.sessionId || "未知"}）`);
+			}
+			t3 = traceId ? performance.now() : 0;
+			if (!this.isLatestNavigation(seq)) {
+				openedTerminals.killAll();
+				await openedRuntime.dispose().catch(() => {});
+				openedRuntime = null;
+				openedTerminals = null;
+				return;
+			}
+			const oldListed = this.conv.listed;
+			const displaced = this.displaceActive();
+			const openInProject =
+				[...this.convs.values()].filter((c) => c.cwd === targetCwd && !c.isSubagent).length +
+				(this.pendingCollabOpens?.(targetCwd) ?? 0) +
+				1 -
+				(displaced?.cwd === targetCwd && !displaced?.isSubagent ? 1 : 0);
+			if (openInProject > MAX_OPEN_CONVERSATIONS) {
+				this.conv.listed = oldListed;
+				openedTerminals.killAll();
+				await openedRuntime.dispose();
+				openedRuntime = null;
+				openedTerminals = null;
+				this.emit({
+					type: "notice",
+					level: "warning",
+					text: `当前项目运行的对话已达上限（${MAX_OPEN_CONVERSATIONS} 个），请先打开某个对话并离开（不继续对话）以移出列表`,
+					textEn: `This project already has the max open conversations (${MAX_OPEN_CONVERSATIONS}). Open one and leave it (without continuing) to remove it from the list`,
+				});
+				this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3 } : null, ack(false));
+				return;
+			}
+			const conv = this.makeConversation(openedRuntime, conversationId, openedTerminals);
+			conv.listed = true;
+			const title = String(meta.title ?? "").trim();
+			if (title) {
+				conv.title = title;
+				try {
+					const sm = conv.session.sessionManager as unknown as { appendSessionInfo?: (n: string) => unknown };
+					sm.appendSessionInfo?.(title);
+				} catch {
+					// naming best effort
+				}
+			}
+			this.applySavedMemberPrefs(conv);
+			conv.promptedSinceActive = false;
+			this.convs.set(conv.id, conv);
+			this.activeId = conv.id;
+			openedRuntime = null;
+			openedTerminals = null;
+			if (displaced) this.removeConversation(displaced.id);
+			await this.bindSession();
+			this.cwd = targetCwd;
+			await this.restoreProjectProviderKeysForCwd(targetCwd);
+			await this.restoreProjectModelForCwd(targetCwd);
+			if (meta.model) {
+				const slash = meta.model.indexOf("/");
+				if (slash > 0 && slash < meta.model.length - 1) {
+					const provider = meta.model.slice(0, slash);
+					const id = meta.model.slice(slash + 1);
+					const model = this.runtime.services.modelRuntime.getModel(provider, id);
+					if (model) {
+						try {
+							await this.restoreKeyForModel(meta.model, targetCwd);
+							await conv.session.setModel(model);
+						} catch {
+							// keep project/default model when pending hint unavailable
+						}
+					}
+				}
+			}
+			if (meta.thinkingLevel) {
+				try {
+					conv.session.setThinkingLevel(meta.thinkingLevel as Parameters<AgentSession["setThinkingLevel"]>[0]);
+				} catch {
+					// unsupported thinking level
+				}
+			}
+			conv.lastActiveAt = Date.now();
+			this.notifyLeafChanged(conv);
+			this.webUi.refresh();
+			this.emitConversations();
+			this.goalSvc.emitGoalStatus();
+			this.pushTerminals();
+			void this.pushSlashCommands();
+			this.notifyConversationChanged();
+			switchOk = true;
+		} catch (err) {
+			openedTerminals?.killAll();
+			if (openedRuntime) await openedRuntime.dispose().catch(() => {});
+			this.emit({
+				type: "notice",
+				level: "error",
+				text: `打开成员会话失败：${(err as Error).message}`,
+				textEn: `Failed to open member session: ${(err as Error).message}`,
+			});
+		}
+		this.flushSwitchSnapshot(traceId ? { id: traceId, t2, t3 } : null, ack(switchOk));
+	}
+
 	private async performSwitchSession(
 		path: string,
 		opts: { traceId?: string; requestId?: number } | undefined,
@@ -11325,6 +12015,8 @@ export class ClientSession {
 			targetConv.msgIds.clear();
 			targetConv.idSeqByRoleTs.clear();
 			targetConv.nextMsgId = 1;
+			targetConv.messageIdentity = new WeakMap();
+			targetConv.nextMessageIdentity = 1;
 			targetConv.lastMessagesSig = "";
 			targetConv.lastMessagesArray = [];
 			targetConv.queueSteering = [];
@@ -11416,6 +12108,7 @@ export class ClientSession {
 		messageId: string,
 		text: string,
 		attachments?: Parameters<ClientSession["prompt"]>[1],
+		target?: { conversationId?: string; sessionFile?: string; sessionId?: string },
 	): Promise<void> {
 		if (this.quiesceBlocked()) return;
 		const trimmed = text.trim();
@@ -11429,6 +12122,33 @@ export class ClientSession {
 			this.flushSnapshot();
 			return;
 		}
+		const targetMismatch = (): boolean => {
+			if (target?.conversationId && target.conversationId !== this.activeId) return true;
+			try {
+				if (target?.sessionId && (this.session.sessionId ?? "") !== target.sessionId) return true;
+				if (target?.sessionFile) {
+					const currentFile = this.session.sessionFile;
+					if (!currentFile || resolve(currentFile) !== resolve(target.sessionFile)) return true;
+				}
+			} catch {
+				return true;
+			}
+			return false;
+		};
+		const rejectStaleTarget = (): void => {
+			this.emit({
+				type: "notice",
+				level: "warning",
+				text: "编辑重发已失效：目标会话已切换或内容已变化，请重新打开原会话后再编辑。",
+				textEn:
+					"Edit-and-reask expired: the target conversation changed — reopen the original conversation and edit again.",
+			});
+			this.flushSnapshot();
+		};
+		if (targetMismatch()) {
+			rejectStaleTarget();
+			return;
+		}
 		const entryId = this.resolveUserMessageEntryId(messageId);
 		if (!entryId) {
 			this.emit({
@@ -11439,6 +12159,47 @@ export class ClientSession {
 			});
 			this.flushSnapshot();
 			return;
+		}
+		// Validate and build the whole attachment group BEFORE forking: a failed
+		// attachment must not fork the branch or silently degrade to text-only.
+		let preparedAsides: Awaited<ReturnType<typeof buildAttachmentMessages>> | undefined;
+		if (attachments && attachments.length > 0) {
+			try {
+				preparedAsides = await buildAttachmentMessages(
+					{
+						cwd: this.conv.cwd,
+						clientId: this.clientId,
+						emit: (msg) => this.emit(msg),
+						settings: this.settingsSvc.current,
+						session: this.session,
+						getLang: () => this.getLang(),
+					},
+					attachments,
+				);
+			} catch (err) {
+				this.emit({
+					type: "notice",
+					level: "error",
+					text: `编辑重问附件校验失败：${(err as Error).message}`,
+					textEn: `Edit attachment validation failed: ${(err as Error).message}`,
+				});
+				this.flushSnapshot();
+				return;
+			}
+			if (preparedAsides.length !== attachments.length) {
+				this.emit({
+					type: "notice",
+					level: "error",
+					text: "部分附件无法恢复，已取消编辑重问，未发送任何内容。",
+					textEn: "Some attachments could not be restored — edit cancelled; nothing was sent.",
+				});
+				this.flushSnapshot();
+				return;
+			}
+			if (targetMismatch()) {
+				rejectStaleTarget();
+				return;
+			}
 		}
 		try {
 			// Preserve the model the user had selected — fork() seeds a new
@@ -11475,7 +12236,7 @@ export class ClientSession {
 					// model no longer supports previous thinking level
 				}
 			}
-			await this.prompt(trimmed, attachments);
+			await this.prompt(trimmed, attachments, false, preparedAsides);
 			this.emit({
 				type: "notice",
 				level: "info",
@@ -12308,6 +13069,7 @@ export class ClientSession {
 	collabConvBusy(convId: string): boolean {
 		const conv = this.convs.get(convId);
 		if (!conv) return false;
+		if (conv.collabDelivery && !conv.collabDelivery.settled) return true;
 		try {
 			if (conv.session.isStreaming) return true;
 		} catch {
@@ -12315,6 +13077,17 @@ export class ClientSession {
 			return true;
 		}
 		return !!this.collabPending(convId);
+	}
+
+	/** Mark/unmark the main session as blocked inside collab_wait (UI clock icon). */
+	setCollabWaitingForPlugins(convId: string, waiting: boolean): boolean {
+		const conv = this.convs.get(convId);
+		if (!conv) return false;
+		const next = waiting ? true : undefined;
+		if (conv.collabWaiting === next) return true;
+		conv.collabWaiting = next;
+		this.emitConversations();
+		return true;
 	}
 
 	/** Is this workspace path one of the projects this client has opened (or its active cwd)? */
@@ -12502,10 +13275,16 @@ export class ClientSession {
 			conv.collabTaskId = undefined;
 			conv.collabTaskStartedAt = undefined;
 			conv.collabTaskInstruction = undefined;
+			conv.collabTaskInputMessage = undefined;
+			conv.collabTaskInputTaskId = undefined;
+			conv.collabTaskInputEntryId = undefined;
+			conv.collabDelivery = undefined;
 			conv.uiMessageCache.clear();
 			conv.msgIds.clear();
 			conv.idSeqByRoleTs.clear();
 			conv.nextMsgId = 1;
+			conv.messageIdentity = new WeakMap();
+			conv.nextMessageIdentity = 1;
 			conv.lastMessagesSig = "";
 			conv.lastMessagesArray = [];
 			conv.unsubscribe = conv.session.subscribe((event) => this.onEvent(conv, event));
@@ -12623,6 +13402,7 @@ export class ClientSession {
 	}
 
 	private collabSessionBusy(conv: Conversation): boolean {
+		if (conv.collabDelivery && !conv.collabDelivery.settled) return true;
 		try {
 			return conv.session.isStreaming || conv.session.isCompacting;
 		} catch {
@@ -12661,6 +13441,24 @@ export class ClientSession {
 		return null;
 	}
 
+	/** Notify the collaboration service once a member's session file exists on disk. */
+	private notifyCollabMemberPersisted(conv: Conversation): void {
+		try {
+			let file = "";
+			let sid = "";
+			try {
+				file = conv.session.sessionFile ?? "";
+				sid = conv.session.sessionId ?? "";
+			} catch {
+				return;
+			}
+			if (!file || !sid || !existsSync(file)) return;
+			this.collabMemberPersistedNotifier?.(conv.cwd, sid);
+		} catch {
+			// best effort
+		}
+	}
+
 	/** Notify the collaboration service that a member's pending state changed. */
 	private notifyCollabPending(convId: string): void {
 		if (!convId) return;
@@ -12674,7 +13472,12 @@ export class ClientSession {
 		}
 		if (!sid) return;
 		try {
-			this.onCollabEvent?.({ kind: "pending", conversationId: convId, sessionId: sid });
+			this.onCollabEvent?.({
+				kind: "pending",
+				conversationId: convId,
+				sessionId: sid,
+				...(conv.collabTaskId ? { taskId: conv.collabTaskId } : {}),
+			});
 		} catch {
 			// best effort
 		}
@@ -12793,11 +13596,20 @@ export class ClientSession {
 			terminals.killAll();
 			throw new Error(`会话 ID 不匹配（期望 ${sessionId}，实际 ${openedId || "未知"}）`);
 		}
+		if (!sameCwd(sessionManager.getCwd(), cwd)) {
+			terminals.killAll();
+			throw new Error("会话不属于当前项目或身份无法确认");
+		}
 		const runtime = await createAgentSessionRuntime(this.makeRuntimeFactory(terminals, undefined, conversationId), {
 			cwd,
 			agentDir: this.agentDir,
 			sessionManager,
 		});
+		if (runtime.session.sessionId !== sessionId) {
+			terminals.killAll();
+			await runtime.dispose().catch(() => {});
+			throw new Error(`会话 ID 不匹配（期望 ${sessionId}，实际 ${runtime.session.sessionId || "未知"}）`);
+		}
 		if (!this.sharedModelRuntime) this.sharedModelRuntime = runtime.services.modelRuntime;
 		const conv = this.makeConversation(runtime, conversationId, terminals);
 		conv.listed = true;
@@ -12813,9 +13625,109 @@ export class ClientSession {
 		this.applySavedMemberPrefs(conv);
 		this.collabApplyPolicy(conv.id, opts.policy);
 		this.notifyLeafChanged(conv);
+		this.notifyCollabMemberPersisted(conv);
 		this.invalidateSessionInfos();
 		this.emitConversations();
 		return { convId: conv.id, sessionId: conv.session.sessionId };
+	}
+
+	/** Re-open an explicitly tracked, not-yet-persisted new member with its
+	 *  original sessionId (and original session file path when known). Never
+	 *  falls back to recent sessions or creates a different identity. */
+	async collabOpenPendingSession(
+		cwd: string,
+		meta: PendingMemberMeta,
+		opts: { policy?: { permissionPreset?: string; agentPreset?: string } } = {},
+	): Promise<{ convId: string; sessionId: string; sessionFile?: string }> {
+		const sessionId = String(meta.sessionId ?? "").trim();
+		if (!sessionId) throw new Error("未保存成员缺少会话 ID");
+		if (!sameCwd(meta.cwd || cwd, cwd)) throw new Error("未保存成员不属于当前项目");
+		const existing = this.collabFindConv(sessionId);
+		if (existing) {
+			this.collabApplyPolicy(existing.convId, opts.policy);
+			return { convId: existing.convId, sessionId };
+		}
+		const conversationId = this.nextConversationId();
+		const terminals = this.makeTerminalManager(conversationId, cwd);
+		let runtime: AgentSessionRuntime | null = null;
+		try {
+			const sessionManager = SessionManager.create(cwd, undefined, { id: sessionId });
+			if (meta.sessionFile) {
+				(sessionManager as unknown as { sessionFile?: string }).sessionFile = meta.sessionFile;
+			}
+			if (sessionManager.getSessionId() !== sessionId) {
+				throw new Error(`会话 ID 不匹配（期望 ${sessionId}，实际 ${sessionManager.getSessionId() || "未知"}）`);
+			}
+			runtime = await createAgentSessionRuntime(this.makeRuntimeFactory(terminals, undefined, conversationId), {
+				cwd,
+				agentDir: this.agentDir,
+				sessionManager,
+			});
+			if (runtime.session.sessionId !== sessionId) {
+				throw new Error(`会话 ID 不匹配（期望 ${sessionId}，实际 ${runtime.session.sessionId || "未知"}）`);
+			}
+			if (!this.sharedModelRuntime) this.sharedModelRuntime = runtime.services.modelRuntime;
+			const conv = this.makeConversation(runtime, conversationId, terminals);
+			conv.listed = true;
+			const title = String(meta.title ?? "").trim();
+			if (title) {
+				try {
+					const sm = conv.session.sessionManager as unknown as { appendSessionInfo?: (n: string) => unknown };
+					sm.appendSessionInfo?.(title);
+					conv.title = title;
+				} catch {
+					conv.title = title;
+				}
+			}
+			if (meta.model) {
+				const slash = meta.model.indexOf("/");
+				if (slash > 0 && slash < meta.model.length - 1) {
+					const provider = meta.model.slice(0, slash);
+					const id = meta.model.slice(slash + 1);
+					const m = this.sharedModelRuntime?.getModel(provider, id);
+					if (m) {
+						try {
+							await this.restoreKeyForModel(meta.model, cwd);
+							await conv.session.setModel(m);
+						} catch {
+							// keep default model when unavailable
+						}
+					}
+				}
+			}
+			if (meta.thinkingLevel) {
+				try {
+					conv.session.setThinkingLevel(meta.thinkingLevel as Parameters<AgentSession["setThinkingLevel"]>[0]);
+				} catch {
+					// unsupported by model
+				}
+			}
+			this.convs.set(conv.id, conv);
+			conv.unsubscribe = conv.session.subscribe((event) => this.onEvent(conv, event));
+			this.applyRetryOverrides();
+			this.applyCompactionOverrides();
+			try {
+				this.applyToolGating(conv.session, conv.agentPreset);
+			} catch {
+				// best effort
+			}
+			this.applySavedMemberPrefs(conv);
+			this.collabApplyPolicy(conv.id, opts.policy);
+			this.notifyLeafChanged(conv);
+			this.invalidateSessionInfos();
+			this.emitConversations();
+			let sessionFile: string | undefined;
+			try {
+				sessionFile = conv.session.sessionFile ?? undefined;
+			} catch {
+				sessionFile = undefined;
+			}
+			return { convId: conv.id, sessionId: conv.session.sessionId, ...(sessionFile ? { sessionFile } : {}) };
+		} catch (err) {
+			terminals.killAll();
+			if (runtime) await runtime.dispose().catch(() => {});
+			throw err;
+		}
 	}
 
 	/** Create a brand-new ordinary persisted session as a background member. */
@@ -12827,7 +13739,15 @@ export class ClientSession {
 			thinkingLevel?: string;
 			policy?: { permissionPreset?: string; agentPreset?: string };
 		} = {},
-	): Promise<{ convId: string; sessionId: string; conversationId: string }> {
+	): Promise<{
+		convId: string;
+		sessionId: string;
+		conversationId: string;
+		title: string;
+		sessionFile?: string;
+		model?: string;
+		thinkingLevel?: string;
+	}> {
 		const conversationId = `conv-${randomUUID().slice(0, 8)}`;
 		const terminals = this.makeTerminalManager(conversationId, cwd);
 		const sessionManager = SessionManager.create(cwd);
@@ -12884,8 +13804,23 @@ export class ClientSession {
 		this.notifyLeafChanged(conv);
 		this.saveCollabPrefs(conv.id, true);
 		this.invalidateSessionInfos();
-		this.emitConversations();
-		return { convId: conv.id, sessionId: conv.session.sessionId, conversationId };
+		// Do NOT emit the conversation before the relation exists: the service
+		// commits the link first, then dispatchTask emits it under the parent.
+		let sessionFile: string | undefined;
+		try {
+			sessionFile = conv.session.sessionFile ?? undefined;
+		} catch {
+			sessionFile = undefined;
+		}
+		return {
+			convId: conv.id,
+			sessionId: conv.session.sessionId,
+			conversationId,
+			title: conv.title,
+			...(sessionFile ? { sessionFile } : {}),
+			...(opts.model ? { model: opts.model } : {}),
+			...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+		};
 	}
 
 	/** Deliver a collaboration task as an ordinary user message. Returns as soon
@@ -12894,28 +13829,118 @@ export class ClientSession {
 		const conv = this.convs.get(convId);
 		if (!conv) throw new Error("成员会话未打开");
 		if (conv.session.isStreaming) throw new Error("成员会话正在运行");
+		if (conv.collabDelivery && !conv.collabDelivery.settled) throw new Error("成员会话正在准备上一轮任务");
+		const sid = conv.session.sessionId;
 		conv.collabTaskId = taskId;
 		conv.collabTaskStartedAt = Date.now();
 		conv.collabTaskInstruction = text;
+		conv.collabTaskInputMessage = undefined;
+		conv.collabTaskInputTaskId = undefined;
+		conv.collabTaskInputEntryId = undefined;
+		conv.lastRunKind = "collab";
+		conv.lastRunAt = Date.now();
+		const delivery: NonNullable<Conversation["collabDelivery"]> = {
+			taskId,
+			settled: false,
+			canceled: false,
+			runStarted: false,
+		};
+		conv.collabDelivery = delivery;
+		// Guard the pre-start window: if the task is stopped while extension input
+		// hooks / before-agent-start are still pending, skip the actual agent prompt
+		// when it eventually reaches the SDK (no transcript write, no model call).
+		const agentObj = conv.session.agent as unknown as { prompt?: (...args: unknown[]) => Promise<unknown> };
+		const originalPrompt = typeof agentObj?.prompt === "function" ? agentObj.prompt : undefined;
+		let wrappedPrompt: ((...args: unknown[]) => Promise<unknown>) | undefined;
+		if (originalPrompt) {
+			const boundPrompt = originalPrompt.bind(agentObj);
+			wrappedPrompt = (...args: unknown[]) => {
+				if (delivery.canceled) return Promise.resolve();
+				return boundPrompt(...args);
+			};
+			try {
+				agentObj.prompt = wrappedPrompt;
+			} catch {
+				wrappedPrompt = undefined;
+			}
+		}
+		const cleanup = (): boolean => {
+			delivery.settled = true;
+			if (originalPrompt && wrappedPrompt && agentObj.prompt === wrappedPrompt) {
+				try {
+					agentObj.prompt = originalPrompt;
+				} catch {
+					// ignore
+				}
+			}
+			const owned = conv.collabDelivery === delivery;
+			if (owned) {
+				conv.collabDelivery = undefined;
+				if (conv.collabTaskId === taskId) {
+					conv.collabTaskId = undefined;
+					conv.collabTaskStartedAt = undefined;
+					conv.collabTaskInstruction = undefined;
+				}
+				conv.collabTaskInputMessage = undefined;
+				conv.collabTaskInputTaskId = undefined;
+				conv.collabTaskInputEntryId = undefined;
+				try {
+					this.collabReleaseIdle(conv.id);
+				} catch {
+					// best effort
+				}
+			}
+			return owned;
+		};
 		conv.pendingTask = text;
 		conv.pendingTaskFull = text;
 		conv.pendingTaskAt = Date.now();
-		const sendPromise = conv.session.sendUserMessage(text);
-		void Promise.resolve(sendPromise).catch((err) => {
-			try {
-				this.onCollabEvent?.({
-					kind: "run_end",
-					conversationId: conv.id,
-					sessionId: conv.session.sessionId,
-					runId: this.convRunIds.get(conv.id),
-					outcome: "failed",
-					errorCode: "DISPATCH_FAILED",
-					text: String((err as Error)?.message ?? err),
-				});
-			} catch {
-				// best effort
-			}
-		});
+		this.emitConversations();
+		let sendPromise: Promise<unknown>;
+		try {
+			sendPromise = Promise.resolve(conv.session.sendUserMessage(text));
+		} catch (err) {
+			sendPromise = Promise.reject(err);
+		}
+		void sendPromise.then(
+			() => {
+				if (delivery.settled) return;
+				const started = delivery.runStarted;
+				const canceled = delivery.canceled;
+				const owned = cleanup();
+				if (!owned) return;
+				if (!started) {
+					try {
+						this.onCollabEvent?.({
+							kind: "delivery_settled",
+							conversationId: conv.id,
+							sessionId: sid,
+							taskId,
+							canceled,
+						});
+					} catch {
+						// best effort
+					}
+				}
+			},
+			(err) => {
+				if (delivery.settled) return;
+				const owned = cleanup();
+				if (!owned) return;
+				try {
+					this.onCollabEvent?.({
+						kind: "delivery_settled",
+						conversationId: conv.id,
+						sessionId: sid,
+						taskId,
+						errorCode: "DISPATCH_FAILED",
+						errorMessage: String((err as Error)?.message ?? err),
+					});
+				} catch {
+					// best effort
+				}
+			},
+		);
 	}
 
 	async collabSteerTask(convId: string, text: string): Promise<void> {
@@ -12925,11 +13950,36 @@ export class ClientSession {
 		await conv.session.sendUserMessage(text, { deliverAs: "steer" });
 	}
 
-	async collabAbortTask(convId: string, reason: string): Promise<void> {
+	async collabAbortTask(convId: string, reason: string, taskId?: string): Promise<void> {
 		const conv = this.convs.get(convId);
 		if (!conv) throw new Error("成员会话未打开");
+		const targetTask = taskId ?? conv.collabTaskId;
+		const delivery =
+			conv.collabDelivery && (!targetTask || conv.collabDelivery.taskId === targetTask)
+				? conv.collabDelivery
+				: undefined;
+		if (delivery && !delivery.runStarted) {
+			// Not started yet: cancel the pending delivery. If the SDK is still in
+			// extension input/before-start hooks, isolate the old runtime (prompt
+			// gate guarantees the old prompt never reaches the model/transcript)
+			// and rebuild the SAME member identity so it is immediately reusable.
+			delivery.canceled = true;
+			this.cancelPendingInteractionsFor(convId);
+			if (conv.session.isStreaming || !conv.session.isIdle) {
+				await this.interruptRun(conv, reason);
+				return;
+			}
+			const ok = await this.forceResetConversation(conv, "已取消尚未启动的协作任务", { silent: true });
+			if (!ok) {
+				// Keep the delivery/claim busy and fail closed: never report stopped
+				// nor release write ownership when the member identity could not be
+				// safely restored.
+				throw new Error("无法安全恢复成员会话身份，已保留写入保护");
+			}
+			return;
+		}
 		this.cancelPendingInteractionsFor(convId);
-		if (conv.session.isStreaming || !conv.session.isIdle) {
+		if (conv.session.isStreaming || !conv.session.isIdle || delivery?.runStarted) {
 			await this.interruptRun(conv, reason);
 		} else if (this.collabPending(convId)) {
 			// Pending question/approval without an active stream: cancellation above
@@ -12966,6 +14016,7 @@ export class ClientSession {
 		if (conv.retryState) return;
 		if (this.collabPending(convId)) return;
 		if (conv.goal?.reviewing || conv.wizardRunning) return;
+		if (conv.collabDelivery && !conv.collabDelivery.settled) return;
 		try {
 			const liveTerminals =
 				typeof conv.terminals.countBlockingLive === "function" ? conv.terminals.countBlockingLive() : 0;
@@ -13777,6 +14828,10 @@ export class AgentService {
 		cs.collabMemberPrefsReader = (cwd, sessionId) => this.collaboration?.getMemberPrefs(cwd, sessionId) ?? null;
 		cs.collabMemberPrefsCorruptReader = (cwd, sessionId) =>
 			this.collaboration?.isMemberPrefsCorrupt(cwd, sessionId) ?? false;
+		cs.collabPendingMemberReader = (cwd, sessionId) => this.collaboration?.pendingMemberFor(cwd, sessionId) ?? null;
+		cs.collabMemberPersistedNotifier = (cwd, sessionId) => {
+			void this.collaboration?.noteMemberPersisted(cwd, sessionId);
+		};
 		cs.collabMemberPrefsWriter = (_convId, sessionId, cwd, prefs, explicit, lockOnly) => {
 			const collab = this.collaboration;
 			if (!collab || collab.isMemberPrefsFileCorrupt(cwd)) return;
@@ -13991,6 +15046,16 @@ export class AgentService {
 
 	private sessionLatestLeaf(sessionId: string): string | undefined {
 		return this.sessionLatest.get(sessionId)?.leafId;
+	}
+
+	/** Called by index.ts while a plugin's collab_wait tool is blocked. */
+	setCollabWaitingForPlugins(convId: string | undefined, clientId: string | undefined, waiting: boolean): void {
+		if (!convId) return;
+		const preferred = clientId ? this.clients.get(clientId) : undefined;
+		if (preferred && preferred.setCollabWaitingForPlugins(convId, waiting)) return;
+		for (const cs of this.clients.values()) {
+			if (cs.setCollabWaitingForPlugins(convId, waiting)) return;
+		}
 	}
 
 	private collabCwdKey(cwd: string): string {
@@ -14470,7 +15535,8 @@ export class AgentService {
 				}
 				const infos = await SessionManager.list(cwd, piSessionsRoot());
 				const info = infos.find((s) => s.id === sessionId);
-				if (!info) {
+				const pending = info ? null : (collab?.pendingMemberFor(cwd, sessionId) ?? null);
+				if (!info && !pending) {
 					const err = new Error("成员会话不存在或不属于当前项目") as Error & { code?: string };
 					err.code = "NOT_FOUND";
 					throw err;
@@ -14482,9 +15548,18 @@ export class AgentService {
 				}
 				try {
 					const cs = await pickClient(pinnedClientId ?? opts?.preferClientId);
-					const opened = await openInto(cs, cwd, sessionId, info.path, opts);
+					if (info) {
+						const opened = await openInto(cs, cwd, sessionId, info.path, opts);
+						this.rememberMemberPrefsFromConv(cs, opened.convId, cwd, sessionId, true);
+						return { conversationId: opened.handleId, sessionId };
+					}
+					const opened = await cs.collabOpenPendingSession(cwd, pending!, {
+						...(opts?.policy ? { policy: opts.policy } : {}),
+					});
+					const handleId = this.registerCollabHandle(sessionId, cwd);
+					this.pinCollabHandle(handleId, cs.clientId, opened.convId);
 					this.rememberMemberPrefsFromConv(cs, opened.convId, cwd, sessionId, true);
-					return { conversationId: opened.handleId, sessionId };
+					return { conversationId: handleId, sessionId };
 				} finally {
 					this.releaseCollabOpen(cwd);
 				}
@@ -14517,7 +15592,14 @@ export class AgentService {
 					const handleId = this.registerCollabHandle(created.sessionId, cwd);
 					this.pinCollabHandle(handleId, cs.clientId, created.convId);
 					this.rememberMemberPrefsFromConv(cs, created.convId, cwd, created.sessionId, true);
-					return { conversationId: handleId, sessionId: created.sessionId };
+					return {
+						conversationId: handleId,
+						sessionId: created.sessionId,
+						...(created.title ? { title: created.title } : {}),
+						...(created.sessionFile ? { sessionFile: created.sessionFile } : {}),
+						...(created.model ? { model: created.model } : {}),
+						...(created.thinkingLevel ? { thinkingLevel: created.thinkingLevel } : {}),
+					};
 				} finally {
 					this.releaseCollabOpen(cwd);
 				}
@@ -14532,10 +15614,10 @@ export class AgentService {
 				if (!cur) throw new Error("成员会话不可用");
 				await cur.cs.collabSteerTask(cur.convId, text);
 			},
-			abortTask: async (handleId, reason) => {
+			abortTask: async (handleId, reason, taskId) => {
 				const cur = this.resolveCollabConv(handleId);
 				if (!cur) throw new Error("成员会话不可用");
-				await cur.cs.collabAbortTask(cur.convId, reason);
+				await cur.cs.collabAbortTask(cur.convId, reason, taskId);
 			},
 			isConversationBusy: (handleId) => {
 				const cur = this.resolveCollabConv(handleId);
@@ -14607,7 +15689,7 @@ export class AgentService {
 					cs = orphan.cs;
 					// 先按新 id 重接（首帧 attachSink 的 elsewhere/self-exclusion 依赖它）。
 					this.wireClient(cs, clientId);
-					cs.noteAdopted();
+					cs.noteAdopted(clientId);
 					// 服务重启前记在旧 id 名下的中断记录搬到新 id 名下，尾部
 					// resumeInterrupted 按新 id 消费（只认领一次，不重复恢复）。
 					const inter = this.stateStore.takeInterrupted(orphan.oldId);

@@ -1,7 +1,7 @@
 import { asToolCall, asThinking } from "../activity-turns";
 import type { LiveOutput } from "../live-output";
 import { memo, useEffect, useRef, useState } from "react";
-import { FiCheck, FiChevronDown, FiChevronRight, FiLoader, FiX } from "react-icons/fi";
+import { FiCheck, FiChevronDown, FiChevronRight, FiLoader, FiMinus, FiX } from "react-icons/fi";
 import type { ToolStatus, UiContentBlock, UiMessage } from "../types";
 import { useT } from "../i18n";
 import type { UiSlotEntry } from "../ui-slots";
@@ -27,6 +27,10 @@ interface ActivityGroupProps {
 	liveOutputs: ReadonlyMap<string, LiveOutput>;
 	toolStatuses: ReadonlyMap<string, ToolStatus>;
 	streaming: boolean;
+	/** 整个回合的终止原因（本轮最后一条助手消息）：仅用于收纳栏整体状态，
+	 *  单次工具失败只留在展开后的行内红色标识里。 */
+	stopReason?: string;
+	errorMessage?: string;
 	onKillBash?: () => void;
 	toolImages?: boolean;
 	thinkingWrap?: boolean;
@@ -45,6 +49,8 @@ export const ActivityGroup = memo(function ActivityGroup({
 	liveOutputs,
 	toolStatuses,
 	streaming,
+	stopReason,
+	errorMessage,
 	onKillBash,
 	toolImages,
 	thinkingWrap,
@@ -77,14 +83,15 @@ export const ActivityGroup = memo(function ActivityGroup({
 	const latest = blocks.at(-1);
 	const latestTool = latest ? asToolCall(latest) : null;
 	const currentAction = latestTool ? latestTool.name : t("thinkingNow");
-	const failed = blocks.some((block) => {
-		const tool = asToolCall(block);
-		if (!tool) return false;
-		return toolResults.get(tool.id)?.isError || toolStatuses.get(tool.id)?.isError;
-	});
+	// 收纳栏只反映整轮结局：运行中保持正常状态（工具试错不算异常），
+	// 只有整轮明确异常终止才标红，用户主动停止显示中性已停止。
+	const failed = !streaming && (!!errorMessage?.trim() || stopReason === "error");
+	const stopped = !streaming && !failed && (stopReason === "aborted" || stopReason === "cancelled");
 
 	return (
-		<div className={`activity-group${shown ? " open" : ""}${streaming ? " live" : ""}${failed ? " failed" : ""}`}>
+		<div
+			className={`activity-group${shown ? " open" : ""}${streaming ? " live" : ""}${failed ? " failed" : ""}${stopped ? " stopped" : ""}`}
+		>
 			<button
 				type="button"
 				className="activity-head"
@@ -94,10 +101,16 @@ export const ActivityGroup = memo(function ActivityGroup({
 			>
 				<span className="activity-chevron">{shown ? <FiChevronDown /> : <FiChevronRight />}</span>
 				<span className={`activity-state${streaming ? " running" : failed ? " error" : ""}`}>
-					{streaming ? <FiLoader /> : failed ? <FiX /> : <FiCheck />}
+					{streaming ? <FiLoader /> : failed ? <FiX /> : stopped ? <FiMinus /> : <FiCheck />}
 				</span>
 				<span className="activity-title">
-					{streaming ? t("activityWorking", { action: currentAction }) : t("activityWorked", { duration: elapsed })}
+					{streaming
+						? t("activityWorking", { action: currentAction })
+						: failed
+							? t("activityFailed")
+							: stopped
+								? t("activityStopped")
+								: t("activityWorked", { duration: elapsed })}
 				</span>
 			</button>
 			{shown && (

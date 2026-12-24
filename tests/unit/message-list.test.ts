@@ -191,6 +191,73 @@ it("空首帧保留等待提示，纯思考和工具调用只显示一组工作�
 	expect(box.querySelector(".activity-title")?.textContent).toContain("read");
 });
 
+it("运行中的工具失败不把收纳栏标红，整轮正常结束显示已工作", () => {
+	const { box, render } = mountList();
+	const user = message("u1", "user");
+	const assistant: UiMessage = {
+		id: "a1",
+		role: "assistant",
+		timestamp: 1000,
+		content: [
+			{ type: "toolCall", id: "t1", name: "bash", argumentsText: "{}" },
+			{ type: "toolCall", id: "t2", name: "read", argumentsText: "{}" },
+		],
+	};
+	const results: UiMessage[] = [
+		{
+			id: "r1",
+			role: "toolResult",
+			toolCallId: "t1",
+			isError: true,
+			content: [{ type: "text", text: "boom" }],
+			timestamp: 2000,
+		},
+		{ id: "r2", role: "toolResult", toolCallId: "t2", content: [{ type: "text", text: "ok" }], timestamp: 3000 },
+	];
+	// 运行中：即使已有工具失败，收纳栏仍保持正常蓝色运行态。
+	render([user, assistant, ...results], null, true);
+	expect(box.querySelector(".activity-group.live")).not.toBeNull();
+	expect(box.querySelector(".activity-group.failed")).toBeNull();
+	expect(box.querySelector(".activity-state.running")).not.toBeNull();
+	// 展开后失败的工具行仍保留自己的红色标识。
+	act(() => box.querySelector<HTMLButtonElement>(".activity-head")!.click());
+	expect(box.querySelector(".toolcall .err, .toolcall.err")).not.toBeNull();
+	// 整轮正常结束：不因中途工具失败而标红。
+	render([user, { ...assistant, stopReason: "stop" }, ...results], null, false);
+	expect(box.querySelector(".activity-group.failed")).toBeNull();
+	expect(box.querySelector(".activity-state.error")).toBeNull();
+	expect(box.querySelector(".activity-state.running")).toBeNull();
+	expect(box.querySelector(".activity-title")?.textContent).toMatch(/Worked for|已工作/);
+});
+
+it("只有整轮异常终止才标红，用户主动停止显示已停止", () => {
+	const { box, render } = mountList();
+	const user = message("u1", "user");
+	const assistant: UiMessage = {
+		id: "a1",
+		role: "assistant",
+		timestamp: 1000,
+		content: [{ type: "toolCall", id: "t1", name: "bash", argumentsText: "{}" }],
+	};
+	const result: UiMessage = {
+		id: "r1",
+		role: "toolResult",
+		toolCallId: "t1",
+		content: [{ type: "text", text: "ok" }],
+		timestamp: 2000,
+	};
+	render([user, { ...assistant, stopReason: "error", errorMessage: "provider 500" }, result], null, false);
+	expect(box.querySelector(".activity-group.failed")).not.toBeNull();
+	expect(box.querySelector(".activity-state.error")).not.toBeNull();
+	expect(box.querySelector(".activity-title")?.textContent).toMatch(/Work failed|工作失败/);
+
+	render([user, { ...assistant, stopReason: "aborted" }, result], null, false);
+	expect(box.querySelector(".activity-group.failed")).toBeNull();
+	expect(box.querySelector(".activity-state.error")).toBeNull();
+	expect(box.querySelector(".activity-group.stopped")).not.toBeNull();
+	expect(box.querySelector(".activity-title")?.textContent).toMatch(/Stopped|已停止/);
+});
+
 it("同毫秒的不同正文保留两条，定稿后只留一个失败重试入口", () => {
 	const { box, render, onRetry } = mountList();
 	const first = { ...message("first", "assistant"), timestamp: 10 };

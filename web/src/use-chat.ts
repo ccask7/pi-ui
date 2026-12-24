@@ -60,6 +60,7 @@ import type { SchedulerTaskView } from "./types";
 import { instrumentSwitchMessage, markSwitchSnapshotReceived } from "./switch-perf";
 import { applyProjectOrder, sameProjectOrder } from "./project-order";
 import { handleCollabAck, normalizeCollabCwd, requestCollab } from "./collab-client";
+import { imageStore } from "./image-store";
 
 export type ConnStatus = "connecting" | "open" | "closed";
 
@@ -1068,6 +1069,12 @@ export function useChat() {
 	/** 进行中的项目排序请求：count = 已发出尚未收到 projects 确认的次数；
 	 *  expectedPaths = 最后一次拖动后的本地乐观顺序（用于识别并忽略较旧的确认）。 */
 	const projectReorderPendingRef = useRef<{ count: number; expectedPaths: string[] } | null>(null);
+	/** Image ref expiry resync guard: at most one automatic get_state per stale
+	 * ref per connection/conversation (prevents expired-ref resync loops). */
+	const imageResyncRef = useRef<{ conversationId: string; refs: Set<string> }>({
+		conversationId: "",
+		refs: new Set(),
+	});
 
 	/** 跨重启工作目录记忆：restoreRef 只允许首帧快照发起一次恢复；lastCwdRef
 	 *  避免对同一目录重复写 localStorage。 */
@@ -1223,6 +1230,8 @@ export function useChat() {
 		ws.onopen = () => {
 			if (wsRef.current !== ws) return; // stale socket
 			projectReorderPendingRef.current = null;
+			imageResyncRef.current = { conversationId: "", refs: new Set() };
+			imageStore.beginConnection();
 			dispatch({ type: "status", status: "open" });
 			retryRef.current = 0;
 			lastBeatRef.current = Date.now();
@@ -1233,6 +1242,9 @@ export function useChat() {
 					// UI language report (issue #91): server persists it per
 					// client and uses it for tool return values / AI prompts.
 					locale: readUiLocale(),
+					// Optional capability marker: server answers ready.imageRefs and
+					// sends reference-form snapshots only after confirming it.
+					imageRefs: true,
 				} satisfies ClientMessage),
 			);
 		};
@@ -1274,6 +1286,7 @@ export function useChat() {
 						appVersion: msg.appVersion,
 						serverVersion: msg.serverVersion,
 					});
+					imageStore.configureTransport(send, msg.imageRefs === true);
 					dispatch(msg);
 					// Reconnect/attach: clear answered questions cache and stale dialog so
 					// freshly started server runs don't collide on restarted question counters (e.g. q-1).
@@ -1296,6 +1309,13 @@ export function useChat() {
 					if (msg.switchAck && msg.switchAck.requestId < chatRef.current.switchRequestId) break;
 					// Snapshot is authoritative — delta sequence tracking restarts.
 					lastDeltaSeqRef.current = new Map();
+					{
+						const tracker = imageResyncRef.current;
+						if (tracker.conversationId !== msg.state.conversationId) {
+							imageResyncRef.current = { conversationId: msg.state.conversationId, refs: new Set() };
+						}
+					}
+					imageStore.setConversation(msg.state.conversationId);
 					markSwitchSnapshotReceived(msg.perf, rawData.length, msg.state);
 					dispatch(msg);
 					// 重连/刷新后从这里把待答问卷恢复出来（见 syncPendingQuestion）。
@@ -1490,6 +1510,25 @@ export function useChat() {
 				case "tool_info":
 					receiveToolInfo(msg);
 					break;
+				case "image_data":
+					imageStore.receive(msg);
+					break;
+				case "image_error": {
+					imageStore.receive(msg);
+					if (msg.code === "expired") {
+						const conv = chatRef.current.state?.conversationId ?? "";
+						const tracker = imageResyncRef.current;
+						if (tracker.conversationId !== conv) {
+							imageResyncRef.current = { conversationId: conv, refs: new Set() };
+						}
+						const active = imageResyncRef.current;
+						if (conv && !active.refs.has(msg.imageRef)) {
+							active.refs.add(msg.imageRef);
+							scheduleResync();
+						}
+					}
+					break;
+				}
 				case "heartbeat":
 					if (msg.hostMetrics) {
 						dispatch({ type: "host_metrics", metrics: msg.hostMetrics });
@@ -1763,6 +1802,7 @@ export function useChat() {
 			// shadow the live one and drop its incoming messages.
 			if (wsRef.current && wsRef.current !== ws) return;
 			dispatch({ type: "status", status: "closed" });
+			imageStore.configureTransport(null, false);
 			// Reconnect with exponential backoff (1s → 2s → 4s → … capped at 10s).
 			const delay = Math.min(1000 * 2 ** retryRef.current, 10_000);
 			retryRef.current += 1;

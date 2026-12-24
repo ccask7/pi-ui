@@ -30,11 +30,31 @@
 	max-height: min(720px, calc(100vh - 48px));
 	padding: 20px;
 }
+.archived-history-toolbar {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 8px;
+	margin-top: 14px;
+}
+.archived-history-select-all {
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	font-size: 12px;
+	color: var(--muted);
+	cursor: pointer;
+}
+.archived-history-check {
+	flex: none;
+	margin: 0;
+	cursor: pointer;
+}
 .archived-history-list {
 	display: flex;
 	flex-direction: column;
 	gap: 4px;
-	margin-top: 14px;
+	margin-top: 8px;
 	overflow-y: auto;
 }
 .archived-history-row {
@@ -2113,9 +2133,12 @@ button.session-item.elsewhere-item.confirm {
 		opacity: 1;
 		pointer-events: auto;
 	}
-	& .session-meta {
-		display: none;
-	}
+}
+.lp-tree-session-row .session-meta:has(.lp-status-icon),
+.session-meta:has(.lp-status-icon) {
+	flex-basis: 20px;
+	margin-left: 3px;
+	margin-right: 2px;
 }
 .lp-status {
 	display: grid;
@@ -2167,7 +2190,7 @@ button.session-item.elsewhere-item.confirm {
 	.lp-tree-project .lp-tree-children {
 		margin-left: 12px;
 	}
-	.session-meta:not(:has(.lp-status)) {
+	.session-meta:not(:has(.lp-status)):not(:has(.lp-status-icon)):not(:has(.collab-status-icon)) {
 		display: none;
 	}
 	.session-meta {
@@ -7358,6 +7381,94 @@ span.msg-editor-hint svg {
 	border: 1px solid var(--border);
 }
 
+/* Shared on-demand image surface (references + legacy data URLs). */
+.img-ondemand {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	position: relative;
+	max-width: 100%;
+	overflow: hidden;
+	border-radius: 8px;
+	background: var(--bg-elev2);
+	color: var(--text-dim);
+}
+.img-ondemand img {
+	display: block;
+	max-width: 100%;
+	height: auto;
+	object-fit: contain;
+}
+.img-ondemand-message {
+	display: block;
+}
+.img-ondemand-message img {
+	border: 1px solid var(--border);
+}
+.img-ondemand-attachment {
+	display: block;
+	border-radius: 0 0 8px 8px;
+}
+.img-ondemand-tool {
+	display: block;
+	line-height: 0;
+	border-radius: 7px;
+}
+.img-ondemand-tool img {
+	border-radius: 7px;
+}
+.img-ondemand-editor {
+	width: 40px;
+	height: 40px;
+	border-radius: 6px;
+}
+.img-ondemand-editor img {
+	width: 100%;
+	height: 100%;
+	object-fit: cover;
+}
+.img-ondemand-loading {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	width: 100%;
+	height: 100%;
+	animation: img-ondemand-pulse 1.2s ease-in-out infinite;
+}
+.img-ondemand-loading svg {
+	animation: img-ondemand-spin 1s linear infinite;
+}
+.img-ondemand-retry {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	gap: 6px;
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	background: var(--card-bg, var(--bg-elev2));
+	color: var(--text);
+	padding: 6px 10px;
+	font-size: 12px;
+	cursor: pointer;
+}
+.img-ondemand-retry:hover {
+	background: var(--bg-elev);
+}
+@keyframes img-ondemand-spin {
+	to {
+		transform: rotate(360deg);
+	}
+}
+@keyframes img-ondemand-pulse {
+	0%,
+	100% {
+		opacity: 0.55;
+	}
+	50% {
+		opacity: 1;
+	}
+}
+
 /* ----------------------------------------------------- activity timeline */
 
 .activity-group {
@@ -8238,6 +8349,11 @@ div.chead[role="button"]:focus-visible,
 	background: rgba(0, 0, 0, 0.75);
 	cursor: zoom-out;
 	padding: 24px;
+}
+.img-lightbox .img-ondemand {
+	background: transparent;
+	max-width: calc(100vw - 48px);
+	max-height: calc(100vh - 48px);
 }
 .img-lightbox img {
 	max-width: calc(100vw - 48px);
@@ -15457,11 +15573,29 @@ body {
 .lp-collab-toggle:hover {
 	color: var(--text);
 }
-.lp-collab-running-count {
-	align-self: flex-end;
-	margin: -2px 10px 2px;
-	font-size: 11px;
+.lp-collab-root:has(.lp-collab-count) > .lp-row {
+	padding-left: 28px;
+}
+.lp-collab-count {
+	position: absolute;
+	left: 11px;
+	top: 2px;
+	min-width: 13px;
+	height: 13px;
+	padding: 0 3px;
+	display: inline-grid;
+	place-items: center;
+	border: 1px solid var(--border);
+	border-radius: 7px;
+	background: var(--bg-elev2);
 	color: var(--text-dim);
+	font-size: 9.5px;
+	line-height: 1;
+	font-variant-numeric: tabular-nums;
+	pointer-events: none;
+}
+.lp-collab-running-count {
+	display: none;
 }
 .lp-collab-member {
 	padding-left: 22px;
@@ -15641,4 +15775,116 @@ body {
 	white-space: pre-wrap;
 	word-break: break-word;
 	font-size: 12px;
+}
+
+/* ---- 会话协作：统一状态图标（左栏 + 顶部标签）与派发临时卡片 ---- */
+.collab-status-icon {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	flex: none;
+	width: 14px;
+	height: 14px;
+	line-height: 0;
+	color: var(--text-faint);
+}
+.collab-status-icon svg {
+	display: block;
+	width: 14px;
+	height: 14px;
+}
+.collab-status-icon.executing {
+	color: var(--accent);
+}
+.collab-status-icon.waiting {
+	color: color-mix(in srgb, var(--text) 45%, var(--text-faint));
+}
+.collab-status-icon.question {
+	color: var(--amber);
+}
+.collab-status-icon.failure {
+	color: var(--red);
+}
+@media (prefers-reduced-motion: no-preference) {
+	.collab-status-icon.executing svg {
+		animation: collab-status-spin 1s linear infinite;
+	}
+}
+@keyframes collab-status-spin {
+	to {
+		transform: rotate(1turn);
+	}
+}
+.chat-tab-status {
+	margin-left: 1px;
+}
+.collab-task-temp {
+	margin: 4px 0 14px;
+	padding: 10px 12px;
+	border: 1px solid var(--border-soft);
+	border-left: 2px solid var(--accent);
+	border-radius: 8px;
+	background: color-mix(in srgb, var(--bg-elev) 78%, transparent);
+	color: var(--text);
+}
+.collab-task-temp.is-failed {
+	border-left-color: var(--red);
+}
+.collab-task-temp-head {
+	display: flex;
+	align-items: center;
+	gap: 6px;
+	min-width: 0;
+}
+.collab-task-temp-origin {
+	flex: none;
+	font-size: 11.5px;
+	font-weight: 500;
+	color: var(--text-dim);
+}
+.collab-task-temp-title {
+	flex: 1;
+	min-width: 0;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	font-size: 12px;
+	color: var(--text-faint);
+}
+.collab-task-temp-badge {
+	flex: none;
+	padding: 0 5px;
+	border-radius: 4px;
+	background: color-mix(in srgb, var(--red) 14%, transparent);
+	color: var(--red);
+	font-size: 10.5px;
+}
+.collab-task-temp-error {
+	margin-top: 6px;
+	font-size: 12px;
+	color: var(--red);
+	word-break: break-word;
+}
+.collab-task-temp-body {
+	margin-top: 8px;
+	font-size: 13.5px;
+	line-height: 1.55;
+	word-break: break-word;
+}
+.collab-task-temp-loading {
+	margin-top: 8px;
+	font-size: 12px;
+	color: var(--text-faint);
+}
+
+.collab-status-icon.lp-status {
+	display: inline-flex;
+	width: 14px;
+	height: 14px;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	border-radius: 0;
+	background: transparent;
+	font-size: 0;
 }

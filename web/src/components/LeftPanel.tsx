@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useEffect, useState, useCallback, useRef } from "react";
+import { Fragment, memo, useLayoutEffect, useMemo, useEffect, useState, useCallback, useRef } from "react";
 import { createPortal } from "react-dom";
 import {
 	LuArchive,
@@ -28,6 +28,9 @@ import type {
 	SessionSummary,
 } from "../types";
 import { normalizeCollabCwd, type CollabAckMsg } from "../collab-client";
+import { resolveSessionStatus } from "../collab-status";
+import { CollabStatusIcon } from "./CollabStatusIcon";
+import { normalizePathForCompare } from "../dir-browse";
 import { useI18n, useT } from "../i18n";
 import { formatRelativeTime } from "../relative-time";
 import { cleanSessionTitle } from "../session-title";
@@ -63,7 +66,7 @@ interface LeftPanelProps {
 			| { type: "list_sessions" }
 			| { type: "list_project_sessions"; path: string }
 			| { type: "list_projects" }
-			| { type: "switch_session"; path: string }
+			| { type: "switch_session"; path: string; sessionId?: string }
 			| { type: "switch_conversation"; id: string }
 			| { type: "set_cwd"; path: string }
 			| { type: "remove_project"; path: string }
@@ -244,6 +247,7 @@ export const LeftPanel = memo(function LeftPanel({
 		instructionText?: string;
 		resultText?: string;
 		resultError?: string;
+		taskError?: string;
 		error?: string;
 	} | null>(null);
 	const [collabName, setCollabName] = useState("");
@@ -335,6 +339,11 @@ export const LeftPanel = memo(function LeftPanel({
 		for (const c of conversations) if (c.sessionFile) byFile.set(c.sessionFile, c);
 		return byFile;
 	}, [conversations]);
+	const liveBySid = useMemo(() => {
+		const bySid = new Map<string, ConversationSummary>();
+		for (const c of conversations) if (c.sessionId) bySid.set(c.sessionId, c);
+		return bySid;
+	}, [conversations]);
 	const [pinnedExpanded, setPinnedExpanded] = useState(() => {
 		try {
 			return localStorage.getItem(LS_PINNED_EXPANDED) !== "0";
@@ -423,9 +432,10 @@ export const LeftPanel = memo(function LeftPanel({
 			for (const [cwdKey, list] of Object.entries(projectSessions)) {
 				if (list.some((s) => s.path === path)) return cwdKey;
 			}
-			return currentCwd;
+			const hit = [...sessions, ...pinnedSessions].find((s) => s.path === path);
+			return hit?.cwd || currentCwd;
 		},
-		[projectSessions, currentCwd],
+		[projectSessions, sessions, pinnedSessions, currentCwd],
 	);
 	const sendCollab = useCallback(
 		async (command: CollabCommand): Promise<CollabAckMsg | null> => {
@@ -438,12 +448,71 @@ export const LeftPanel = memo(function LeftPanel({
 		},
 		[collabRequest, t],
 	);
-	/** Auto-expand the parent of the currently selected member session. */
+	/** Task-detail dialog subscribes to the opened taskId's summaries and fetches
+	 *  the result once it reaches a terminal state (never jumps to a newer task). */
+	const requestedTaskResultsRef = useRef<Set<string>>(new Set());
+	useEffect(() => {
+		const dialog = collabDialog;
+		if (!dialog || dialog.kind !== "task" || !dialog.taskId) return;
+		const st = collabFor(dialog.projectCwd);
+		const task = st?.tasks.find((x) => x.taskId === dialog.taskId);
+		if (!task) return;
+		const statusText = collabStatusText(task);
+		const taskErr = task.errorMessage || (task.errorCode ? task.errorCode : undefined);
+		setCollabDialog((cur) => {
+			if (!cur || cur.kind !== "task" || cur.taskId !== task.taskId) return cur;
+			if (cur.status === statusText && cur.taskError === taskErr) return cur;
+			return { ...cur, status: statusText, taskError: taskErr };
+		});
+		if (task.status === "starting" || task.status === "running") return;
+		if (task.status === "succeeded") {
+			if (requestedTaskResultsRef.current.has(task.taskId)) return;
+			requestedTaskResultsRef.current.add(task.taskId);
+			void sendCollab({ kind: "result", taskId: task.taskId, projectCwd: dialog.projectCwd }).then((resAck) => {
+				if (!resAck) return;
+				setCollabDialog((cur) => {
+					if (!cur || cur.kind !== "task" || cur.taskId !== task.taskId) return cur;
+					if (resAck.ok && typeof resAck.result?.text === "string") {
+						return { ...cur, resultText: resAck.result.text, resultError: undefined };
+					}
+					return {
+						...cur,
+						resultText: undefined,
+						resultError: resAck.error || resAck.errorCode || t("collabRequestFailed"),
+					};
+				});
+			});
+			return;
+		}
+		setCollabDialog((cur) => {
+			if (!cur || cur.kind !== "task" || cur.taskId !== task.taskId) return cur;
+			if (task.status === "failed" || task.status === "interrupted") {
+				return {
+					...cur,
+					resultText: undefined,
+					...(taskErr ? { resultError: taskErr } : {}),
+				};
+			}
+			if (task.status === "stopped") {
+				return { ...cur, resultText: undefined, resultError: t("collabTaskStopped") };
+			}
+			return cur;
+		});
+	}, [collabDialog?.kind, collabDialog?.taskId, collabDialog?.projectCwd, collabFor, collabStatusText, sendCollab, t]);
+	/** Auto-expand:
+	 *  - a newly created/attached relation expands its parent ONCE (AI + right-click
+	 *    share the same rule; a later manual collapse is never fought by updates);
+	 *  - selecting a member expands its parent. */
+	const seenCollabLinksRef = useRef<Set<string>>(new Set());
+	const selectedSidRef = useRef<string | undefined>(undefined);
+	const selectedMemberParentRef = useRef<string | undefined>(undefined);
 	useEffect(() => {
 		let sid: string | undefined;
 		let projCwd = "";
 		if (currentFile) {
-			const summary = [...sessions, ...Object.values(projectSessions).flat()].find((s) => s.path === currentFile);
+			const summary = [...sessions, ...Object.values(projectSessions).flat(), ...pinnedSessions].find(
+				(s) => s.path === currentFile,
+			);
 			sid = summary?.sessionId;
 			projCwd = projectCwdOfPath(currentFile);
 		}
@@ -452,17 +521,56 @@ export const LeftPanel = memo(function LeftPanel({
 			sid = activeConv?.sessionId;
 			if (activeConv?.cwd) projCwd = activeConv.cwd;
 		}
-		if (!sid) return;
-		const st = collabFor(projCwd || currentCwd);
-		const link = st?.links.find((l) => l.childSessionId === sid);
-		if (!link) return;
-		setCollabExpanded((prev) => (prev.has(link.parentSessionId) ? prev : new Set(prev).add(link.parentSessionId)));
+		const cwdKey = projCwd || currentCwd;
+		if (!sid) {
+			selectedSidRef.current = undefined;
+			selectedMemberParentRef.current = undefined;
+			return; // wait until the current session identity is known
+		}
+		const prevSelectedSid = selectedSidRef.current;
+		const selectedChanged = prevSelectedSid !== sid;
+		selectedSidRef.current = sid;
+		const st = collabFor(cwdKey);
+		const links = st?.links ?? [];
+		const expand = new Set<string>();
+		let memberParentForSelected: string | undefined;
+		for (const l of links) {
+			const related = l.parentSessionId === sid || l.childSessionId === sid;
+			if (!related) continue;
+			const isNew = !seenCollabLinksRef.current.has(l.linkId);
+			if (isNew) {
+				seenCollabLinksRef.current.add(l.linkId);
+				// A newly committed relation expands its parent ONCE (AI + right-click).
+				if (l.parentSessionId === sid || l.childSessionId === sid) expand.add(l.parentSessionId);
+			}
+			if (l.childSessionId === sid) memberParentForSelected = l.parentSessionId;
+		}
+		// Selecting a member expands its parent, but staying on the same member
+		// while task/status updates arrive must respect a manual collapse.
+		if (memberParentForSelected && (selectedChanged || selectedMemberParentRef.current !== memberParentForSelected)) {
+			expand.add(memberParentForSelected);
+		}
+		selectedMemberParentRef.current = memberParentForSelected;
+		if (expand.size > 0) {
+			setCollabExpanded((prev) => {
+				let changed = false;
+				const next = new Set(prev);
+				for (const id of expand) {
+					if (!next.has(id)) {
+						next.add(id);
+						changed = true;
+					}
+				}
+				return changed ? next : prev;
+			});
+		}
 	}, [
 		currentFile,
 		activeConversationId,
 		conversations,
 		sessions,
 		projectSessions,
+		pinnedSessions,
 		currentCwd,
 		collabFor,
 		projectCwdOfPath,
@@ -653,31 +761,31 @@ export const LeftPanel = memo(function LeftPanel({
 					.filter((x) => x.linkId === link.linkId)
 					.sort((a, b) => b.createdAt - a.createdAt)[0];
 				if (entry.id === "host:collab-task" && latest) {
+					requestedTaskResultsRef.current.delete(latest.taskId);
 					setCollabDialog({
 						kind: "task",
 						projectCwd,
 						taskId: latest.taskId,
 						title: latest.title,
 						status: collabStatusText(latest),
+						...(latest.errorMessage || latest.errorCode ? { taskError: latest.errorMessage || latest.errorCode } : {}),
 					});
 					void (async () => {
 						const ack = await sendCollab({ kind: "task", taskId: latest.taskId, projectCwd });
 						const instruction = ack?.result?.instruction;
-						if (instruction !== undefined) {
+						const taskErr =
+							ack?.result?.task?.errorMessage || (ack?.result?.task?.errorCode ? ack.result.task.errorCode : undefined);
+						if (instruction !== undefined || taskErr !== undefined) {
 							setCollabDialog((cur) =>
 								cur && cur.kind === "task" && cur.taskId === latest.taskId
-									? { ...cur, instructionText: instruction }
+									? {
+											...cur,
+											...(instruction !== undefined ? { instructionText: instruction } : {}),
+											...(taskErr !== undefined ? { taskError: taskErr } : {}),
+										}
 									: cur,
 							);
 						}
-						const resAck = await sendCollab({ kind: "result", taskId: latest.taskId, projectCwd });
-						setCollabDialog((cur) => {
-							if (!cur || cur.kind !== "task" || cur.taskId !== latest.taskId) return cur;
-							if (resAck?.ok && typeof resAck.result?.text === "string") {
-								return { ...cur, resultText: resAck.result.text, resultError: undefined };
-							}
-							return { ...cur, resultError: resAck?.error || resAck?.errorCode || t("collabRequestFailed") };
-						});
 					})();
 					return;
 				}
@@ -1086,24 +1194,25 @@ export const LeftPanel = memo(function LeftPanel({
 		const pending = !synthetic && pendingSessionPath === s.path;
 		const name = displayName(s);
 		const pinned = !!s.pinned;
-		const c = live.get(s.path);
-		const waiting = c?.hasQuestion || (c && c.id === approvalId);
-		const state = waiting ? "waiting" : c?.isStreaming ? "running" : c?.error ? "failed" : c?.sessionActivity;
+		const c = (s.sessionId ? liveBySid.get(s.sessionId) : undefined) ?? (s.path ? live.get(s.path) : undefined);
 		const time = formatRelativeTime(s.modified, now, locale === "zh" ? "zh" : "en");
-		const collabLabel = memberInfo ? collabStatusText(memberInfo.latestTask) : "";
-		const waitingLabel = state === "waiting" ? statusLabels[!c?.hasQuestion ? "approval" : "waiting"] : "";
-		const taskActive =
-			!!memberInfo?.latestTask &&
-			(memberInfo.latestTask.status === "running" || memberInfo.latestTask.status === "starting");
-		// Personal streaming after an older completed task should show the live session
-		// state instead of the stale collaboration status.
-		const personalRunning = state === "running" && !taskActive;
-		const visibleCollabLabel = waitingLabel || personalRunning ? "" : collabLabel;
-		const label =
-			waitingLabel ||
-			(personalRunning
-				? statusLabels.running
-				: collabLabel || (state ? statusLabels[state === "waiting" && !c?.hasQuestion ? "approval" : state] : time));
+		const isApproval = !!c && c.id === approvalId;
+		const status = resolveSessionStatus({
+			task: memberInfo?.latestTask,
+			conv: c,
+			isApproval,
+		});
+		type TKey = Parameters<ReturnType<typeof useT>>[0];
+		const statusLabel = status.kind !== "none" ? t(status.labelKey as TKey) : "";
+		const label = statusLabel || time;
+		const legacyStatusClass =
+			status.kind === "question"
+				? "waiting"
+				: status.kind === "executing"
+					? "running"
+					: status.kind === "failure"
+						? "failed"
+						: "";
 		return (
 			<div
 				className={`lp-row lp-tree-session-row${memberInfo ? " lp-collab-member-row" : ""}`}
@@ -1134,15 +1243,25 @@ export const LeftPanel = memo(function LeftPanel({
 					ref={active ? selectedRow : undefined}
 					aria-current={active ? "page" : undefined}
 					aria-busy={pending || undefined}
-					title={state ? name + "\n" + label : name}
+					title={statusLabel ? `${name}\n${statusLabel}` : name}
 					onClick={() => {
 						if (renaming) return;
+						const openByStableId = (): boolean => {
+							if (s.convId) panelSend({ type: "switch_conversation", id: s.convId });
+							else if (s.path) {
+								beginSwitchTrace({ source: "left-panel", targetPath: s.path });
+								panelSend({ type: "switch_session", path: s.path });
+							} else if (s.sessionId) {
+								panelSend({ type: "switch_session", path: "", sessionId: s.sessionId });
+							} else return false;
+							return true;
+						};
 						if (synthetic) {
 							if (active) {
 								onReturnToChat?.();
 								return;
 							}
-							if (s.convId) panelSend({ type: "switch_conversation", id: s.convId });
+							openByStableId();
 							return;
 						}
 						if (active) {
@@ -1155,8 +1274,7 @@ export const LeftPanel = memo(function LeftPanel({
 							return;
 						}
 						if (pending) return;
-						beginSwitchTrace({ source: "left-panel", targetPath: s.path });
-						panelSend({ type: "switch_session", path: s.path });
+						openByStableId();
 					}}
 				>
 					<span className="session-info">
@@ -1192,16 +1310,10 @@ export const LeftPanel = memo(function LeftPanel({
 								aria-label={t("loadingSession")}
 								title={t("loadingSession")}
 							/>
-						) : visibleCollabLabel ? (
-							<span
-								className={`lp-collab-task-status ${memberInfo?.latestTask?.status ?? ""}${memberInfo?.latestTask?.pending ? ` pending-${memberInfo.latestTask.pending}` : ""}`}
-							>
-								{visibleCollabLabel}
-							</span>
-						) : state ? (
-							<span role="img" aria-label={label} className={`lp-status ${state}`}>
-								{state === "waiting" ? <LuCirclePause /> : state === "failed" ? <LuCircleAlert /> : null}
-							</span>
+						) : status.kind !== "none" ? (
+							<CollabStatusIcon status={status} className={`lp-status ${legacyStatusClass} lp-status-icon`} />
+						) : c?.sessionActivity === "unread" ? (
+							<span role="img" aria-label={t("sessionUnread")} className="lp-status unread" />
 						) : (
 							<>
 								<span className="session-time">{time}</span>
@@ -1246,153 +1358,258 @@ export const LeftPanel = memo(function LeftPanel({
 		);
 	};
 
-	// Keep the active row in the five-row preview, in chronological order.
-	// Children of a parent session (collaboration members) render nested under
-	// the parent and do NOT consume the root preview's five slots.
+	// Render one project-scoped tree. Pools include history, pinned rows, open
+	// running instances and task-summary placeholders; each session appears once
+	// (keyed by stable sessionId when available), children never consume the
+	// five-root preview slots, and pinned parents carry their whole group.
 	const renderList = (rows: SessionSummary[], all: boolean, toggle: () => void, projectCwd?: string) => {
-		const st = projectCwd ? collabFor(projectCwd) : undefined;
-		const links = st?.links ?? [];
-		const tasks = st?.tasks ?? [];
-		const memberIds = new Set(links.map((l) => l.childSessionId));
-		// Merge running conversation instances into the history rows by stable
-		// sessionId so a newly created member is visible/controllable before its
-		// first assistant message is persisted, without duplicating after landing.
-		const mergedRows: LeftRow[] = [...rows];
-		if (projectCwd) {
-			const norm = normalizeCollabCwd(projectCwd);
-			const seenSessions = new Set(mergedRows.map((r) => r.sessionId).filter(Boolean) as string[]);
-			const seenPaths = new Set(mergedRows.map((r) => r.path).filter(Boolean));
+		const scopeGroups = new Map<string, { cwd: string; rows: SessionSummary[] }>();
+		if (projectCwd !== undefined) {
+			const key = normalizeCollabCwd(projectCwd) || projectCwd;
+			scopeGroups.set(key, { cwd: projectCwd, rows });
+		} else {
+			for (const r of rows) {
+				const cwd = r.cwd || currentCwd;
+				const key = normalizeCollabCwd(cwd) || cwd;
+				let g = scopeGroups.get(key);
+				if (!g) {
+					g = { cwd, rows: [] };
+					scopeGroups.set(key, g);
+				}
+				g.rows.push(r);
+			}
+			if (scopeGroups.size === 0) scopeGroups.set("", { cwd: currentCwd, rows });
+		}
+		const listKey = (r: { sessionId?: string; path?: string; convId?: string }): string =>
+			r.sessionId
+				? `sid:${r.sessionId}`
+				: r.path
+					? `path:${normalizePathForCompare(r.path)}`
+					: `conv:${r.convId ?? ""}`;
+		const renderScope = (groupRows: SessionSummary[], groupCwd: string) => {
+			const normCwd = normalizeCollabCwd(groupCwd);
+			const st = collabFor(groupCwd || currentCwd);
+			const links = st?.links ?? [];
+			const tasks = st?.tasks ?? [];
+			const memberIds = new Set(links.map((l) => l.childSessionId));
+			const memberParent = new Map(links.map((l) => [l.childSessionId, l.parentSessionId]));
+			const pool: LeftRow[] = [];
+			const poolByKey = new Map<string, LeftRow>();
+			const addRow = (row: LeftRow): LeftRow => {
+				const k = listKey(row);
+				const existing = poolByKey.get(k);
+				if (existing) {
+					if (!existing.path && row.path) existing.path = row.path;
+					if (!existing.convId && row.convId) existing.convId = row.convId;
+					if (!existing.sessionId && row.sessionId) existing.sessionId = row.sessionId;
+					if (!existing.firstMessage && row.firstMessage) existing.firstMessage = row.firstMessage;
+					if (!existing.cwd && row.cwd) existing.cwd = row.cwd;
+					if (!existing.synthetic && existing.path === "" && row.path) existing.synthetic = false;
+					if (existing.pinned === undefined && row.pinned !== undefined) existing.pinned = row.pinned;
+					if (!existing.modified && row.modified) existing.modified = row.modified;
+					return existing;
+				}
+				const copy: LeftRow = { ...row };
+				pool.push(copy);
+				poolByKey.set(k, copy);
+				return copy;
+			};
+			const pinnedScope = projectCwd === undefined;
+			const pinnedSids = new Set(pinnedSessions.map((r) => r.sessionId).filter(Boolean) as string[]);
+			const pinnedPaths = new Set(pinnedSessions.map((r) => normalizePathForCompare(r.path)));
+			// Full row pool (history + pinned + running instances) for both sections:
+			// a pinned member still renders once under its (non-pinned) parent root
+			// in the project tree; a pinned parent carries its whole group.
+			const projectHistoryKey = Object.keys(projectSessions).find((k) => normalizeCollabCwd(k) === normCwd) ?? groupCwd;
+			const allHistory =
+				projectSessions[projectHistoryKey] ?? (normCwd === normalizeCollabCwd(currentCwd) ? sessions : []);
+			for (const r of allHistory) addRow(r);
+			for (const r of pinnedSessions) {
+				if (normalizeCollabCwd(r.cwd || currentCwd) === normCwd) addRow(r);
+			}
+			// Scope rows (pinned list or project history) always take precedence in ordering.
+			for (const r of groupRows) addRow(r);
+			// Open conversations (including newly created members not yet persisted in history).
 			for (const conv of conversations) {
 				if (!conv.sessionId) continue;
 				if (conv.isSubagent || conv.isEphemeral) continue;
-				if (normalizeCollabCwd(conv.cwd) !== norm) continue;
-				if (seenSessions.has(conv.sessionId)) continue;
-				if (conv.sessionFile && seenPaths.has(conv.sessionFile)) continue;
-				mergedRows.push({
-					path: conv.sessionFile ?? "",
-					sessionId: conv.sessionId,
-					firstMessage: conv.title,
-					messageCount: conv.messageCount,
-					modified: Date.now(),
-					cwd: conv.cwd,
-					convId: conv.id,
-					synthetic: !conv.sessionFile,
-				});
-				seenSessions.add(conv.sessionId);
-				if (conv.sessionFile) seenPaths.add(conv.sessionFile);
+				if (normalizeCollabCwd(conv.cwd) !== normCwd) continue;
+				const k = `sid:${conv.sessionId}`;
+				const existing =
+					poolByKey.get(k) ??
+					(conv.sessionFile ? poolByKey.get(`path:${normalizePathForCompare(conv.sessionFile)}`) : undefined);
+				if (existing) {
+					existing.convId = conv.id;
+					if (!existing.path && conv.sessionFile) existing.path = conv.sessionFile;
+					if (!existing.sessionId) existing.sessionId = conv.sessionId;
+					if (existing.path === "" && conv.sessionFile) existing.synthetic = false;
+					if (!existing.firstMessage) existing.firstMessage = conv.title;
+				} else {
+					addRow({
+						path: conv.sessionFile ?? "",
+						sessionId: conv.sessionId,
+						firstMessage: conv.title,
+						messageCount: conv.messageCount,
+						modified: Date.now(),
+						cwd: conv.cwd,
+						convId: conv.id,
+						synthetic: !conv.sessionFile,
+					});
+				}
 			}
-		}
-		if (!projectCwd || memberIds.size === 0) {
-			const extra = mergedRows.length - DEFAULT_VISIBLE_SESSIONS;
-			if (extra <= 0) return mergedRows.map((row) => renderSessionRow(row));
-			const shown = all ? mergedRows : mergedRows.slice(0, DEFAULT_VISIBLE_SESSIONS);
-			if (!all && currentFile && !shown.some((s) => s.path === currentFile)) {
-				const current = mergedRows.find((s) => s.path === currentFile);
-				if (current) shown[shown.length - 1] = current;
+			// Relations whose member has no persisted row / open instance yet: derive
+			// a synthetic row from the relation + task summary so it is never lost.
+			for (const l of links) {
+				const k = `sid:${l.childSessionId}`;
+				if (poolByKey.has(k)) continue;
+				const latest = tasks.filter((x) => x.linkId === l.linkId).sort((a, b) => b.createdAt - a.createdAt)[0];
+				addRow({
+					path: "",
+					sessionId: l.childSessionId,
+					firstMessage: latest?.title ?? l.childSessionId.slice(0, 8),
+					messageCount: 0,
+					modified: latest?.createdAt ?? l.createdAt,
+					cwd: groupCwd,
+					synthetic: true,
+				});
+			}
+			const poolKeyForSid = (sid: string): string | undefined =>
+				poolByKey.has(`sid:${sid}`) ? `sid:${sid}` : undefined;
+			const scopeKeys = new Set(groupRows.map((r) => listKey(r)));
+			const isChildUnderPoolParent = (r: LeftRow): boolean => {
+				if (!r.sessionId || !memberIds.has(r.sessionId)) return false;
+				const parent = memberParent.get(r.sessionId);
+				if (!parent) return false;
+				return poolKeyForSid(parent) !== undefined;
+			};
+			const isPinnedRootRow = (r: LeftRow): boolean =>
+				!!r.pinned ||
+				(!!r.sessionId && pinnedSids.has(r.sessionId)) ||
+				(!!r.path && pinnedPaths.has(normalizePathForCompare(r.path)));
+			const roots = pool.filter((r) => {
+				if (isChildUnderPoolParent(r)) return false;
+				if (pinnedScope) return scopeKeys.has(listKey(r));
+				// Pinned non-member roots live in the pinned section; members are
+				// rendered under their root parent (whether pinned or not).
+				return !isPinnedRootRow(r);
+			});
+			if (pinnedScope) {
+				const order = new Map(groupRows.map((r, i) => [listKey(r), i]));
+				roots.sort((a, b) => (order.get(listKey(a)) ?? 0) - (order.get(listKey(b)) ?? 0));
+			}
+			const extra = roots.length - DEFAULT_VISIBLE_SESSIONS;
+			const shownRoots = extra <= 0 ? roots : all ? roots : roots.slice(0, DEFAULT_VISIBLE_SESSIONS);
+			if (extra > 0 && !all) {
+				const isCurrentRoot = (r: LeftRow): boolean =>
+					(!!currentFile && r.path === currentFile) ||
+					(!!activeConversationId && r.convId === activeConversationId) ||
+					(!!currentFile &&
+						pool.some(
+							(x) =>
+								x.path === currentFile && !!x.sessionId && x.sessionId === r.sessionId && !isChildUnderPoolParent(r),
+						));
+				let targetRoot: LeftRow | undefined;
+				if (!shownRoots.some(isCurrentRoot)) {
+					const curRow =
+						pool.find((r) => currentFile && r.path === currentFile) ??
+						(activeConversationId ? pool.find((r) => r.convId === activeConversationId) : undefined);
+					let currentRootSid: string | undefined;
+					if (curRow?.sessionId) {
+						if (memberIds.has(curRow.sessionId)) currentRootSid = memberParent.get(curRow.sessionId);
+						else currentRootSid = curRow.sessionId;
+					}
+					if (currentRootSid) targetRoot = roots.find((s) => s.sessionId === currentRootSid);
+					else if (curRow) {
+						targetRoot = roots.find(
+							(r) =>
+								(!!curRow.path && r.path === curRow.path) || (!!curRow.sessionId && r.sessionId === curRow.sessionId),
+						);
+					}
+				}
+				if (targetRoot) shownRoots[shownRoots.length - 1] = targetRoot;
 			}
 			return (
 				<>
-					{shown.map((row) => renderSessionRow(row))}
-					<button type="button" className={all ? "lp-tree-less" : "lp-tree-more"} aria-expanded={all} onClick={toggle}>
-						{all ? <LuChevronUp /> : <LuChevronDown />}
-						<span>{all ? t("collapseMsg") : t("showMoreSessions", { n: extra })}</span>
-					</button>
+					{shownRoots.map((root) => {
+						const children = root.sessionId ? links.filter((l) => l.parentSessionId === root.sessionId) : [];
+						if (children.length === 0) return renderSessionRow(root);
+						const expanded = collabExpanded.has(root.sessionId!);
+						let runningCount = 0;
+						let pendingCount = 0;
+						const childTasks = new Map<string, CollabTaskSummary | undefined>();
+						for (const l of children) {
+							const latest = tasks.filter((x) => x.linkId === l.linkId).sort((a, b) => b.createdAt - a.createdAt)[0];
+							childTasks.set(l.linkId, latest);
+							if (latest && (latest.status === "running" || latest.status === "starting")) {
+								runningCount += 1;
+								if (latest.pending === "approval" || latest.pending === "question") pendingCount += 1;
+							}
+						}
+						const countTooltip =
+							pendingCount > 0
+								? t("collabCountTooltip", { running: runningCount, pending: pendingCount })
+								: t("collabCountTooltipRunning", { running: runningCount });
+						return (
+							<div key={root.sessionId ?? root.path} className="lp-collab-group">
+								<div className="lp-collab-root">
+									<button
+										type="button"
+										className="lp-collab-toggle"
+										aria-expanded={expanded}
+										aria-label={expanded ? t("collapseSection") : t("expandSection")}
+										title={!expanded && runningCount > 0 ? countTooltip : undefined}
+										onClick={(e) => {
+											e.stopPropagation();
+											setCollabExpanded((prev) => {
+												const next = new Set(prev);
+												if (next.has(root.sessionId!)) next.delete(root.sessionId!);
+												else next.add(root.sessionId!);
+												return next;
+											});
+										}}
+									>
+										{expanded ? <LuChevronDown /> : <LuChevronRight />}
+										{!expanded && runningCount > 0 && (
+											<span className="lp-collab-count" title={countTooltip}>
+												{runningCount}
+											</span>
+										)}
+									</button>
+									{renderSessionRow(root)}
+								</div>
+								{expanded &&
+									children.map((link) => {
+										const child = pool.find((r) => r.sessionId === link.childSessionId);
+										if (!child) return null;
+										const latest = childTasks.get(link.linkId);
+										return (
+											<div key={child.sessionId ?? child.path} className="lp-collab-member">
+												{renderSessionRow(child, { latestTask: latest })}
+											</div>
+										);
+									})}
+							</div>
+						);
+					})}
+					{extra > 0 && (
+						<button
+							type="button"
+							className={all ? "lp-tree-less" : "lp-tree-more"}
+							aria-expanded={all}
+							onClick={toggle}
+						>
+							{all ? <LuChevronUp /> : <LuChevronDown />}
+							<span>{all ? t("collapseMsg") : t("showMoreSessions", { n: extra })}</span>
+						</button>
+					)}
 				</>
 			);
-		}
-		const rowsBySessionId = new Map<string, LeftRow>();
-		for (const r of mergedRows) if (r.sessionId) rowsBySessionId.set(r.sessionId, r);
-		const memberParent = new Map(links.map((l) => [l.childSessionId, l.parentSessionId]));
-		// Members whose parent is missing (beyond truncation / deleted) keep an
-		// independent entry instead of vanishing from the list.
-		const roots = mergedRows.filter((r) => {
-			if (!r.sessionId || !memberIds.has(r.sessionId)) return true;
-			const parent = memberParent.get(r.sessionId);
-			return !parent || !rowsBySessionId.has(parent);
-		});
-		const extra = roots.length - DEFAULT_VISIBLE_SESSIONS;
-		const shownRoots = extra <= 0 ? roots : all ? roots : roots.slice(0, DEFAULT_VISIBLE_SESSIONS);
-		if (extra > 0 && !all) {
-			// Keep the current root visible: directly when it's a root row, or via
-			// the parent of the currently selected member (history path or active conv).
-			let currentRootSid: string | undefined;
-			const curRow =
-				mergedRows.find((r) => currentFile && r.path === currentFile) ??
-				(activeConversationId ? mergedRows.find((r) => r.convId === activeConversationId) : undefined);
-			if (curRow?.sessionId) {
-				if (memberIds.has(curRow.sessionId)) currentRootSid = memberParent.get(curRow.sessionId);
-				else currentRootSid = curRow.sessionId;
-			}
-			if (currentRootSid && !shownRoots.some((s) => s.sessionId === currentRootSid)) {
-				const rootRow = roots.find((s) => s.sessionId === currentRootSid);
-				if (rootRow) shownRoots[shownRoots.length - 1] = rootRow;
-			}
-		}
+		};
 		return (
 			<>
-				{shownRoots.map((root) => {
-					const children = root.sessionId ? links.filter((l) => l.parentSessionId === root.sessionId) : [];
-					if (children.length === 0) return renderSessionRow(root);
-					const expanded = collabExpanded.has(root.sessionId!);
-					let runningCount = 0;
-					let pendingCount = 0;
-					for (const l of children) {
-						const latest = tasks.filter((x) => x.linkId === l.linkId).sort((a, b) => b.createdAt - a.createdAt)[0];
-						if (latest && (latest.status === "running" || latest.status === "starting")) {
-							runningCount += 1;
-							if (latest.pending) pendingCount += 1;
-						}
-					}
-					return (
-						<div key={root.sessionId ?? root.path} className="lp-collab-group">
-							<div className="lp-collab-root">
-								<button
-									type="button"
-									className="lp-collab-toggle"
-									aria-expanded={expanded}
-									aria-label={expanded ? t("collapseSection") : t("expandSection")}
-									onClick={(e) => {
-										e.stopPropagation();
-										setCollabExpanded((prev) => {
-											const next = new Set(prev);
-											if (next.has(root.sessionId!)) next.delete(root.sessionId!);
-											else next.add(root.sessionId!);
-											return next;
-										});
-									}}
-								>
-									{expanded ? <LuChevronDown /> : <LuChevronRight />}
-								</button>
-								{renderSessionRow(root)}
-								{(runningCount > 0 || pendingCount > 0) && (
-									<span className="lp-collab-running-count" title={`${t("collabMembersLabel")} ${children.length}`}>
-										{runningCount > 0 ? t("collabMemberRunningCount", { n: runningCount }) : ""}
-										{pendingCount > 0 ? ` · ${t("collabPendingLabel")} ${pendingCount}` : ""}
-									</span>
-								)}
-							</div>
-							{expanded &&
-								children.map((link) => {
-									const child = rowsBySessionId.get(link.childSessionId);
-									if (!child) return null;
-									const latest = tasks
-										.filter((x) => x.linkId === link.linkId)
-										.sort((a, b) => b.createdAt - a.createdAt)[0];
-									return (
-										<div key={child.sessionId ?? child.path} className="lp-collab-member">
-											{renderSessionRow(child, { latestTask: latest })}
-										</div>
-									);
-								})}
-						</div>
-					);
-				})}
-				{extra > 0 && (
-					<button type="button" className={all ? "lp-tree-less" : "lp-tree-more"} aria-expanded={all} onClick={toggle}>
-						{all ? <LuChevronUp /> : <LuChevronDown />}
-						<span>{all ? t("collapseMsg") : t("showMoreSessions", { n: extra })}</span>
-					</button>
-				)}
+				{[...scopeGroups.values()].map((g) => (
+					<Fragment key={normalizeCollabCwd(g.cwd) || g.cwd}>{renderScope(g.rows, g.cwd)}</Fragment>
+				))}
 			</>
 		);
 	};
@@ -1538,6 +1755,7 @@ export const LeftPanel = memo(function LeftPanel({
 				<div className="lp-collab-task-detail">
 					<div className="lp-collab-task-title">{dialog.title}</div>
 					<div className="lp-collab-task-status-line">{dialog.status}</div>
+					{dialog.taskError && <div className="lp-collab-dialog-error">{dialog.taskError}</div>}
 					<div className="lp-collab-task-section">{t("collabTaskInstruction")}</div>
 					<pre className="lp-collab-task-text">{dialog.instructionText ?? t("loading")}</pre>
 					{dialog.resultText !== undefined ? (
@@ -1786,13 +2004,21 @@ export const LeftPanel = memo(function LeftPanel({
 								</div>
 								{expanded && (
 									<div className="lp-tree-children" role="group">
-										{projectHistory === undefined ? (
-											<div className="panel-empty lp-tree-empty">{t("loading")}</div>
-										) : projectHistory.length === 0 ? (
-											<div className="panel-empty lp-tree-empty">{t("noHistory")}</div>
-										) : (
-											renderList(
-												projectHistory,
+										{(() => {
+											const normCwd = normalizeCollabCwd(p.path);
+											const collabSt = collabFor(p.path);
+											const hasRunning = conversations.some(
+												(c) => !c.isSubagent && !c.isEphemeral && normalizeCollabCwd(c.cwd) === normCwd,
+											);
+											const hasCollab = !!collabSt && (collabSt.links.length > 0 || collabSt.tasks.length > 0);
+											if (projectHistory === undefined && !hasRunning && !hasCollab) {
+												return <div className="panel-empty lp-tree-empty">{t("loading")}</div>;
+											}
+											if ((projectHistory?.length ?? 0) === 0 && !hasRunning && !hasCollab) {
+												return <div className="panel-empty lp-tree-empty">{t("noHistory")}</div>;
+											}
+											return renderList(
+												projectHistory ?? [],
 												showAllSessions,
 												() =>
 													setShowAllProjectSessions((prev) => {
@@ -1802,8 +2028,8 @@ export const LeftPanel = memo(function LeftPanel({
 														return next;
 													}),
 												p.path,
-											)
-										)}
+											);
+										})()}
 									</div>
 								)}
 							</div>

@@ -257,7 +257,12 @@ it("编辑框打开后会话进入生成状态：禁止提交并保留草稿", (
 	const submit2 = box.querySelector<HTMLButtonElement>(".msg-editor-actions .chip.primary")!;
 	expect(submit2.disabled).toBe(false);
 	act(() => submit2.click());
-	expect(edit).toHaveBeenCalledWith("u1", "草稿仍然保留", undefined);
+	expect(edit).toHaveBeenCalledWith(
+		"u1",
+		"草稿仍然保留",
+		undefined,
+		expect.objectContaining({ conversationId: "conv-1" }),
+	);
 	expect(box.querySelector(".msg-editor")).toBeNull();
 });
 

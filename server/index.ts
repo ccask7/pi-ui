@@ -27,6 +27,7 @@ import { randomUUID } from "node:crypto";
 import express from "express";
 import compression from "compression";
 import { WebSocket, WebSocketServer } from "ws";
+import { ImageRefRegistry } from "./image-refs.js";
 import { VERSION, getAgentDir } from "@earendil-works/pi-coding-agent";
 import { sdkCopies, sdkOriginNote } from "./sdk-origin.js";
 import { PROTOCOL_VERSION } from "./protocol-version.js";
@@ -938,7 +939,12 @@ export interface DispatchSession {
 	 *  preset = DSH Agent 预设（pi 引擎忽略）。 */
 	newChat(preset?: string, ephemeral?: boolean): Promise<boolean | void>;
 	promptNewTask?(cwd: string, text: string, attachments?: PromptAttachment[]): Promise<void>;
-	editMessage(messageId: string, text: string, attachments?: PromptAttachment[]): Promise<void>;
+	editMessage(
+		messageId: string,
+		text: string,
+		attachments?: PromptAttachment[],
+		target?: { conversationId?: string; sessionFile?: string; sessionId?: string },
+	): Promise<void>;
 	forkSession?(messageId: string, position?: "before" | "at", targetConvId?: string): Promise<void>;
 	cycleModel(): Promise<void>;
 	cycleThinking(): void;
@@ -956,6 +962,7 @@ export interface DispatchSession {
 	/** 拖动排序后提交项目排列顺序（校验、持久化并回推 projects）。 */
 	reorderProjects(paths: string[]): Promise<void>;
 	deleteSession(path: string): Promise<void>;
+	deleteSessions?(paths: string[]): Promise<void>;
 	archiveSession?(path: string, archived: boolean): Promise<void>;
 	pinSession?(path: string, pinned: boolean): Promise<void>;
 	refreshArchivedSessions?(): Promise<void>;
@@ -966,6 +973,7 @@ export interface DispatchSession {
 	handoffSubagent?(fromRunId: string, toRunId: string, payload: string): Promise<void>;
 	persistConversation?(id: string): Promise<void>;
 	switchSession(path: string, opts?: { traceId?: string; requestId?: number }): Promise<void>;
+	switchPendingMemberSession?(sessionId: string, opts?: { traceId?: string; requestId?: number }): Promise<void>;
 	switchConversation(id: string, opts?: { traceId?: string; requestId?: number }): Promise<void>;
 	listFiles(path?: string): Promise<void>;
 	searchFiles(query: string, reqId: number): Promise<void>;
@@ -1826,13 +1834,23 @@ pluginMgr.collaborationProvider = (() => {
 			const c = ctxOf(binding, toolCallId);
 			if ("fail" in c && c.fail) return c.fail;
 			const x = c as Exclude<typeof c, { fail: CollabResult }>;
-			return await x.collab.wait({
-				cwd: x.cwd,
-				taskIds: args.taskIds,
-				...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
-				...(signal ? { signal } : {}),
-				actor: x.actor,
-			});
+			const mark = (waiting: boolean): void => {
+				if (service instanceof AgentService) {
+					service.setCollabWaitingForPlugins(binding?.conversationId, binding?.clientId, waiting);
+				}
+			};
+			mark(true);
+			try {
+				return await x.collab.wait({
+					cwd: x.cwd,
+					taskIds: args.taskIds,
+					...(args.timeoutMs !== undefined ? { timeoutMs: args.timeoutMs } : {}),
+					...(signal ? { signal } : {}),
+					actor: x.actor,
+				});
+			} finally {
+				mark(false);
+			}
 		},
 		stop: async (binding, toolCallId, args) => {
 			const c = ctxOf(binding, toolCallId);
@@ -2062,6 +2080,10 @@ const SNAPSHOT_BACKPRESSURE_FACTOR = 3;
 const SNAPSHOT_BACKPRESSURE_MIN_BYTES = 262_144;
 /** 背压丢弃后的延迟重发间隔。 */
 const SNAPSHOT_RETRY_MS = 250;
+/** Reliable navigation-ack snapshots wait for queued image/other bytes to drain
+ * below this low-water mark instead of being dropped with ordinary snapshots. */
+const SNAPSHOT_ACK_DRAIN_BYTES = 256 * 1024;
+const SNAPSHOT_ACK_RETRY_MS = 8;
 /** issue #295：attach（会话初始化）超过此时长未完成，先给浏览器一句可见提示，
  *  避免界面永久停在「正在连接」而用户不知发生了什么。attach 本体继续等（不取消），
  *  完成后照常走快照流程。 */
@@ -2074,15 +2096,24 @@ const ATTACH_SLOW_NOTICE_MS = 8_000;
  * push. Keyed by object identity (WeakMap): a new snapshot is a new object,
  * so the cache self-invalidates and never grows.
  */
-const serializedCache = new WeakMap<ServerMessage, string>();
-function serializeShared(msg: ServerMessage): string {
-	let s = serializedCache.get(msg);
+const serializedCache = new WeakMap<ServerMessage, Map<string, string>>();
+/** Scope prevents a cached legacy string from being reused for a reference-capable
+ * connection (or vice versa) even when the message object is shared by emit(). */
+function serializeShared(msg: ServerMessage, scope = "legacy"): string {
+	let byScope = serializedCache.get(msg);
+	if (!byScope) {
+		byScope = new Map();
+		serializedCache.set(msg, byScope);
+	}
+	let s = byScope.get(scope);
 	if (s === undefined) {
 		s = JSON.stringify(msg);
-		serializedCache.set(msg, s);
+		byScope.set(scope, s);
 	}
 	return s;
 }
+
+const imageRefRegistry = new ImageRefRegistry();
 
 wss.on("connection", (ws) => {
 	// Count attached sockets (the control socket reports REAL sockets, not
@@ -2096,6 +2127,11 @@ wss.on("connection", (ws) => {
 	let pending: ClientMessage[] = [];
 	/** 背压丢快照后的延迟重发定时器（去重：一次只排一个）。 */
 	let snapshotRetryTimer: ReturnType<typeof setTimeout> | null = null;
+	/** Latest navigation-ack snapshot waiting for socket drain (replaced by newer ack). */
+	let pendingAckDelivery: { msg: ServerMessage; scope: string } | null = null;
+	let pendingAckTimer: ReturnType<typeof setTimeout> | null = null;
+	let deferredAckRefresh = false;
+	const imageConn = imageRefRegistry.createConnection();
 
 	// 协议层错误（非法帧/未 masked 帧等）：不注册 handler 会作为 uncaught
 	// exception 打崩整个进程（issue #11 附带发现）。记日志并按坏连接关闭。
@@ -2108,8 +2144,70 @@ wss.on("connection", (ws) => {
 		}
 	});
 
-	const send = (msg: ServerMessage): void => {
-		if (closed || ws.readyState !== WebSocket.OPEN) return;
+	const drainPendingAck = (): void => {
+		pendingAckTimer = null;
+		if (closed || ws.readyState !== WebSocket.OPEN || !pendingAckDelivery) return;
+		if (ws.bufferedAmount > SNAPSHOT_ACK_DRAIN_BYTES) {
+			schedulePendingAck();
+			return;
+		}
+		const item = pendingAckDelivery;
+		pendingAckDelivery = null;
+		const wire = serializeShared(item.msg, item.scope);
+		if (item.msg.type === "snapshot") lastSnapshotBytes = wire.length * 2;
+		ws.send(wire);
+		if (deferredAckRefresh) {
+			deferredAckRefresh = false;
+			// A dropped ordinary snapshot occurred while waiting for the ack drain;
+			// send a fresh authoritative full state AFTER the matching ack.
+			service.get(clientId ?? "")?.flushSnapshot(true);
+		}
+	};
+	const schedulePendingAck = (): void => {
+		if (pendingAckTimer || closed) return;
+		pendingAckTimer = setTimeout(drainPendingAck, SNAPSHOT_ACK_RETRY_MS);
+	};
+	const deliverWire = (msg: ServerMessage, scope: string, onSent?: (ok: boolean) => void): void => {
+		if (closed || ws.readyState !== WebSocket.OPEN) {
+			onSent?.(false);
+			return;
+		}
+		// Image frames bypass snapshot backpressure and use ws's send callback so
+		// the image transfer can throttle on actual buffer drain.
+		if (msg.type === "image_data" || msg.type === "image_error") {
+			const wire = serializeShared(msg, scope);
+			if (onSent) ws.send(wire, (err) => onSent(!err));
+			else ws.send(wire);
+			return;
+		}
+		const isAckSnapshot = msg.type === "snapshot" && !!msg.switchAck;
+		if (isAckSnapshot) {
+			// Latest navigation ack is never dropped. If the socket is congested,
+			// hold/replace the authoritative full snapshot and deliver after drain.
+			if (ws.bufferedAmount > SNAPSHOT_ACK_DRAIN_BYTES) {
+				pendingAckDelivery = { msg, scope };
+				schedulePendingAck();
+				return;
+			}
+			// Not congested: supersede any older pending ack and send immediately.
+			pendingAckDelivery = null;
+			if (pendingAckTimer) {
+				clearTimeout(pendingAckTimer);
+				pendingAckTimer = null;
+			}
+			const wire = serializeShared(msg, scope);
+			if (msg.type === "snapshot") lastSnapshotBytes = wire.length * 2;
+			ws.send(wire);
+			return;
+		}
+		if (pendingAckDelivery) {
+			if (msg.type === "snapshot" || msg.type === "snapshot_delta") {
+				// Only disposable ordinary snapshots are merged/dropped while the
+				// authoritative ack snapshot waits for buffer drain.
+				deferredAckRefresh = true;
+				return;
+			}
+		}
 		// 发送背压（issue #11）：socket 消费不过来时（前端慢/网络差），堆里会堆积
 		// 每份可达 ~10MB 的全量 snapshot 字符串，低内存主机直接 OOM。snapshot 是全量
 		// 幂等的且稍后必有更新的一份，可以安全丢弃——在序列化之前丢，连
@@ -2137,10 +2235,17 @@ wss.on("connection", (ws) => {
 			}
 			return;
 		}
-		const wire = serializeShared(msg);
+		const wire = serializeShared(msg, scope);
 		if (msg.type === "snapshot") lastSnapshotBytes = wire.length * 2;
 		ws.send(wire);
+		onSent?.(true);
 	};
+	const send = (msg: ServerMessage): void => {
+		const projected = imageConn.capable ? imageRefRegistry.projectMessage(msg, imageConn) : msg;
+		deliverWire(projected, imageConn.capable ? `img:${imageConn.id}` : "legacy");
+	};
+	imageConn.send = (msg, onSent) => deliverWire(msg, `raw:${imageConn.id}`, onSent);
+	imageConn.bufferedAmount = () => ws.bufferedAmount;
 
 	// Plugins broadcast to every open socket; unregister on close below.
 	// Plugins broadcast to every open socket; unregister on close below. The
@@ -2165,6 +2270,13 @@ wss.on("connection", (ws) => {
 		if (refusal) {
 			send({ type: "notice", level: "error", text: refusal });
 			return;
+		}
+		// Navigation starts cancel pending image transfers immediately. Other
+		// mutations (edit/fork/rollback/new chat/cwd) rely on snapshot projection:
+		// a failed fork/edit must NOT revoke the current conversation's refs, while
+		// a successful conversation/block change revokes/prunes them on projection.
+		if (msg.type === "switch_session" || msg.type === "switch_conversation") {
+			imageRefRegistry.revokeConnection(imageConn);
 		}
 		switch (msg.type) {
 			case "prompt":
@@ -2208,7 +2320,11 @@ wss.on("connection", (ws) => {
 					});
 				break;
 			case "edit_message":
-				void cs.editMessage(msg.messageId, msg.text, msg.attachments);
+				void cs.editMessage(msg.messageId, msg.text, msg.attachments, {
+					conversationId: msg.conversationId,
+					sessionFile: msg.sessionFile,
+					sessionId: msg.sessionId,
+				});
 				break;
 			case "fork_session":
 				void cs.forkSession?.(msg.messageId, msg.position, msg.conversationId);
@@ -2240,6 +2356,9 @@ wss.on("connection", (ws) => {
 					send({ type: "tool_info", name: msg.name, found: false, unsupported: true });
 				}
 				break;
+			case "get_image":
+				imageRefRegistry.requestImage(imageConn, msg.requestId, msg.imageRef, msg.priority);
+				break;
 			case "list_sessions":
 				void cs.refreshSessions();
 				void cs.refreshPinnedSessions();
@@ -2262,6 +2381,9 @@ wss.on("connection", (ws) => {
 				break;
 			case "delete_session":
 				void cs.deleteSession(msg.path);
+				break;
+			case "delete_sessions":
+				void cs.deleteSessions?.(msg.paths);
 				break;
 			case "archive_session":
 				if (cs.archiveSession) void cs.archiveSession(msg.path, msg.archived);
@@ -2292,12 +2414,16 @@ wss.on("connection", (ws) => {
 			case "subagent_handoff":
 				void cs.handoffSubagent?.(msg.fromRunId, msg.toRunId, msg.payload);
 				break;
-			case "switch_session":
-				void cs.switchSession(
-					msg.path,
-					msg.traceId || msg.requestId !== undefined ? { traceId: msg.traceId, requestId: msg.requestId } : undefined,
-				);
+			case "switch_session": {
+				const navOpts =
+					msg.traceId || msg.requestId !== undefined ? { traceId: msg.traceId, requestId: msg.requestId } : undefined;
+				if (!msg.path && msg.sessionId && typeof cs.switchPendingMemberSession === "function") {
+					void cs.switchPendingMemberSession(msg.sessionId, navOpts);
+				} else {
+					void cs.switchSession(msg.path, navOpts);
+				}
 				break;
+			}
 			case "switch_conversation":
 				void cs.switchConversation(
 					msg.id,
@@ -2902,6 +3028,7 @@ wss.on("connection", (ws) => {
 		if (msg.type === "hello") {
 			const cid = msg.clientId || randomUUID();
 			clientId = cid;
+			imageRefRegistry.configure(imageConn, cid, msg.imageRefs === true);
 			// issue #295：ready 先行 —— 传输握手不等待会话初始化。attach 会进 SDK 的
 			// resourceLoader.reload 等同步目录扫描，坏挂载/家目录下可能阻塞数十秒；
 			// ready 在握手里先发，前端立刻离开「正在连接」（快照随后到）。
@@ -2915,6 +3042,7 @@ wss.on("connection", (ws) => {
 					appVersion: appVersion(),
 					buildId: buildId(),
 					tabs: TABS ? [...TABS] : undefined,
+					imageRefs: imageConn.capable ? true : undefined,
 				});
 			}
 			// attach 慢提示：本体继续等，不取消；完成后照常走快照流程。
@@ -3012,12 +3140,19 @@ wss.on("connection", (ws) => {
 	ws.on("close", () => {
 		service.noteSocketClose();
 		closed = true;
+		imageRefRegistry.closeConnection(imageConn);
 		pending = [];
 		removePluginSender();
 		if (snapshotRetryTimer) {
 			clearTimeout(snapshotRetryTimer);
 			snapshotRetryTimer = null;
 		}
+		if (pendingAckTimer) {
+			clearTimeout(pendingAckTimer);
+			pendingAckTimer = null;
+		}
+		pendingAckDelivery = null;
+		imageConn.bufferedAmount = null;
 		if (clientId) service.detach(clientId, send);
 	});
 });

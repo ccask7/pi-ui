@@ -36,6 +36,19 @@
 
 粘贴（Ctrl+V）/ 拖入输入框（**整个窗口都是拖放目标**，issue #19：`.app` 根节点接文件 dragover/drop + 全屏 `.app-drop-overlay` 高亮（唯一提示，输入条不叠局部遮罩）；输入条与编辑器自身 handler 在 drop 上 stopPropagation 保优先级，因此 App 另在 window 捕获阶段监听 drop 复位遮罩——否则落点在输入条时全屏遮罩会常驻）/ 🖼 上传的图片带 `attachments[].imageData`（base64）+ `mimeType` + `name` 发送——服务端直接作为 image content 附加，不走文件路径（`path` 忽略）。浏览器端（`web/src/image-paste.ts`）先把图片等比缩到 ≤1568px、按需转 PNG/JPEG，保证 payload 在服务端 2MB 上限内（`MAX_PASTED_IMAGE_BYTES`）。当前模型不支持识图（`model.vision`）时前端提示警告。
 
+## 历史图片引用化与按需加载
+
+快照不再把历史图片的完整 `dataUrl` 反复发给浏览器：
+
+- **能力协商**：客户端 `hello` 可带可选 `imageRefs: true`；服务端 `ready.imageRefs: true` 确认后，才对该连接下发引用版 `snapshot` / `snapshot_delta`。旧客户端/未协商连接保持原样内联 `dataUrl`；新客户端连旧服务端也自动回退 `dataUrl`（协议 v30）。
+- **服务端投影（`server/image-refs.ts`）**：在 `JSON.stringify` 之前，把快照里的 `UiImageBlock.dataUrl` 替换成高熵随机 `imageRef`（保留 `mimeType`、低成本探测的 `width/height`），不修改 SDK 消息、缓存 `UiMessage`、插件数据或增量比较对象。引用绑定当前 WebSocket 连接、当前会话和实际图片块对象版本；同一会话未变图片在增量/全量重同步中复用原 ref，切换/编辑/分支/回滚/新建/收件箱命令、重连、断开时立即撤销并取消队列/在途分块。`serializeShared` 按能力作用域隔离，避免跨连接复用错误版本；同一图块仅引用原字符串，不复制第二份 Base64。
+- **按需取图**：`get_image` → `image_data` / `image_error`（明确 `expired|invalid|busy|too_large|unsupported` + `requestId`）。服务端按连接限制并发 4、总在途 8M 字符、排队 16；单帧超过 1.5M 字符时按 400k 字符分块，并在切换/撤销时停止后续块；累计响应字符上限 8M（覆盖现有 5MB 路径图上限）。`image_data` 不扩全局消息上限。
+- **前端（`web/src/image-store.ts`、`components/OnDemandImage.tsx`）**：普通消息、附件卡、工具结果图片和编辑附件预览共用入口。仅进入视口才自动请求（首轮不预取）；占位保持宽高比，失败显示重试。按字节/条数限制的 LRU（48MiB / 120 条）缓存 Blob 与 Blob URL，消费者释放且被淘汰时 revoke；切换/重连清空缓存、取消队列并忽略过期响应；不写 localStorage。同一 ref 并发合并；可见优先于显式批量，导出按 4 并发分批。
+- **显式操作还原**：编辑重问 `collectQuestionAttachments` 保留临时 `imageRef`（不当作永久草稿）；提交前按原顺序取回字节并转回 `imageData`，任一张失败提示错误并阻止提交。导出预览在快照 DOM 前分批加载全部引用图（失败阻止导出），克隆时会剥离 `data-image-ref`/`data-image-pending` 属性，确保导出内容只含真实 Blob 图片。
+- **可靠传输与边界**：图片分块按 `ws.send` 回调和 `bufferedAmount` 低水位限流；切换时停止后续块，带 `switchAck` 的权威全量快照不会被普通背压丢弃，拥塞时保留最新确认、排空后优先发送（不能退化为增量重发）。超过引用传输上限（8M 字符）的历史图片在投影时保留原内联兼容路径，不签发不可取的引用。前端收到过期引用错误时每个连接/会话最多自动 `get_state` 重同步一次，避免循环。
+- **恢复与导出校验**：`serialize.ts` 对同时含内嵌字节与本地 CAS URL 的图片块优先保留原始字节；`question-attachments.ts` 按原顺序还原内联、imageRef、本地 `/api/attachment/<hash>`（不读外链）与路径图片，路径图片按工作区 `reference` 重发以避开 2MiB 粘贴图上限。编辑提交携带目标会话/文件/会话 ID 与本地提交代次，取消/切换/卸载/重新编辑或图片转换 abort 后旧请求不发送；服务端在派生分支前核验目标并完整预检整组附件，失败不派生也不降级为纯文字。导出面板只有本次选择对应预览成功生成才启用复制，读取失败清空预览并禁用按钮。
+- **测试**：`tests/unit/image-refs.test.ts`、`tests/unit/image-store.test.ts`、`tests/unit/message-image-ref.test.ts`、`tests/unit/edit-message-target.test.ts`、`tests/unit/save-image-dialog.test.ts`、`tests/image-refs-ws-test.mjs`、`tests/image-refs-rapid-test.mjs`、`tests/session-switch-perf-test.mjs --suite=images`。
+
 ## 视觉桥
 
 当**当前对话模型不支持识图**（DeepSeek/GLM 等 `input` 只有 `text`）时，`buildAttachmentMessages` 不再把图片直接作为 image content 发送（会被忽略），而是交给一个**已配置的视觉模型**转写成文字证据再喂给主模型（`server/vision-bridge.ts`）：

@@ -4,7 +4,7 @@ import { flushSync } from "react-dom";
 
 import type { CSSProperties } from "react";
 import { FiArrowDown } from "react-icons/fi";
-import type { PromptAttachment, ToolStatus, UiMessage, UiState } from "../types";
+import type { CollabTaskStatus, PromptAttachment, ToolStatus, UiMessage, UiState } from "../types";
 import { Message, asText } from "./Message";
 import { Markdown } from "./Markdown";
 
@@ -18,6 +18,8 @@ import { renderSlotToolbar } from "../slot-toolbar";
 import { useT } from "../i18n";
 import { setExportMessageSource, useExportImage } from "../export-image-state";
 import { SaveImageDialog } from "./SaveImageDialog";
+import { CollabStatusIcon } from "./CollabStatusIcon";
+import type { ResolvedSessionStatus } from "../collab-status";
 import { asToolCall, collectTurnActivities } from "../activity-turns";
 import {
 	countUserTurns,
@@ -172,7 +174,12 @@ interface MessageListProps {
 	liveOutputs: ReadonlyMap<string, LiveOutput>;
 	toolStatuses: ReadonlyMap<string, ToolStatus>;
 	/** Edit-and-re-ask handler (forwarded to user message bubbles). */
-	onEdit?: (messageId: string, text: string, attachments?: PromptAttachment[]) => void;
+	onEdit?: (
+		messageId: string,
+		text: string,
+		attachments?: PromptAttachment[],
+		target?: { conversationId?: string; sessionId?: string; sessionFile?: string },
+	) => boolean | void;
 	/** Kill the running bash command from its tool card (agent run continues). */
 	onKillBash?: () => void;
 	/** Manually retry the last failed model call (forwarded to the red error
@@ -192,6 +199,21 @@ interface MessageListProps {
 	 *  消息载入后定位到对应消息并滚动高亮，完成后回调 onJumpDone。 */
 	jumpTarget?: { path: string; role: string; timestamp: number } | null;
 	onJumpDone?: () => void;
+	/** Temporary dispatch card for the active member's current task (shown until
+	 *  the formal task input message lands; never written to the transcript). */
+	collabTaskOverlay?: {
+		taskId: string;
+		title?: string;
+		status: CollabTaskStatus;
+		pending?: "approval" | "question" | "retry";
+		createdAt: number;
+		inputEntryId?: string;
+		errorCode?: string;
+		errorMessage?: string;
+		instruction?: string;
+		loading?: boolean;
+		detailError?: string;
+	} | null;
 }
 
 export function MessageList({
@@ -208,6 +230,7 @@ export function MessageList({
 	toolImages,
 	jumpTarget,
 	onJumpDone,
+	collabTaskOverlay,
 	uiMessageActions,
 	uiContextMessage,
 	uiContextToolCall,
@@ -244,6 +267,35 @@ export function MessageList({
 		() => reconcileStreamingMessage(state.messages, state.streamingMessage),
 		[state.messages, state.streamingMessage],
 	);
+	// Collaboration dispatch overlay: show the task instruction from the moment
+	// dispatch is accepted until the task's own formal user message appears.
+	const collabOverlay = useMemo(() => {
+		const o = collabTaskOverlay;
+		if (!o) return null;
+		const active = o.status === "starting" || o.status === "running";
+		const failed = o.status === "failed" || o.status === "interrupted";
+		if (!active && !failed) return null;
+		// Replace the temporary card ONLY when the task's own persisted input
+		// entry is present among visible messages (never infer from timestamps).
+		const hasFormalInput =
+			!!o.inputEntryId && state.messages.some((m) => m.role === "user" && m.entryId === o.inputEntryId);
+		if (hasFormalInput) return null;
+		// After the formal message exists (or for a task that already ran) the
+		// transcript itself is authoritative — only show while waiting for input
+		// or when a task failed/interrupted before producing any input.
+		if (!active && o.inputEntryId) return null;
+		const iconStatus: ResolvedSessionStatus = active
+			? { kind: "waiting", labelKey: "collabTaskStarting" }
+			: { kind: "failure", labelKey: o.status === "interrupted" ? "collabTaskInterrupted" : "collabTaskFailed" };
+		let reason = o.errorMessage ?? "";
+		if (!reason && failed) {
+			if (o.errorCode === "DISPATCH_FAILED") reason = t("collabErrorDispatchFailed");
+			else if (o.errorCode === "NOT_STARTED" || o.errorCode === "INPUT_NOT_STARTED") {
+				reason = t("collabErrorNotStarted");
+			} else if (o.errorCode) reason = o.errorCode;
+		}
+		return { o, active, failed, iconStatus, reason };
+	}, [collabTaskOverlay, state.messages, t]);
 	// 仅搜索需要拼接完整历史。正常流式更新只复制已加载的消息。
 	const searchMessages = useMemo(
 		() => (searchOpen && visibleStreamingMessage ? [...state.messages, visibleStreamingMessage] : state.messages),
@@ -1018,7 +1070,7 @@ export function MessageList({
 							{paging ? t("loadingEarlierSessions") : t("loadEarlierSessions")}
 						</button>
 					)}
-					{state.messages.length === 0 && !visibleStreamingMessage && (
+					{state.messages.length === 0 && !visibleStreamingMessage && !collabOverlay && (
 						<div className="empty-state">
 							<EmptyTemplateCards />
 							{uiChatEmpty && uiChatEmpty.length > 0 && (
@@ -1060,6 +1112,8 @@ export function MessageList({
 										onUiAction={onUiAction}
 										message={m}
 										conversationId={state.conversationId}
+										sessionId={state.sessionId}
+										sessionFile={state.sessionFile}
 										turnActivity={turn}
 										qnIndex={qIdx}
 										qnActive={qIdx !== undefined ? qIdx === activeIdx : undefined}
@@ -1084,6 +1138,31 @@ export function MessageList({
 							</div>
 						);
 					})}
+					{collabOverlay && (
+						<div
+							className={`msg collab-task-temp ${collabOverlay.active ? "is-starting" : "is-failed"}`}
+							data-collab-task-id={collabOverlay.o.taskId}
+						>
+							<div className="collab-task-temp-head">
+								<CollabStatusIcon status={collabOverlay.iconStatus} />
+								<span className="collab-task-temp-origin">{t("collabDispatchedFromParent")}</span>
+								{collabOverlay.o.title && <span className="collab-task-temp-title">{collabOverlay.o.title}</span>}
+								{collabOverlay.failed && <span className="collab-task-temp-badge">{t("collabTaskNotStarted")}</span>}
+							</div>
+							{collabOverlay.failed && collabOverlay.reason && (
+								<div className="collab-task-temp-error">{t("collabTaskReason", { reason: collabOverlay.reason })}</div>
+							)}
+							{collabOverlay.o.instruction ? (
+								<div className="collab-task-temp-body">
+									<Markdown text={collabOverlay.o.instruction} hardBreaks />
+								</div>
+							) : collabOverlay.o.detailError ? (
+								<div className="collab-task-temp-error">{collabOverlay.o.detailError}</div>
+							) : (
+								<div className="collab-task-temp-loading">{t("loading")}</div>
+							)}
+						</div>
+					)}
 					{/* 仅流式中显示：isStreaming 为 false 说明运行已结算，此时若 retry
 					残留必是过期 flag（结束信号丢失），不显示，后续成功消息/agent_end
 					会把它清掉 */}

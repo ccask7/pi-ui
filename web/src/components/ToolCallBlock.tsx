@@ -25,6 +25,7 @@ import { parseDelegateArgs, shortenPath, toolArgHints, type DelegateField } from
 import { PRESENT_FILES_TOOL_NAME } from "../../../server/tool-manager.js";
 import { parsePresentArgs } from "../present-items";
 import { PresentedFiles } from "./PresentedFiles";
+import { OnDemandImage } from "./OnDemandImage";
 
 /** Kill just the running bash command(s) — the agent run itself continues. */
 export type KillBashHandler = () => void;
@@ -109,14 +110,16 @@ export const ToolCallBlock = memo(function ToolCallBlock({
 	const resultImages = useMemo(() => {
 		if (!showImages) return [];
 		const content = result?.content ?? [];
-		return content.filter(
-			(b): b is UiImageBlock =>
-				b.type === "image" &&
-				typeof (b as UiImageBlock).dataUrl === "string" &&
-				((b as UiImageBlock).dataUrl as string).startsWith("data:"),
-		);
+		return content.filter((b): b is UiImageBlock => {
+			if (b.type !== "image") return false;
+			const img = b as UiImageBlock;
+			return (
+				(typeof img.dataUrl === "string" && img.dataUrl.startsWith("data:")) ||
+				(typeof img.imageRef === "string" && img.imageRef.length > 0)
+			);
+		});
 	}, [showImages, result]);
-	const [zoomed, setZoomed] = useState<string | null>(null);
+	const [zoomed, setZoomed] = useState<UiImageBlock | null>(null);
 	useEffect(() => {
 		if (!zoomed) return;
 		const onKey = (e: KeyboardEvent) => {
@@ -349,26 +352,33 @@ export const ToolCallBlock = memo(function ToolCallBlock({
 			{resultImages.length > 0 && (
 				<div className="toolcall-images">
 					{resultImages.map((img, i) => (
-						<button
-							key={i}
-							type="button"
+						<div
+							key={`${result?.id ?? block.id}-${i}`}
 							className="toolcall-image"
+							role="button"
+							tabIndex={0}
 							title={t("toolImageZoom")}
 							aria-label={t("toolImageZoom")}
 							onClick={(e) => {
 								e.stopPropagation();
-								setZoomed(img.dataUrl as string);
+								setZoomed(img);
+							}}
+							onKeyDown={(e) => {
+								if (e.key === "Enter" || e.key === " ") {
+									e.preventDefault();
+									setZoomed(img);
+								}
 							}}
 						>
-							<img src={img.dataUrl} alt={`tool result image ${i + 1}`} />
-						</button>
+							<OnDemandImage image={img} alt={`tool result image ${i + 1}`} variant="tool" />
+						</div>
 					))}
 				</div>
 			)}
 			{zoomed &&
 				createPortal(
 					<div className="img-lightbox" role="dialog" aria-label={t("toolImageZoom")} onClick={() => setZoomed(null)}>
-						<img src={zoomed} alt="tool result preview" />
+						<OnDemandImage image={zoomed} alt="tool result preview" variant="message" priority="user" />
 					</div>,
 					document.body,
 				)}

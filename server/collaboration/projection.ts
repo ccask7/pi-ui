@@ -22,6 +22,8 @@ export function summarizeTask(task: StoredTask, pending?: CollabTaskSummary["pen
 		status: task.status,
 		...(pending ? { pending } : {}),
 		...(task.errorCode ? { errorCode: task.errorCode } : {}),
+		...(task.errorMessage ? { errorMessage: task.errorMessage } : {}),
+		...(task.inputEntryId ? { inputEntryId: task.inputEntryId } : {}),
 		createdAt: task.createdAt,
 		...(task.startedAt !== undefined ? { startedAt: task.startedAt } : {}),
 		...(task.endedAt !== undefined ? { endedAt: task.endedAt } : {}),

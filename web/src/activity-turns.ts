@@ -26,6 +26,9 @@ export interface TurnActivity {
 	headerId: string;
 	/** 当前最后一条非空正文按正常回复显示；后续正文出现时前一条转为阶段回复。 */
 	finalTextId: string | null;
+	/** 本轮最后一条助手消息的终止原因与错误信息（判定整轮结局，而非单次工具结果）。 */
+	stopReason?: string;
+	errorMessage?: string;
 }
 
 function isActivity(block: UiContentBlock): boolean {
@@ -72,6 +75,8 @@ export function collectTurnActivities(
 			needsHeader = true;
 		}
 		result.set(message.id, current);
+		current.stopReason = message.stopReason;
+		current.errorMessage = message.errorMessage;
 		const text = hasText(message);
 		if (text) current.finalTextId = message.id;
 		if (needsHeader && (text || message.errorMessage || message.content.some(isActivity))) {

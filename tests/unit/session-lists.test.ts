@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
@@ -332,4 +332,218 @@ it("shares archive and pin metadata across one refresh, keeping both active proj
 		{ name: "D", pinned: true },
 		{ name: "C", pinned: true },
 	]);
+});
+
+it("batch deletes archived transcripts, clears archive/pin metadata, and skips held sessions", async () => {
+	const { client, emit, root, paths, stores } = fixture(true, false);
+	client["sessionPins"].set(paths.C, true);
+	Object.assign(client, {
+		activeId: "active",
+		convs: new Map([["active", { id: "active", session: { sessionFile: paths.B } }]]),
+	});
+	await client.deleteSessions([paths.A, paths.B, paths.C, "  "]);
+	expect(existsSync(paths.A)).toBe(false);
+	expect(existsSync(paths.B)).toBe(true);
+	expect(existsSync(paths.C)).toBe(false);
+	expect(stores.archiveSet.has(resolve(paths.A))).toBe(false);
+	// 被活动/后台对话持有的 B 保留归档与文件，其余条目从置顶/归档中消失。
+	expect(stores.archiveSet.has(resolve(paths.B))).toBe(true);
+	expect(stores.pinMap.has(resolve(paths.C))).toBe(false);
+	expect(emit).toHaveBeenCalledWith(expect.objectContaining({ type: "notice", level: "warning" }));
+	expect(emit).toHaveBeenCalledWith({
+		type: "archived_sessions",
+		sessions: [expect.objectContaining({ path: paths.B })],
+	});
+	expect(emit).toHaveBeenCalledWith(
+		expect.objectContaining({
+			type: "sessions",
+			sessions: expect.not.arrayContaining([
+				expect.objectContaining({ path: paths.A }),
+				expect.objectContaining({ path: paths.C }),
+			]),
+		}),
+	);
+});
+
+it("batch delete rejects paths outside the sessions directory without deleting anything", async () => {
+	const { client, emit, root, paths } = fixture(true, false);
+	const outside = resolve(root, "..", "outside-session.jsonl");
+	await client.deleteSessions([paths.A, outside]);
+	expect(existsSync(paths.A)).toBe(true);
+	expect(emit).toHaveBeenCalledWith(expect.objectContaining({ type: "notice", level: "error" }));
+	expect(emit).not.toHaveBeenCalledWith(expect.objectContaining({ type: "archived_sessions" }));
+});
+
+it("reuses directory-fingerprint summaries after TTL without calling SDK list again", async () => {
+	const { client, emit, paths, root } = fixture(false, false);
+	const list = vi.spyOn(SessionManager, "list");
+	await client.refreshSessions();
+	expect(list).toHaveBeenCalledTimes(1);
+	emit.mockClear();
+	// Simulate TTL expiry while the directory stats stay unchanged.
+	client["sessionInfosCache"] = null;
+	await client.refreshSessions();
+	expect(list).toHaveBeenCalledTimes(1);
+	const first = emit.mock.calls.at(-1)?.[0];
+	expect(first.type).toBe("sessions");
+	expect(first.sessions.map((s: { path: string }) => s.path)).toEqual(
+		["other", "D", "C", "B", "A"].map((id) => paths[id]),
+	);
+	// Same summaries as a fresh SDK read (order/fields preserved).
+	const sdk = await SessionManager.list(root, root);
+	expect(
+		first.sessions.map((s: { path: string; name: string; messageCount: number; modified: number }) => ({
+			path: s.path,
+			name: s.name,
+			messageCount: s.messageCount,
+			modified: s.modified,
+		})),
+	).toEqual(
+		sdk.map((s) => ({ path: s.path, name: s.name, messageCount: s.messageCount, modified: s.modified.getTime() })),
+	);
+});
+
+it("detects external appends, additions and deletions and falls back to SDK list on change", async () => {
+	const { client, emit, root, paths } = fixture(false, false);
+	const list = vi.spyOn(SessionManager, "list");
+	await client.refreshSessions();
+	expect(list).toHaveBeenCalledTimes(1);
+	emit.mockClear();
+
+	// External terminal-style append (session_info rename) changes size/mtime.
+	const lastLine = readFileSync(paths.B, "utf8").trim().split("\n").at(-1)!;
+	const parentId = JSON.parse(lastLine).id;
+	appendFileSync(
+		paths.B,
+		JSON.stringify({
+			type: "session_info",
+			id: "B-renamed-info",
+			parentId,
+			timestamp: new Date(5000).toISOString(),
+			name: "外部改名",
+		}) + "\n",
+	);
+	client["sessionInfosCache"] = null;
+	await client.refreshSessions();
+	expect(list).toHaveBeenCalledTimes(2);
+	expect(emit.mock.calls.at(-1)?.[0].sessions).toEqual(
+		expect.arrayContaining([expect.objectContaining({ path: paths.B, name: "外部改名" })]),
+	);
+
+	emit.mockClear();
+	// New file appears.
+	const added = writeSessionFile(root, "added", 12_000, "新会话");
+	client["sessionInfosCache"] = null;
+	await client.refreshSessions();
+	expect(list).toHaveBeenCalledTimes(3);
+	expect(emit.mock.calls.at(-1)?.[0].sessions).toEqual(
+		expect.arrayContaining([expect.objectContaining({ path: added, name: "新会话" })]),
+	);
+
+	emit.mockClear();
+	// File removed.
+	rmSync(paths.A, { force: true });
+	client["sessionInfosCache"] = null;
+	await client.refreshSessions();
+	expect(list).toHaveBeenCalledTimes(4);
+	expect(emit.mock.calls.at(-1)?.[0].sessions).not.toEqual(
+		expect.arrayContaining([expect.objectContaining({ path: paths.A })]),
+	);
+});
+
+it("disables the fingerprint cache and falls back to SDK when fingerprinting fails", async () => {
+	const { client, emit, infos } = fixture(false, false);
+	const list = vi.spyOn(SessionManager, "list").mockResolvedValue(infos);
+	Object.assign(client, {
+		fingerprintSessionDir: () => ({ ok: false, error: "EACCES" }),
+	});
+	await client.refreshSessions();
+	expect(list).toHaveBeenCalledTimes(1);
+	expect(emit).toHaveBeenCalledWith(expect.objectContaining({ type: "sessions", sessions: expect.any(Array) }));
+	emit.mockClear();
+	await client.refreshSessions();
+	expect(list).toHaveBeenCalledTimes(2);
+	expect(emit).toHaveBeenCalled();
+});
+
+it("keeps full-text search on the authoritative SDK path instead of lightweight summaries", async () => {
+	const { client, emit, infos } = fixture(false, false);
+	const list = vi.spyOn(SessionManager, "list").mockResolvedValue(infos);
+	await client.refreshSessions();
+	expect(list).toHaveBeenCalledTimes(1);
+	emit.mockClear();
+	// TTL expired; search must read authoritative SessionInfo.allMessagesText.
+	client["sessionInfosCache"] = null;
+	await client["searchSessions"]("hello", 42);
+	expect(list).toHaveBeenCalledTimes(2);
+	const result = emit.mock.calls.find(([m]) => m.type === "session_search_results")?.[0];
+	expect(result).toMatchObject({ type: "session_search_results", reqId: 42, ok: true });
+	expect(result.results.length).toBeGreaterThan(0);
+});
+
+it("does not overwrite a previously valid list when a later refresh fails", async () => {
+	const { client, emit, infos, root } = fixture(false, false);
+	const list = vi.spyOn(SessionManager, "list").mockResolvedValueOnce(infos);
+	await client.refreshSessions();
+	const previous = emit.mock.calls.at(-1)?.[0].sessions;
+	emit.mockClear();
+	client["sessionInfosCache"] = null;
+	client["sessionDirFingerprintCache"] = undefined;
+	list.mockRejectedValueOnce(new Error("read failed"));
+	await client.refreshSessions();
+	const latest = emit.mock.calls.at(-1)?.[0];
+	expect(latest.type).toBe("sessions");
+	expect(latest.sessions).toEqual(previous);
+	void root;
+});
+
+it("truncated files that make SDK return empty keep the last valid list, allow retry, and recover", async () => {
+	const { client, emit, paths } = fixture(false, false);
+	const list = vi.spyOn(SessionManager, "list");
+	await client.refreshSessions();
+	expect(emit.mock.calls.at(-1)?.[0].sessions).toHaveLength(5);
+	const originals = new Map<string, string>();
+	for (const p of Object.values(paths)) {
+		originals.set(p, readFileSync(p, "utf8"));
+		writeFileSync(p, '{"type":"session","version":3', "utf8");
+	}
+	emit.mockClear();
+	await client.refreshSessions();
+	expect(emit.mock.calls.at(-1)?.[0].sessions).toHaveLength(5);
+	await client.refreshSessions();
+	expect(emit.mock.calls.at(-1)?.[0].sessions).toHaveLength(5);
+	expect(list.mock.calls.length).toBeGreaterThanOrEqual(3);
+
+	// Restore valid files: the next refresh parses through SDK and updates cache.
+	for (const [p, content] of originals) writeFileSync(p, content, "utf8");
+	emit.mockClear();
+	await client.refreshSessions();
+	expect(emit.mock.calls.at(-1)?.[0].sessions).toHaveLength(5);
+	const beforeDeleteCalls = list.mock.calls.length;
+	// Unchanged refresh after recovery uses the new valid fingerprint cache.
+	client["sessionInfosCache"] = null;
+	await client.refreshSessions();
+	expect(list.mock.calls.length).toBe(beforeDeleteCalls);
+
+	// Real deletion of every transcript is a valid empty list.
+	for (const p of Object.values(paths)) rmSync(p, { force: true });
+	emit.mockClear();
+	await client.refreshSessions();
+	expect(emit.mock.calls.at(-1)?.[0].sessions).toEqual([]);
+});
+
+it("partial SDK result (one truncated file, one valid) preserves the unreadable file's last summary", async () => {
+	const { client, emit, paths } = fixture(false, false);
+	await client.refreshSessions();
+	const aOriginal = readFileSync(paths.A, "utf8");
+	writeFileSync(paths.A, '{"type":"session"', "utf8");
+	// Modify another file so it still parses as an updated session.
+	const changed = readFileSync(paths.B, "utf8").replace('"name":"B"', '"name":"B-changed"');
+	writeFileSync(paths.B, changed, "utf8");
+	emit.mockClear();
+	await client.refreshSessions();
+	const sessions = emit.mock.calls.at(-1)?.[0].sessions as Array<{ path: string; name: string }>;
+	expect(sessions.find((s) => s.path === paths.A)?.name).toBe("A");
+	expect(sessions.find((s) => s.path === paths.B)?.name).toBe("B-changed");
+	writeFileSync(paths.A, aOriginal, "utf8");
 });

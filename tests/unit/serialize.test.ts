@@ -121,6 +121,25 @@ describe("serializeMessage: toolResult 的图片", () => {
 		expect(msg?.content[0]).toMatchObject({ type: "image" });
 	});
 
+	it("同时带内嵌 data 与本地 attachment URL 时优先保留原始字节", () => {
+		const msg = serializeMessage(
+			toolResultWith([
+				{
+					type: "image",
+					data: "aGVsbG8=",
+					mimeType: "image/png",
+					source: { type: "url", url: "/api/attachment/abcdef0123456789" },
+				},
+			]),
+			0,
+		);
+		expect(msg?.content[0]).toMatchObject({
+			type: "image",
+			dataUrl: "data:image/png;base64,aGVsbG8=",
+			mimeType: "image/png",
+		});
+	});
+
 	it("无图片时形状与旧版一致（单个文本块）", () => {
 		const msg = serializeMessage(toolResultWith([{ type: "text", text: "ok" }]), 0);
 		expect(msg?.content).toEqual([{ type: "text", text: "ok", truncated: false }]);

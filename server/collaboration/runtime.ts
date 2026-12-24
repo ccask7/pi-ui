@@ -11,9 +11,11 @@ import type { CollabErrorCode, CollabTaskSummary } from "../protocol.js";
 
 /** SDK run lifecycle events forwarded by the runtime host for a bound task. */
 export interface CollabRuntimeEvent {
-	kind: "run_start" | "run_end" | "pending";
+	kind: "run_start" | "run_end" | "pending" | "input" | "delivery_settled";
 	conversationId: string;
 	sessionId: string;
+	/** Task this event belongs to (late events from an older delivery are ignored). */
+	taskId?: string;
 	runId?: string;
 	/** run_end only */
 	willRetry?: boolean;
@@ -22,6 +24,9 @@ export interface CollabRuntimeEvent {
 	resultEntryId?: string | null;
 	inputEntryId?: string | null;
 	errorCode?: string;
+	errorMessage?: string;
+	/** delivery_settled only: user stop requested / delivery canceled before run start. */
+	canceled?: boolean;
 }
 
 /** Stricter-of dispatch policy intersection (dispatcher ∩ target/workspace/global). */
@@ -63,7 +68,14 @@ export interface CollabRuntimeHost {
 	createMember(
 		cwd: string,
 		opts: { name?: string; followSessionId?: string; preferClientId?: string; policy?: CollabDispatchPolicy },
-	): Promise<{ conversationId: string; sessionId: string }>;
+	): Promise<{
+		conversationId: string;
+		sessionId: string;
+		title?: string;
+		sessionFile?: string;
+		model?: string;
+		thinkingLevel?: string;
+	}>;
 	/** Resolve the dispatcher's current permission/agent preset (null = cannot
 	 *  determine → dispatch must be refused rather than escalating privileges). */
 	resolveDispatchPolicy?(parentSessionId: string, preferClientId?: string): CollabDispatchPolicy | null;
@@ -82,7 +94,7 @@ export interface CollabRuntimeHost {
 	/** Deliver the task as an ordinary user message to the bound instance. */
 	dispatchTask(conversationId: string, text: string, taskId: string): Promise<void>;
 	steerTask(conversationId: string, text: string): Promise<void>;
-	abortTask(conversationId: string, reason: string): Promise<void>;
+	abortTask(conversationId: string, reason: string, taskId?: string): Promise<void>;
 	isConversationBusy(conversationId: string): boolean;
 	findOpenBySession(sessionId: string): { conversationId: string; busy: boolean } | null;
 	pendingState(conversationId: string): CollabTaskSummary["pending"];

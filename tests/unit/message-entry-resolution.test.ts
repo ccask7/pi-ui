@@ -149,3 +149,42 @@ describe("消息节点 ID 解析", () => {
 		expect(resolve(conversation, compact.id)).toBe(entries[3]);
 	});
 });
+
+describe("同毫秒等长异图的序列化缓存", () => {
+	it("相同时间戳、相同图片长度的不同图片不会共用缓存对象", () => {
+		const imgA = "A".repeat(120);
+		const imgB = "B".repeat(120);
+		const entries: TestEntry[] = [
+			{
+				id: "e1",
+				parentId: null,
+				type: "message",
+				message: {
+					role: "user",
+					content: [{ type: "image", data: imgA, mimeType: "image/png" }],
+					timestamp: 1000,
+				},
+			},
+			{
+				id: "e2",
+				parentId: "e1",
+				type: "message",
+				message: {
+					role: "user",
+					content: [{ type: "image", data: imgB, mimeType: "image/png" }],
+					timestamp: 1000,
+				},
+			},
+		];
+		const conversation = makeConversation(entries);
+		const first = serialize(conversation, entries[0].message!);
+		const second = serialize(conversation, entries[1].message!);
+		expect(first.id).toBe("u-1000-1");
+		expect(second.id).toBe("u-1000-2");
+		expect((first.content[0] as { dataUrl?: string }).dataUrl).toBe(`data:image/png;base64,${imgA}`);
+		expect((second.content[0] as { dataUrl?: string }).dataUrl).toBe(`data:image/png;base64,${imgB}`);
+		// Repeated scans reuse each message's own cached object without swapping.
+		expect(serialize(conversation, entries[0].message!)).toBe(first);
+		expect(serialize(conversation, entries[1].message!)).toBe(second);
+	});
+});

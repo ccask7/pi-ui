@@ -6,7 +6,17 @@
 // Defaults to Vite dev server on 5173 + local backend on 8788 (isolated temp data/agent dirs).
 // Only spawns/kills its own child processes and never touches the global :8787 service.
 import { spawn, execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+	closeSync,
+	mkdirSync,
+	mkdtempSync,
+	openSync,
+	readFileSync,
+	rmSync,
+	statfsSync,
+	writeFileSync,
+	writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -29,6 +39,16 @@ const argv = Object.fromEntries(
 );
 const RUNS = Number(argv.runs || 10);
 const SUITE = argv.suite || "core";
+const VALID_SUITES = new Set(["core", "large", "single", "rapid", "memory", "images"]);
+if (!VALID_SUITES.has(SUITE)) {
+	console.error(`Unknown suite: ${SUITE} (expected ${[...VALID_SUITES].join(", ")})`);
+	process.exit(2);
+}
+const GROUP = (argv.group || "b").toLowerCase();
+if (SUITE === "images" && !["a", "b", "c"].includes(GROUP)) {
+	console.error(`Unknown images group: ${GROUP} (expected a, b, c)`);
+	process.exit(2);
+}
 const MODE = argv.mode || "dev";
 const OUT = argv.out || "";
 const SERVER_PORT = MODE === "dev" ? 8788 : Number(argv.port || 8977);
@@ -367,9 +387,445 @@ const suiteDefinitions = {
 	],
 };
 
-const seeded = (suiteDefinitions[SUITE] || suiteDefinitions.core)();
-const other = seeded[0];
-const targets = seeded.slice(1);
+let seeded = [];
+let other = null;
+let targets = [];
+let perfExtra = {};
+let probeFile = null;
+let probeQuery = "";
+
+// ---------- images / stress datasets (phase 0) ----------
+
+const IMAGE_DIM = 420;
+const IMAGE_MIN_BYTES = 460 * 1024;
+const IMAGE_MAX_BYTES = 620 * 1024;
+let imageSequence = 0;
+
+function imageUsage() {
+	return {
+		input: 0,
+		output: 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 0,
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+	};
+}
+
+function sdkAssistant(text, timestamp, extra = {}) {
+	return {
+		role: "assistant",
+		content: Array.isArray(extra.content) ? extra.content : [{ type: "text", text }],
+		api: "openai-completions",
+		provider: "perf",
+		model: "perf-mock",
+		usage: imageUsage(),
+		stopReason: extra.stopReason ?? "stop",
+		timestamp,
+	};
+}
+
+async function generateCanvasImages(page, count, width = IMAGE_DIM, height = IMAGE_DIM) {
+	const startIndex = imageSequence;
+	imageSequence += count;
+	const out = [];
+	for (let offset = 0; offset < count; offset += 10) {
+		const batchCount = Math.min(10, count - offset);
+		const batch = await page.evaluate(
+			async ({ start, count: n, width: w, height: h }) => {
+				const result = [];
+				for (let j = 0; j < n; j++) {
+					const idx = start + j;
+					const canvas = document.createElement("canvas");
+					canvas.width = w;
+					canvas.height = h;
+					const ctx = canvas.getContext("2d", { willReadFrequently: true });
+					const data = ctx.createImageData(w, h);
+					let s = (0x9e3779b9 ^ Math.imul(idx + 1, 0x85ebca6b)) >>> 0 || 1;
+					const next = () => {
+						s ^= s << 13;
+						s ^= s >>> 17;
+						s ^= s << 5;
+						return s >>> 0;
+					};
+					for (let i = 0; i < data.data.length; i += 4) {
+						const a = next();
+						const b = next();
+						data.data[i] = a & 255;
+						data.data[i + 1] = (a >>> 8) & 255;
+						data.data[i + 2] = b & 255;
+						data.data[i + 3] = 255;
+					}
+					ctx.putImageData(data, 0, 0);
+					const gradient = ctx.createLinearGradient(0, 0, w, h);
+					gradient.addColorStop(0, `hsla(${(idx * 47) % 360}, 80%, 55%, 0.20)`);
+					gradient.addColorStop(1, "rgba(0,0,0,0)");
+					ctx.fillStyle = gradient;
+					ctx.fillRect(0, 0, w, h);
+					ctx.fillStyle = "rgba(0,0,0,0.68)";
+					ctx.fillRect(0, 0, 230, 58);
+					ctx.fillStyle = "#fff";
+					ctx.font = "bold 28px sans-serif";
+					ctx.fillText(`IMG-${idx}`, 12, 40);
+					const dataUrl = canvas.toDataURL("image/jpeg", 1);
+					if (!dataUrl.startsWith("data:image/jpeg;base64,") || canvas.width !== w || canvas.height !== h) {
+						throw new Error(`image ${idx} encode failed`);
+					}
+					const probe = new Image();
+					probe.src = dataUrl;
+					await probe.decode();
+					if (probe.naturalWidth !== w || probe.naturalHeight !== h) {
+						throw new Error(`image ${idx} decode size mismatch`);
+					}
+					const b64 = dataUrl.slice(dataUrl.indexOf(",") + 1);
+					result.push({
+						dataUrl,
+						b64,
+						mimeType: "image/jpeg",
+						bytes: Math.floor((b64.length * 3) / 4),
+						width: probe.naturalWidth,
+						height: probe.naturalHeight,
+					});
+				}
+				return result;
+			},
+			{ start: startIndex + offset, count: batchCount, width, height },
+		);
+		for (const img of batch) {
+			if (img.bytes < IMAGE_MIN_BYTES || img.bytes > IMAGE_MAX_BYTES) {
+				throw new Error(`image size ${img.bytes} bytes outside 460-620 KiB target window`);
+			}
+			out.push(img);
+		}
+	}
+	return out;
+}
+
+function sdkImageContent(img) {
+	return { type: "image", data: img.b64, mimeType: img.mimeType };
+}
+
+async function seedImageSession({ page, id, title, kind }) {
+	const imageCount = kind === "other" ? 2 : 50;
+	const file = join(SESSIONS, `2026-08-04T00-00-00-000Z_${id}.jsonl`);
+	// Generate images first; timing starts only after all seeding completes.
+	const images =
+		kind === "visible"
+			? [...(await generateCanvasImages(page, 48)), ...(await generateCanvasImages(page, 2, 760, 235))]
+			: await generateCanvasImages(page, imageCount);
+	const lines = [
+		JSON.stringify({
+			type: "session",
+			version: 3,
+			id,
+			timestamp: "2026-08-04T00:00:00.000Z",
+			cwd: WORK,
+		}),
+	];
+	let seq = 0;
+	let parentId = null;
+	let clock = 1722700800000;
+	const add = (message) => {
+		seq += 1;
+		const eid = `m${seq}`;
+		lines.push(JSON.stringify(makeMessageEntry(eid, parentId, message)));
+		parentId = eid;
+	};
+	const addTextTurn = (t) => {
+		clock += 2000;
+		add({ role: "user", content: [{ type: "text", text: `${title} question-${t}-end` }], timestamp: clock });
+		add(sdkAssistant(`answer-${t}-end\n\n- item ${t}.1\n- item ${t}.2`, clock + 500));
+	};
+	if (kind === "other") {
+		for (let t = 0; t < 50; t++) {
+			if (t === 10) {
+				clock += 2000;
+				add({
+					role: "user",
+					content: [{ type: "text", text: `${title} question-${t}-end` }, sdkImageContent(images[0])],
+					timestamp: clock,
+				});
+				add(sdkAssistant(`answer-${t}-end`, clock + 500));
+			} else if (t === 40) {
+				clock += 2000;
+				add({ role: "user", content: [{ type: "text", text: `${title} question-${t}-end` }], timestamp: clock });
+				add({
+					role: "custom",
+					customType: "file",
+					display: true,
+					content: [
+						{ type: "text", text: `<file path="attach-${id}.jpg" size="${images[1].bytes}" />` },
+						sdkImageContent(images[1]),
+					],
+					details: { name: `other-${id}.jpg`, mode: "image", size: images[1].bytes },
+					timestamp: clock + 100,
+				});
+				add(sdkAssistant(`answer-${t}-end`, clock + 500));
+			} else {
+				addTextTurn(t);
+			}
+		}
+	} else if (kind === "history") {
+		let imgIdx = 0;
+		for (let t = 0; t < 50; t++) {
+			clock += 2000;
+			if (t < 15) {
+				const blocks = [{ type: "text", text: `${title} question-${t}-end` }];
+				for (let k = 0; k < 2; k++) blocks.push(sdkImageContent(images[imgIdx++]));
+				add({ role: "user", content: blocks, timestamp: clock });
+				add(sdkAssistant(`answer-${t}-end`, clock + 500));
+			} else if (t < 25) {
+				add({ role: "user", content: [{ type: "text", text: `${title} question-${t}-end` }], timestamp: clock });
+				const img = images[imgIdx++];
+				add({
+					role: "custom",
+					customType: "file",
+					display: true,
+					content: [
+						{ type: "text", text: `<file path="attach-${id}-${t}.jpg" size="${img.bytes}" />` },
+						sdkImageContent(img),
+					],
+					details: { name: `history-${t}.jpg`, mode: "image", size: img.bytes },
+					timestamp: clock + 100,
+				});
+				add(sdkAssistant(`answer-${t}-end`, clock + 500));
+			} else if (t < 35) {
+				const img = images[imgIdx++];
+				const callId = `call-img-${id}-${t}`;
+				add({ role: "user", content: [{ type: "text", text: `${title} question-${t}-end` }], timestamp: clock });
+				add(
+					sdkAssistant("", clock + 200, {
+						content: [{ type: "toolCall", id: callId, name: "bash", arguments: { command: `echo image-${t}` } }],
+						stopReason: "toolUse",
+					}),
+				);
+				add({
+					role: "toolResult",
+					toolCallId: callId,
+					toolName: "bash",
+					content: [{ type: "text", text: `tool-output-${t}` }, sdkImageContent(img)],
+					isError: false,
+					timestamp: clock + 350,
+				});
+				add(sdkAssistant(`answer-${t}-end`, clock + 500));
+			} else {
+				addTextTurn(t);
+			}
+		}
+	} else if (kind === "visible") {
+		let imgIdx = 0;
+		for (let t = 0; t < 50; t++) {
+			clock += 2000;
+			if (t < 15) {
+				const blocks = [{ type: "text", text: `${title} question-${t}-end` }];
+				for (let k = 0; k < 2; k++) blocks.push(sdkImageContent(images[imgIdx++]));
+				add({ role: "user", content: blocks, timestamp: clock });
+				add(sdkAssistant(`answer-${t}-end`, clock + 500));
+			} else if (t < 23) {
+				add({ role: "user", content: [{ type: "text", text: `${title} question-${t}-end` }], timestamp: clock });
+				const img = images[imgIdx++];
+				add({
+					role: "custom",
+					customType: "file",
+					display: true,
+					content: [
+						{ type: "text", text: `<file path="attach-${id}-${t}.jpg" size="${img.bytes}" />` },
+						sdkImageContent(img),
+					],
+					details: { name: `visible-${t}.jpg`, mode: "image", size: img.bytes },
+					timestamp: clock + 100,
+				});
+				add(sdkAssistant(`answer-${t}-end`, clock + 500));
+			} else if (t < 33) {
+				const img = images[imgIdx++];
+				const callId = `call-img-${id}-${t}`;
+				add({ role: "user", content: [{ type: "text", text: `${title} question-${t}-end` }], timestamp: clock });
+				add(
+					sdkAssistant("", clock + 200, {
+						content: [{ type: "toolCall", id: callId, name: "bash", arguments: { command: `echo image-${t}` } }],
+						stopReason: "toolUse",
+					}),
+				);
+				add({
+					role: "toolResult",
+					toolCallId: callId,
+					toolName: "bash",
+					content: [{ type: "text", text: `tool-output-${t}` }, sdkImageContent(img)],
+					isError: false,
+					timestamp: clock + 350,
+				});
+				add(sdkAssistant(`answer-${t}-end`, clock + 500));
+			} else if (t < 49) {
+				addTextTurn(t);
+			} else {
+				// Final turn: two wide images in the user message + a short reply so
+				// both images intersect the bottom viewport at once.
+				const lastTwo = images.slice(48, 50);
+				add({
+					role: "user",
+					content: [{ type: "text", text: `${title} question-${t}-end` }, ...lastTwo.map(sdkImageContent)],
+					timestamp: clock,
+				});
+				add(sdkAssistant(`answer-${t}-end`, clock + 500));
+			}
+		}
+	} else if (kind === "same-turn") {
+		for (let t = 0; t < 50; t++) {
+			clock += 2000;
+			if (t === 10) {
+				const blocks = [{ type: "text", text: `${title} question-${t}-end` }];
+				for (const img of images) blocks.push(sdkImageContent(img));
+				add({ role: "user", content: blocks, timestamp: clock });
+				add(sdkAssistant(`answer-${t}-end`, clock + 500));
+			} else {
+				addTextTurn(t);
+			}
+		}
+	}
+	writeFileSync(file, lines.join("\n") + "\n", "utf8");
+	return { id, title, file, bytes: readFileSync(file).length, imageCount };
+}
+
+async function seedStressGroup(page) {
+	const totalTarget = 2 * 1024 * 1024 * 1024 + 16 * 1024 * 1024;
+	const perFile = Math.ceil(totalTarget / 100);
+	try {
+		const st = statfsSync(tmpdir());
+		const free = Number(st.bavail) * Number(st.bsize);
+		if (!Number.isFinite(free) || free < totalTarget * 1.2) {
+			return { skippedReason: `insufficient disk space: free=${free}, need=${Math.ceil(totalTarget * 1.2)}` };
+		}
+	} catch (err) {
+		return { skippedReason: `statfs failed: ${err.message}` };
+	}
+	// Image-heavy stress sessions (valid, decodable JPEG from the browser canvas)
+	// so the SDK list scan is exercised without retaining 2 GiB of text.
+	const stressImage = (await generateCanvasImages(page, 1))[0];
+	const sessions = [];
+	let totalBytes = 0;
+	let imageCount = 0;
+	for (let i = 0; i < 100; i++) {
+		const id = `stress-${String(i).padStart(3, "0")}`;
+		const title = i === 99 ? "STRESS-target-21MB" : i === 98 ? "STRESS-other-21MB" : `STRESS-${id}`;
+		const file = join(SESSIONS, `2026-08-04T00-00-00-000Z_${id}.jsonl`);
+		const fd = openSync(file, "w");
+		let written = 0;
+		let seq = 0;
+		let parentId = null;
+		const writeEntry = (entry) => {
+			seq += 1;
+			const eid = `m${seq}`;
+			const line = JSON.stringify(makeMessageEntry(eid, parentId, entry)) + "\n";
+			writeSync(fd, line);
+			parentId = eid;
+			written += Buffer.byteLength(line);
+		};
+		try {
+			const header = JSON.stringify({
+				type: "session",
+				version: 3,
+				id,
+				timestamp: "2026-08-04T00:00:00.000Z",
+				cwd: WORK,
+			});
+			writeSync(fd, header + "\n");
+			written += Buffer.byteLength(header) + 1;
+			let t = 0;
+			while (written < perFile) {
+				const clock = 1722700800000 + t * 2000;
+				writeEntry({
+					role: "user",
+					content: [{ type: "text", text: `${title} question-${t}-end` }, sdkImageContent(stressImage)],
+					timestamp: clock,
+				});
+				writeEntry(sdkAssistant(`answer-${t}-end`, clock + 500));
+				imageCount += 1;
+				t++;
+			}
+		} finally {
+			closeSync(fd);
+		}
+		const bytes = written;
+		totalBytes += bytes;
+		if (i === 98 || i === 99) sessions.push({ id, title, file, bytes });
+	}
+	return { sessions, totalBytes, imageCount };
+}
+
+async function prepareSeeded(page) {
+	if (SUITE !== "images") {
+		seeded = suiteDefinitions[SUITE]();
+		other = seeded[0];
+		targets = seeded.slice(1);
+		return;
+	}
+	perfExtra = { group: GROUP };
+	if (GROUP === "a") {
+		const created = [];
+		for (let i = 0; i < 100; i++) {
+			const isOther = i === 0;
+			const isTarget = i === 99;
+			const title = isOther ? "IMG-A-other-text" : isTarget ? "IMG-A-target-text-50" : `IMG-A-text-${i}`;
+			created.push(seedSession({ id: `img-a-${i}`, title, turns: 50 }));
+		}
+		other = created[0];
+		targets = [created[99]];
+		seeded = [other, ...targets];
+		probeFile = created[1]?.file ?? null;
+		probeQuery = targets[0].title;
+		perfExtra.datasetCount = created.length;
+		perfExtra.datasetBytes = created.reduce((n, s) => n + s.bytes, 0);
+		perfExtra.imageCount = 0;
+	} else if (GROUP === "b") {
+		const created = [];
+		for (let i = 0; i < 97; i++) {
+			const isOther = i === 0;
+			const title = isOther ? "IMG-B-other-2" : `IMG-B-other-${i}`;
+			created.push(await seedImageSession({ page, id: `img-b-${i}`, title, kind: "other" }));
+		}
+		const targetsCreated = [];
+		targetsCreated.push(
+			await seedImageSession({ page, id: "img-b-history", title: "IMG-B-history-50", kind: "history" }),
+		);
+		targetsCreated.push(
+			await seedImageSession({ page, id: "img-b-visible", title: "IMG-B-visible-2", kind: "visible" }),
+		);
+		targetsCreated.push(
+			await seedImageSession({ page, id: "img-b-same-turn", title: "IMG-B-same-turn-50", kind: "same-turn" }),
+		);
+		created.push(...targetsCreated);
+		other = created[0];
+		targets = targetsCreated;
+		seeded = [other, ...targets];
+		probeFile = created[1]?.file ?? null;
+		probeQuery = targets[0].title;
+		perfExtra.datasetCount = created.length;
+		perfExtra.datasetBytes = created.reduce((n, s) => n + s.bytes, 0);
+		perfExtra.imageCount = 97 * 2 + 3 * 50;
+	} else {
+		const stress = await seedStressGroup(page);
+		if (stress.skippedReason) {
+			perfExtra = { group: GROUP, stressSkipped: stress.skippedReason };
+			console.log(`STRESS SKIPPED: ${stress.skippedReason}`);
+			other = seedSession({ id: "img-c-fallback-other", title: "IMG-C-other-fallback", turns: 2 });
+			targets = [seedSession({ id: "img-c-fallback-target", title: "STRESS-target-fallback", turns: 4 })];
+			seeded = [other, ...targets];
+		} else {
+			perfExtra = {
+				group: GROUP,
+				datasetCount: 100,
+				datasetBytes: stress.totalBytes,
+				stressSkipped: null,
+				imageCount: stress.imageCount,
+			};
+			other = stress.sessions[0];
+			targets = [stress.sessions[1]];
+			seeded = [other, ...targets];
+			probeFile = seeded[0].file;
+			probeQuery = targets[0].title;
+		}
+	}
+}
 
 // ---------- start app ----------
 
@@ -498,17 +954,77 @@ async function clickAndWaitTrace(page, target, beforeLogCount, measureFeedback =
 		beforeLogCount,
 		{ timeout: 15000 },
 	);
+	let imageReady = null;
+	if (SUITE === "images") {
+		const startedAt = Date.now();
+		let snapshot = null;
+		while (Date.now() - startedAt < 5000) {
+			snapshot = await page.evaluate(() => {
+				const vw = window.innerWidth;
+				const vh = window.innerHeight;
+				const intersects = (el) => {
+					const r = el.getBoundingClientRect();
+					return r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw && r.width > 0 && r.height > 0;
+				};
+				const refs = Array.from(document.querySelectorAll(".messages [data-image-ref]"));
+				const visibleRefs = refs.filter(intersects).map((el) => ({
+					pending: el.getAttribute("data-image-pending") === "true",
+					hasImg: !!el.querySelector("img"),
+					w: Math.round(el.getBoundingClientRect().width),
+					h: Math.round(el.getBoundingClientRect().height),
+				}));
+				const imgs = Array.from(document.querySelectorAll(".messages img"));
+				const visibleImgs = imgs.filter(intersects).map((img) => ({
+					complete: img.complete,
+					naturalWidth: img.naturalWidth,
+				}));
+				return {
+					refNodes: refs.length,
+					visibleRefs,
+					visibleImgs,
+					pendingVisibleRefs: visibleRefs.filter((r) => r.pending).length,
+					loadedVisibleRefs: visibleRefs.filter((r) => r.hasImg).length,
+					incompleteVisibleImgs: visibleImgs.filter((i) => !i.complete || i.naturalWidth === 0).length,
+				};
+			});
+			if (
+				snapshot.pendingVisibleRefs === 0 &&
+				snapshot.loadedVisibleRefs === snapshot.visibleRefs.length &&
+				snapshot.incompleteVisibleImgs === 0 &&
+				(snapshot.visibleRefs.length > 0 || snapshot.visibleImgs.length > 0 || snapshot.refNodes === 0)
+			) {
+				break;
+			}
+			await sleep(50);
+		}
+		const now = await page.evaluate(() => performance.now());
+		const rawLog = await page.evaluate(() => window.__ccuiPerfLogs?.at(-1) ?? null);
+		let startT0 = null;
+		try {
+			startT0 = rawLog ? (JSON.parse(rawLog)?.t0 ?? null) : null;
+		} catch {}
+		imageReady = {
+			...snapshot,
+			waitMs: Date.now() - startedAt,
+			readyMs: typeof startT0 === "number" && Number.isFinite(startT0) ? Number((now - startT0).toFixed(2)) : null,
+		};
+	}
 	const raw = await page.evaluate(() => window.__ccuiPerfLogs?.at(-1) ?? null);
+	const parsedLog = raw ? JSON.parse(raw) : null;
+	if (imageReady && parsedLog) imageReady.placeholderMs = parsedLog.clientMs?.clickToPaint ?? null;
 	const snap = await page.evaluate(() => ({
 		stats: window.__ccuiMarkdownCacheStats ?? null,
+		imageStats: window.__ccuiImageStats ?? null,
 		mountedMessages: document.querySelectorAll(".messages [data-msg-id]").length,
 		domNodes: document.querySelectorAll(".messages *").length,
 		wsSent: window.__wsSentTypes ?? {},
 	}));
 	return {
-		log: raw ? JSON.parse(raw) : null,
+		log: parsedLog,
 		feedback,
+		imageReady,
 		stats: snap.stats,
+		imageStats: snap.imageStats,
 		mountedMessages: snap.mountedMessages,
 		domNodes: snap.domNodes,
 		wsSent: snap.wsSent,
@@ -535,10 +1051,140 @@ function combineDelta(prev, next) {
 	return { hits, misses, hitRate: total > 0 ? hits / total : null };
 }
 
+async function measureListProbe(origin, targetTitle) {
+	if (!probeFile) return null;
+	const { WebSocket } = await import("ws");
+	const url = origin.replace(/^http/, "ws") + "/ws";
+	const ws = new WebSocket(url);
+	const listeners = new Set();
+	ws.on("message", (data) => {
+		let msg;
+		try {
+			msg = JSON.parse(data.toString());
+		} catch {
+			return;
+		}
+		for (const fn of [...listeners]) fn(msg);
+	});
+	const waitMsg = (type, pred = () => true, timeoutMs = 120000) =>
+		new Promise((resolve, reject) => {
+			const timer = setTimeout(() => {
+				listeners.delete(fn);
+				reject(new Error(`probe timeout waiting for ${type}`));
+			}, timeoutMs);
+			const fn = (msg) => {
+				if (msg.type !== type || !pred(msg)) return;
+				clearTimeout(timer);
+				listeners.delete(fn);
+				resolve(msg);
+			};
+			listeners.add(fn);
+		});
+	await new Promise((resolve, reject) => {
+		ws.once("open", resolve);
+		ws.once("error", reject);
+	});
+	const clientId = `perf-list-probe-${Date.now()}`;
+	const readyP = waitMsg("ready", (m) => m.clientId === clientId, 30000);
+	ws.send(JSON.stringify({ type: "hello", clientId, protocolVersion: 30, imageRefs: true }));
+	const ready = await readyP;
+	const listOnce = async () => {
+		const t0 = performance.now();
+		const p = waitMsg("sessions", () => true, 120000);
+		ws.send(JSON.stringify({ type: "list_sessions" }));
+		const msg = await p;
+		return { ms: Number((performance.now() - t0).toFixed(2)), count: msg.sessions?.length ?? 0 };
+	};
+	const cold = await listOnce();
+	const warm = await listOnce();
+	await sleep(3200);
+	const expired = await listOnce();
+	let changed = null;
+	try {
+		const raw = readFileSync(probeFile, "utf8");
+		const lines = raw.split("\n").filter((line) => line.trim());
+		let lastId = null;
+		for (let i = lines.length - 1; i >= 0; i--) {
+			try {
+				const entry = JSON.parse(lines[i]);
+				if (typeof entry.id === "string") {
+					lastId = entry.id;
+					break;
+				}
+			} catch {}
+		}
+		const rename = `IMG-PROBE-RENAMED-${Date.now()}`;
+		const info = JSON.stringify({
+			type: "session_info",
+			id: `probe-si-${Date.now()}`,
+			parentId: lastId,
+			timestamp: new Date().toISOString(),
+			name: rename,
+		});
+		writeFileSync(probeFile, raw + (raw.endsWith("\n") ? "" : "\n") + info + "\n", "utf8");
+		await sleep(3200);
+		const t0 = performance.now();
+		const p = waitMsg("sessions", () => true, 120000);
+		ws.send(JSON.stringify({ type: "list_sessions" }));
+		const msg = await p;
+		changed = {
+			ms: Number((performance.now() - t0).toFixed(2)),
+			count: msg.sessions?.length ?? 0,
+			verified: (msg.sessions ?? []).some((s) => s.name === rename || s.title === rename),
+		};
+	} catch (err) {
+		changed = { error: err instanceof Error ? err.message : String(err) };
+	}
+	let search = null;
+	try {
+		const t0 = performance.now();
+		const p = waitMsg("session_search_results", (m) => m.reqId === 77, 120000);
+		ws.send(JSON.stringify({ type: "search_sessions", reqId: 77, query: targetTitle }));
+		const msg = await p;
+		search = {
+			ms: Number((performance.now() - t0).toFixed(2)),
+			hits: msg.results?.length ?? 0,
+			ok: msg.ok !== false,
+		};
+	} catch (err) {
+		search = { error: err instanceof Error ? err.message : String(err) };
+	}
+	const projectsOnce = async () => {
+		const t0 = performance.now();
+		const p = waitMsg("projects", () => true, 120000);
+		ws.send(JSON.stringify({ type: "list_projects" }));
+		const msg = await p;
+		return { ms: Number((performance.now() - t0).toFixed(2)), count: msg.projects?.length ?? 0 };
+	};
+	let projectsCold = null;
+	let projectsWarm = null;
+	try {
+		projectsCold = await projectsOnce();
+		projectsWarm = await projectsOnce();
+	} catch (err) {
+		projectsCold = { error: err instanceof Error ? err.message : String(err) };
+	}
+	ws.close();
+	return {
+		capability: ready.imageRefs === true,
+		coldMs: cold.ms,
+		coldCount: cold.count,
+		warmMs: warm.ms,
+		expiredMs: expired.ms,
+		singleChange: changed,
+		search,
+		projectsCold,
+		projectsWarm,
+	};
+}
+
 async function main() {
-	await startApp();
 	browser = await chromium.launch({ executablePath: CHROME_PATH, headless: true });
 	const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+	const seedPage = await context.newPage();
+	await prepareSeeded(seedPage);
+	await seedPage.close();
+	await startApp();
 	const page = await context.newPage();
 	const pageErrors = [];
 	page.on("pageerror", (e) => {
@@ -583,14 +1229,43 @@ async function main() {
 	const runtime = {
 		logs: await page.evaluate(() => window.__ccuiPerfCount ?? window.__ccuiPerfLogs?.length ?? 0),
 		cache: await page.evaluate(() => window.__ccuiMarkdownCacheStats ?? null),
+		wsSent: await page.evaluate(() => window.__wsSentTypes ?? {}),
+		imageStats: await page.evaluate(() => window.__ccuiImageStats ?? null),
 	};
 	const doClick = async (target, measureFeedback = false) => {
 		const beforeCache = runtime.cache;
+		const beforeWs = runtime.wsSent;
+		const beforeImageStats = runtime.imageStats;
 		const res = await clickAndWaitTrace(page, target, runtime.logs, measureFeedback);
 		runtime.logs = await page.evaluate(() => window.__ccuiPerfCount ?? window.__ccuiPerfLogs?.length ?? 0);
 		runtime.cache = res.stats ?? runtime.cache;
 		const wsSent = res.wsSent ?? {};
-		return { ...res, cacheDelta: cacheHitDelta(beforeCache, res.stats), wsSent };
+		const wsDelta = {};
+		for (const [k, v] of Object.entries(wsSent)) {
+			const d = v - (beforeWs[k] ?? 0);
+			if (d > 0) wsDelta[k] = d;
+		}
+		runtime.wsSent = wsSent;
+		runtime.imageStats = res.imageStats ?? runtime.imageStats;
+		const imageStatsDelta =
+			beforeImageStats && runtime.imageStats
+				? {
+						requestsSent: runtime.imageStats.requestsSent - beforeImageStats.requestsSent,
+						responsesOk: runtime.imageStats.responsesOk - beforeImageStats.responsesOk,
+						responsesError: runtime.imageStats.responsesError - beforeImageStats.responsesError,
+						charsReceived: runtime.imageStats.charsReceived - beforeImageStats.charsReceived,
+					}
+				: null;
+		return {
+			...res,
+			cacheDelta: cacheHitDelta(beforeCache, res.stats),
+			wsSent,
+			wsDelta,
+			imageStatsBefore: beforeImageStats,
+			imageStats: runtime.imageStats,
+			imageStatsDelta,
+			imageReady: res.imageReady,
+		};
 	};
 
 	if (SUITE === "rapid") {
@@ -642,6 +1317,11 @@ async function main() {
 					cacheDelta: res.cacheDelta,
 					mountedMessages: res.mountedMessages,
 					domNodes: res.domNodes,
+					wsDelta: res.wsDelta,
+					imageStatsBefore: res.imageStatsBefore,
+					imageStats: res.imageStats,
+					imageStatsDelta: res.imageStatsDelta,
+					imageReady: res.imageReady,
 				});
 			}
 			await waitIdle(page);
@@ -666,6 +1346,12 @@ async function main() {
 			"PERF-large-5MB": 500,
 			"PERF-large-10MB": 800,
 			"PERF-large-20MB": 1500,
+			"IMG-A-target-text-50": 300,
+			"IMG-B-history-50": 500,
+			"IMG-B-visible-2": 500,
+			"IMG-B-same-turn-50": 500,
+			"STRESS-target-21MB": 1500,
+			"STRESS-target-fallback": 500,
 		};
 		const threshold = thresholds[target.title] ?? 300;
 		const repeatP95 = Number(
@@ -703,9 +1389,26 @@ async function main() {
 						domNodes: firstExtra?.domNodes ?? null,
 						cacheHitRate: firstExtra?.cacheDelta?.hitRate ?? null,
 						longTaskMaxMs: firstLog.metrics?.longTaskMaxMs,
+						snapshotBytes: firstLog.metrics?.snapshotBytes ?? null,
+						reused: firstLog.server?.reused ?? null,
+						imageRequests: firstExtra?.wsDelta?.get_image ?? 0,
+						imageReady: firstExtra?.imageReady ?? null,
 					}
 				: null,
 			repeatSwitch: {
+				snapshotBytes: stats(get((l) => l.metrics?.snapshotBytes)),
+				imageRequests: stats(warmExtras.map((e) => e.wsDelta?.get_image ?? 0)),
+				reused: stats(get((l) => (l.server?.reused === true ? 1 : l.server?.reused === false ? 0 : undefined))),
+				imageStats: warmExtras.length ? (warmExtras.at(-1)?.imageStats ?? null) : null,
+				imageResponseChars: stats(warmExtras.map((e) => e.imageStatsDelta?.charsReceived ?? 0)),
+				placeholderMs: stats(warmExtras.map((e) => e.imageReady?.placeholderMs)),
+				screenImagesReadyMs: stats(warmExtras.map((e) => e.imageReady?.readyMs)),
+				visibleImageCount: stats(
+					warmExtras.map((e) => e.imageReady?.visibleRefs?.length ?? e.imageReady?.visibleImgs?.length ?? 0),
+				),
+				visibleImageLoadedAll: warmExtras.every(
+					(e) => !e.imageReady || (e.imageReady.pendingVisibleRefs === 0 && e.imageReady.incompleteVisibleImgs === 0),
+				),
 				clickToPaintMs: stats(get((l) => l.clientMs?.clickToPaint)),
 				screenFilledMs: stats(get((l) => l.clientMs?.clickToScreenFilled)),
 				sendToScreenFilledMs: stats(get((l) => l.clientMs?.sendToScreenFilled)),
@@ -754,6 +1457,25 @@ async function main() {
 				firstScreenFilledAll: warm.every((l) => l.metrics?.firstScreenFilled === true),
 			},
 		};
+		if (SUITE === "images" && GROUP === "b") {
+			const visible = target.title === "IMG-B-visible-2";
+			const reqs = warmExtras.map((e) => e.wsDelta?.get_image ?? 0);
+			const lastStats = warmExtras.at(-1)?.imageStats;
+			Object.assign(result.assertions, {
+				imageRefsNegotiated: lastStats?.supported === true,
+				imageRequestsExpected: visible ? reqs.every((n) => n === 2) : reqs.every((n) => n === 0),
+				visibleImagesLoaded:
+					!visible ||
+					warmExtras.every((e) => e.imageReady?.pendingVisibleRefs === 0 && e.imageReady?.incompleteVisibleImgs === 0),
+				snapshotReferenceReduced: (firstLog?.metrics?.snapshotBytes ?? Number.POSITIVE_INFINITY) < 2 * 1024 * 1024,
+				imageQueueBounded:
+					!lastStats ||
+					(lastStats.queue === 0 &&
+						lastStats.inflightRequests === 0 &&
+						lastStats.cacheEntries <= lastStats.cacheMaxEntries &&
+						lastStats.cacheBytes <= lastStats.cacheMaxBytes),
+			});
+		}
 		results[target.title] = result;
 		console.log(`\n== ${target.title} (${(target.bytes / 1024).toFixed(0)} KB) ==`);
 		console.log(
@@ -767,6 +1489,13 @@ async function main() {
 				2,
 			),
 		);
+	}
+	if (SUITE === "images") {
+		try {
+			perfExtra.listProbe = await measureListProbe(ORIGIN, targets[0]?.title ?? "");
+		} catch (err) {
+			perfExtra.listProbe = { error: err instanceof Error ? err.message : String(err) };
+		}
 	}
 	const lspAfter = await page.evaluate(() => window.__wsSentTypes?.check_lsp_availability ?? 0);
 	const lspProbes = lspAfter - lspBefore;
@@ -787,10 +1516,23 @@ async function finish(_page, pageErrors, results) {
 					!r.assertions.feedbackP95Pass ||
 					!r.assertions.feedbackPendingAll ||
 					r.assertions.firstScreenFilledAll === false ||
-					r.assertions.lspProbesZero === false),
+					r.assertions.lspProbesZero === false ||
+					r.assertions.imageRefsNegotiated === false ||
+					r.assertions.imageRequestsExpected === false ||
+					r.assertions.visibleImagesLoaded === false ||
+					r.assertions.snapshotReferenceReduced === false ||
+					r.assertions.imageQueueBounded === false),
 		) || pageErrors.length > 0;
 	if (OUT) {
-		writeFileSync(OUT, JSON.stringify({ mode: MODE, suite: SUITE, runs: RUNS, results, pageErrors }, null, 2), "utf8");
+		writeFileSync(
+			OUT,
+			JSON.stringify(
+				{ mode: MODE, suite: SUITE, group: GROUP, runs: RUNS, dataset: perfExtra, results, pageErrors },
+				null,
+				2,
+			),
+			"utf8",
+		);
 		console.log(`\nwrote ${OUT}`);
 	}
 	if (failed) process.exitCode = 1;

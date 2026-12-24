@@ -29,8 +29,16 @@ export interface UiToolCallBlock {
 
 export interface UiImageBlock {
 	type: "image";
+	/** Legacy/full inline image data. Reference-capable connections receive
+	 * `imageRef` instead and fetch bytes on demand via `get_image`. */
 	dataUrl?: string;
+	/** Opaque, connection-bound reference to an authorized image block.
+	 * Never persisted, never guessed; invalid after switch/edit/reconnect. */
+	imageRef?: string;
 	mimeType?: string;
+	/** Optional natural dimensions when available at low cost (placeholder size). */
+	width?: number;
+	height?: number;
 }
 
 /** Live bash execution (the `!` command / bashExecution transcript message). */
@@ -59,6 +67,8 @@ export interface UiMessage {
 	usageCost?: number;
 	stopReason?: string;
 	errorMessage?: string;
+	/** Persistent SDK session entry id for persisted messages (stable identity, unlike the UI id). */
+	entryId?: string;
 	/** Present on toolResult messages; links to the assistant message's toolCall block. */
 	toolCallId?: string;
 	toolName?: string;
@@ -380,6 +390,8 @@ export interface SwitchAck {
 export interface SwitchPerfTrace {
 	/** Client-generated trace id. */
 	id: string;
+	/** True when the runtime was already open (switch_conversation reuse) rather than cold-opened from disk. */
+	reused?: boolean;
 	/** Server-side performance.now() timestamps (same clock within server only). */
 	t2: number;
 	t3: number;
@@ -416,6 +428,9 @@ export interface CollabTaskSummary {
 	/** Transient pending marker while running (approval / question / retry). */
 	pending?: "approval" | "question" | "retry";
 	errorCode?: string;
+	errorMessage?: string;
+	/** Persistent SDK user-message entry id of the task's own initial input. */
+	inputEntryId?: string;
 	createdAt: number;
 	startedAt?: number;
 	endedAt?: number;
@@ -477,6 +492,7 @@ export interface CollabMemberSummary {
 
 export interface CollabAckPayload {
 	instruction?: string;
+	task?: CollabTaskSummary;
 	members?: CollabMemberSummary[];
 	linkId?: string;
 	taskId?: string;
@@ -490,7 +506,7 @@ export interface CollabAckPayload {
 }
 
 export type ClientMessage =
-	| { type: "hello"; clientId: string; protocolVersion?: number; locale?: string }
+	| { type: "hello"; clientId: string; protocolVersion?: number; locale?: string; imageRefs?: boolean }
 	/** Browser UI language changed (or first report after hello) — server
 	 *  persists it per client and uses it for tool return values / AI-facing
 	 *  prompts. "zh" (zh-CN/…) → Chinese; anything else → English
@@ -627,6 +643,12 @@ export type ClientMessage =
 			type: "edit_message";
 			messageId: string;
 			text: string;
+			/** Target conversation/file/session captured when editing started; server
+			 * validates before forking and rejects stale targets instead of forking
+			 * or sending into a different conversation. */
+			conversationId?: string;
+			sessionFile?: string;
+			sessionId?: string;
 			/**
 			 * Attachments to send along with the re-asked question. The editor
 			 * pre-fills it with the original message's attachments (images →
@@ -660,9 +682,18 @@ export type ClientMessage =
 	 *  不进快照（否则每次节流推送都要重传一遍），改为点开时现取一次；
 	 *  应答 `tool_info`。引擎不支持枚举工具定义时回 `unsupported: true`。 */
 	| { type: "get_tool_info"; name: string }
+	/** On-demand fetch for an imageRef delivered in a snapshot bound to this connection. */
+	| { type: "get_image"; requestId: number; imageRef: string; priority?: "visible" | "user" }
 	| { type: "list_sessions" }
 	| { type: "list_project_sessions"; path: string }
-	| { type: "switch_session"; path: string; requestId?: number; traceId?: string }
+	| {
+			type: "switch_session";
+			path: string;
+			/** Open a not-yet-persisted collaboration member by stable session id when path is empty. */
+			sessionId?: string;
+			requestId?: number;
+			traceId?: string;
+	  }
 	| { type: "switch_conversation"; id: string; requestId?: number; traceId?: string }
 	/** 手动过户：把另一处（elsewhere 行，owner/convId 标识）的对话整体搬到本页
 	 *  （含等答复的问卷/页调用），搬完自动切过去. */
@@ -1080,6 +1111,8 @@ export type ClientMessage =
 	| { type: "reorder_projects"; paths: string[] }
 	/** Permanently delete a persisted session transcript file (history list). */
 	| { type: "delete_session"; path: string }
+	/** Permanently delete multiple persisted session transcripts (archived list batch delete). */
+	| { type: "delete_sessions"; paths: string[] }
 	/** Hide/show a session in the normal history tree without changing its transcript. */
 	| { type: "archive_session"; path: string; archived: boolean }
 	/** Pin/unpin a session in the global pinned section above project history. */
@@ -2090,6 +2123,11 @@ export interface ConversationSummary {
 	/** 落盘会话文件（persisted conversation 才有；inMemory 子代理缺省）。
 	 *  右键「复制会话文件路径」与 AI 按 path 读历史时用。 */
 	sessionFile?: string;
+	/** 主模型正在阻塞等待协作任务（collab_wait）；左栏/顶部显示静态时钟。 */
+	collabWaiting?: boolean;
+	/** 最近一轮运行来源与开始时间（新任务/个人对话开始时清除旧的失败状态）。 */
+	lastRunKind?: "personal" | "collab";
+	lastRunAt?: number;
 	/** 有问卷正在等答复（本会话 + elsewhere 行都挂「?」角标；点进去即可回答）。 */
 	hasQuestion?: boolean;
 	/** 等答复问卷的 ID（如 q-1），用于客户端去重与精准识别。 */
@@ -2412,6 +2450,32 @@ export type ServerMessage =
 			 *  them. The client does not draw the others and the server refuses
 			 *  their messages (server/tabs.ts). */
 			tabs?: string[];
+			/** Confirms the connection negotiated image references (hello.imageRefs). */
+			imageRefs?: boolean;
+	  }
+	| {
+			/** Full image response, or one bounded chunk of a larger data URL. */
+			type: "image_data";
+			requestId: number;
+			imageRef: string;
+			ok: true;
+			mimeType?: string;
+			width?: number;
+			height?: number;
+			/** Present for a single-frame response. */
+			dataUrl?: string;
+			/** Present for chunked responses; concatenate chunks in index order. */
+			chunkIndex?: number;
+			chunkCount?: number;
+			data?: string;
+	  }
+	| {
+			type: "image_error";
+			requestId: number;
+			imageRef: string;
+			ok: false;
+			code: "expired" | "invalid" | "busy" | "too_large" | "unsupported";
+			error: string;
 	  }
 	| { type: "snapshot"; state: UiState; perf?: SwitchPerfTrace; switchAck?: SwitchAck }
 	| {

@@ -14,6 +14,8 @@ interface TestBlock {
 	type: string;
 	text?: string;
 	dataUrl?: string;
+	imageRef?: string;
+	mimeType?: string;
 }
 interface TestMessage {
 	id: string;
@@ -42,11 +44,7 @@ function assistant(id: string): TestMessage {
 		content: [{ type: "text", text: "ok" }],
 	};
 }
-function fileCard(
-	id: string,
-	content: { type: string; text?: string; dataUrl?: string }[],
-	details: Record<string, unknown>,
-): TestMessage {
+function fileCard(id: string, content: TestBlock[], details: Record<string, unknown>): TestMessage {
 	return {
 		id,
 		role: "custom",
@@ -71,6 +69,103 @@ describe("collectQuestionAttachments", () => {
 		expect(atts).toHaveLength(1);
 		expect(atts[0].imageData).toContain("iVBORw0KG");
 		expect(atts[0].path).toBe("");
+	});
+
+	it("图片引用块保留顺序与临时 imageRef（不把引用误当永久草稿 data）", () => {
+		const u = {
+			...user("u1", "看图"),
+			content: [
+				{ type: "text", text: "看图" },
+				{ type: "image", imageRef: "img_ref_1", mimeType: "image/jpeg" },
+				{ type: "image", dataUrl: PNG },
+				{ type: "image", imageRef: "img_ref_2", mimeType: "image/png" },
+			],
+		};
+		const atts = collectQuestionAttachments([u]).get("u1")!;
+		expect(atts).toHaveLength(3);
+		expect(atts[0]).toMatchObject({ path: "", imageRef: "img_ref_1", mimeType: "image/jpeg" });
+		expect(atts[0].imageData).toBeUndefined();
+		expect(atts[1].imageData).toContain("iVBORw0KG");
+		expect(atts[1].imageRef).toBeUndefined();
+		expect(atts[2]).toMatchObject({ path: "", imageRef: "img_ref_2", mimeType: "image/png" });
+	});
+
+	it("图片引用附件卡在编辑重问时保留名称与 MIME", () => {
+		const aside = fileCard("c1", [{ type: "image", imageRef: "img_ref_3", mimeType: "image/jpeg" } as never], {
+			name: "截图.jpg",
+			mode: "image",
+		});
+		const atts = collectQuestionAttachments([user("u1", "q"), aside]).get("u1")!;
+		expect(atts).toHaveLength(1);
+		expect(atts[0]).toMatchObject({ imageRef: "img_ref_3", name: "截图.jpg", mimeType: "image/jpeg" });
+	});
+
+	it("本地附件 URL 卡片保留为 imageUrl，任意外链不自动读取", () => {
+		const local = fileCard(
+			"c1",
+			[
+				{
+					type: "image",
+					dataUrl: "/api/attachment/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+					mimeType: "image/png",
+				},
+			],
+			{ name: "本地.png", mode: "image" },
+		);
+		const external = fileCard("c2", [{ type: "image", dataUrl: "https://evil.example/a.png" }], {
+			name: "外链.png",
+			mode: "image",
+		});
+		const atts = collectQuestionAttachments([user("u1", "q"), local, external]).get("u1")!;
+		expect(atts).toHaveLength(1);
+		expect(atts[0]).toMatchObject({
+			path: "",
+			imageUrl: "/api/attachment/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+			name: "本地.png",
+			mimeType: "image/png",
+		});
+	});
+
+	it("路径图片卡优先按工作区路径还原，避免 2–5MiB 路径图被当成粘贴图超限", () => {
+		const aside = fileCard("c1", [{ type: "image", dataUrl: PNG }], {
+			name: "big.png",
+			path: "assets/big.png",
+			mode: "image",
+			size: 2_581_713,
+		});
+		const atts = collectQuestionAttachments([user("u1", "q"), aside]).get("u1")!;
+		expect(atts).toEqual([{ path: "assets/big.png", mode: "reference", name: "big.png", size: 2_581_713 }]);
+	});
+
+	it("按原顺序混合还原内联图、引用图、本地 URL 图与路径图", () => {
+		const aside1 = fileCard(
+			"c1",
+			[{ type: "image", dataUrl: "/api/attachment/abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789" }],
+			{ name: "local.png", mode: "image" },
+		);
+		const aside2 = fileCard("c2", [{ type: "image", imageRef: "img_x", mimeType: "image/jpeg" }], {
+			name: "ref.jpg",
+			mode: "image",
+		});
+		const aside3 = fileCard("c3", [{ type: "image", dataUrl: PNG }], {
+			name: "path.png",
+			path: "img/path.png",
+			mode: "image",
+		});
+		const userMsg = {
+			...user("u1", "q"),
+			content: [
+				{ type: "text", text: "q" },
+				{ type: "image", dataUrl: PNG },
+			],
+		};
+		const atts = collectQuestionAttachments([userMsg, aside1, aside2, aside3]).get("u1")!;
+		expect(atts.map((a) => (a.imageData ? "data" : a.imageRef ? "ref" : a.imageUrl ? "url" : a.path))).toEqual([
+			"data",
+			"url",
+			"ref",
+			"img/path.png",
+		]);
 	});
 
 	it("收集紧随其后的图片 aside 卡（含视觉桥缩略图）", () => {

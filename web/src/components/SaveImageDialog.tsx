@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "re
 import { FiCheckCircle, FiCopy, FiLoader, FiX } from "react-icons/fi";
 import { useT } from "../i18n";
 import { closeExportImage, setExportImageIncludes, useExportImage } from "../export-image-state";
+import { imageStore, MAX_INFLIGHT_IMAGE_REQUESTS } from "../image-store";
 import {
 	isLightColor,
 	parseCssColor,
@@ -36,6 +37,7 @@ export function SaveImageDialog(): ReactNode {
 	const [watermarkText, setWatermarkText] = useState("ccui");
 	const [busy, setBusy] = useState(false);
 	const [previewBusy, setPreviewBusy] = useState(false);
+	const [previewReady, setPreviewReady] = useState(false);
 	const [copied, setCopied] = useState(false);
 	const [error, setError] = useState("");
 	const cardRef = useRef<HTMLDivElement | null>(null);
@@ -46,7 +48,6 @@ export function SaveImageDialog(): ReactNode {
 		if (!exp.open) return;
 		setBusy(false);
 		setCopied(false);
-		setError("");
 	}, [exp.open]);
 
 	useEffect(() => {
@@ -62,7 +63,17 @@ export function SaveImageDialog(): ReactNode {
 		if (!exp.open) return;
 		let cancelled = false;
 		let attempts = 0;
+		let imageAttempts = 0;
 		setPreviewBusy(true);
+		setPreviewReady(false);
+		setError("");
+		const refImageFailure = () => {
+			if (cancelled) return;
+			bodyRef.current?.replaceChildren();
+			setPreviewReady(false);
+			setError(t("imageLoadFailed", { name: "image" }));
+			setPreviewBusy(false);
+		};
 		const paint = (): void => {
 			if (cancelled || !bodyRef.current) return;
 			const els: HTMLElement[] = [];
@@ -81,6 +92,69 @@ export function SaveImageDialog(): ReactNode {
 				requestAnimationFrame(paint);
 				return;
 			}
+			// On-demand image references must be fetched in bounded batches before
+			// snapshotting the DOM; never let a placeholder/ref leak into the export.
+			const pendingRefs = new Set<string>();
+			for (const el of els) {
+				for (const node of el.querySelectorAll<HTMLElement>('[data-image-pending="true"][data-image-ref]')) {
+					const ref = node.getAttribute("data-image-ref");
+					if (ref) pendingRefs.add(ref);
+				}
+			}
+			if (pendingRefs.size > 0) {
+				if (imageAttempts > 12) {
+					refImageFailure();
+					return;
+				}
+				imageAttempts += 1;
+				const refs = [...pendingRefs];
+				void (async () => {
+					try {
+						for (let i = 0; i < refs.length; i += MAX_INFLIGHT_IMAGE_REQUESTS) {
+							await Promise.all(
+								refs
+									.slice(i, i + MAX_INFLIGHT_IMAGE_REQUESTS)
+									.map((ref) => imageStore.ensure(ref, { priority: "user", retry: true })),
+							);
+						}
+					} catch {
+						refImageFailure();
+						return;
+					}
+					if (cancelled) return;
+					requestAnimationFrame(() => requestAnimationFrame(paint));
+				})();
+				return;
+			}
+			const imgs = els.flatMap((el) => Array.from(el.querySelectorAll<HTMLImageElement>("img")));
+			const incomplete = imgs.filter((img) => !img.complete);
+			if (incomplete.length > 0 && imageAttempts <= 12) {
+				imageAttempts += 1;
+				void Promise.all(
+					incomplete.map(
+						(img) =>
+							new Promise<void>((resolve) => {
+								let done = false;
+								const finish = () => {
+									if (done) return;
+									done = true;
+									resolve();
+								};
+								img.addEventListener("load", finish, { once: true });
+								img.addEventListener("error", finish, { once: true });
+								setTimeout(finish, 1000);
+							}),
+					),
+				).then(() => {
+					if (!cancelled) requestAnimationFrame(paint);
+				});
+				return;
+			}
+			const failedImg = imgs.some((img) => img.complete && img.naturalWidth === 0);
+			if (failedImg) {
+				refImageFailure();
+				return;
+			}
 			const first = els[0];
 			const backdrop = resolveExportBackdrop(first ?? undefined);
 			backdropRef.current = backdrop;
@@ -94,6 +168,7 @@ export function SaveImageDialog(): ReactNode {
 				);
 			}
 			bodyRef.current.replaceChildren(frag);
+			setPreviewReady(true);
 			const card = cardRef.current;
 			if (card) {
 				card.style.backgroundColor = backdrop;
@@ -112,13 +187,13 @@ export function SaveImageDialog(): ReactNode {
 			cancelAnimationFrame(raf);
 			bodyRef.current?.replaceChildren();
 		};
-	}, [exp.open, exp.selectedIds, exp.includeThinking, exp.includeTools]);
+	}, [exp.open, exp.selectedIds, exp.includeThinking, exp.includeTools, t]);
 
 	if (!exp.open) return null;
 
 	const copy = async (): Promise<void> => {
 		const card = cardRef.current;
-		if (!card || busy || exp.selectedIds.length === 0) return;
+		if (!card || busy || !previewReady || exp.selectedIds.length === 0) return;
 		setBusy(true);
 		setError("");
 		try {
@@ -214,7 +289,7 @@ export function SaveImageDialog(): ReactNode {
 							type="button"
 							className="btn primary saveimg-copy"
 							onClick={() => void copy()}
-							disabled={busy || previewBusy || exp.selectedIds.length === 0}
+							disabled={busy || previewBusy || !previewReady || exp.selectedIds.length === 0}
 							title={t("copyImageBtn")}
 						>
 							{busy || previewBusy ? <FiLoader className="saveimg-spin" /> : copied ? <FiCheckCircle /> : <FiCopy />}

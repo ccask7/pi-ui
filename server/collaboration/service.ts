@@ -23,6 +23,7 @@ import {
 	CollabStoreError,
 	normalizeProjectCwd,
 	projectKeyOf,
+	type PendingMemberMeta,
 	type ProjectState,
 	type StoredTask,
 } from "./store.js";
@@ -206,6 +207,45 @@ export class CollaborationService {
 			if (task.parentSessionId !== link.parentSessionId) return fail("FORBIDDEN", "该任务不属于当前主会话");
 		}
 		return null;
+	}
+
+	/** Recovery metadata for an explicitly tracked new member whose SDK session
+	 *  file has not been written yet. Returns null for ordinary/persisted members. */
+	pendingMemberFor(cwd: string, sessionId: string): PendingMemberMeta | null {
+		const sid = String(sessionId ?? "").trim();
+		if (!sid) return null;
+		try {
+			const st = this.store.load(cwd);
+			const meta = st.pendingMembers?.[sid];
+			if (!meta || meta.sessionId !== sid) return null;
+			return { ...meta };
+		} catch {
+			return null;
+		}
+	}
+
+	/** Called by the runtime once the member's session file actually exists on
+	 *  disk; drops the unpersisted-member recovery record. */
+	async noteMemberPersisted(cwd: string, sessionId: string): Promise<void> {
+		const sid = String(sessionId ?? "").trim();
+		if (!sid) return;
+		try {
+			const before = this.store.load(cwd).revision;
+			const res = await this.store.mutate(cwd, (draft) => {
+				if (!draft.pendingMembers?.[sid]) return { changed: false, result: null };
+				delete draft.pendingMembers[sid];
+				return { changed: true, result: null };
+			});
+			if (res.changed) {
+				this.emitUpdate({
+					projectCwd: cwd,
+					baseRevision: res.revision === before + 1 ? before : res.revision - 1,
+					revision: res.revision,
+				});
+			}
+		} catch {
+			// best effort — stale metadata is ignored whenever the file exists
+		}
 	}
 
 	/** Light relation list for one project (used by host projections / guards). */
@@ -486,6 +526,9 @@ export class CollaborationService {
 				if (removed && !draft.formerMembers.includes(removed.childSessionId)) {
 					draft.formerMembers.push(removed.childSessionId);
 				}
+				if (removed && draft.pendingMembers?.[removed.childSessionId]) {
+					delete draft.pendingMembers[removed.childSessionId];
+				}
 				return { changed: true, result: { ok: true, revision: draft.revision + 1 } as CollabResult };
 			});
 			if (!result.ok) return { ...result, revision };
@@ -655,43 +698,42 @@ export class CollaborationService {
 			return fail(code, message, { taskId, task: failed?.task, revision: failed?.revision });
 		}
 
-		// Atomic check: only proceed if the task is still `starting` and nobody
-		// requested stop while the member session was being opened.
-		let transition: { go: boolean; task?: CollabTaskSummary; revision: number };
+		// Task stays `starting` until the runtime confirms a real run_start for
+		// THIS delivery. Check atomically that nobody requested stop while the
+		// member was opening; never transition to running here.
+		let go = false;
+		let transitionRevision = this.store.load(cwd).revision;
+		let stoppedTask: StoredTask | undefined;
 		try {
 			const before = this.store.load(cwd).revision;
 			const second = await this.store.mutate<{ go: boolean; task?: CollabTaskSummary }>(cwd, (draft) => {
 				const t = draft.tasks.find((x) => x.taskId === taskId);
 				if (!t || t.status !== "starting") {
-					const cur = t ? this.taskSummary(t) : undefined;
-					return { changed: false, result: { go: false, task: cur } };
+					return { changed: false, result: { go: false, task: t ? this.taskSummary(t) : undefined } };
 				}
 				if (t.stopRequestedAt) {
 					t.status = "stopped";
 					t.errorCode = "USER_STOPPED";
-					if (!t.startedAt) t.startedAt = t.createdAt;
 					t.endedAt = this.now();
 					t.updatedAt = this.now();
 					return { changed: true, result: { go: false, task: this.taskSummary(t) } };
 				}
-				t.status = "running";
-				t.startedAt = this.now();
-				t.updatedAt = this.now();
-				return { changed: true, result: { go: true, task: this.taskSummary(t) } };
+				return { changed: false, result: { go: true, task: this.taskSummary(t) } };
 			});
 			if (second.changed) {
 				this.emitUpdate({
 					projectCwd: cwd,
-					baseRevision: (second.revision === before + 1 ? second.revision : second.revision) - 1,
+					baseRevision: second.revision === before + 1 ? before : second.revision - 1,
 					revision: second.revision,
 					...(second.result.task ? { task: second.result.task } : {}),
 				});
 			}
-			transition = {
-				go: second.result.go,
-				...(second.result.task ? { task: second.result.task } : {}),
-				revision: second.revision,
-			};
+			transitionRevision = second.revision;
+			go = second.result.go;
+			const cur = this.store.load(cwd).tasks.find((x) => x.taskId === taskId);
+			if (!go || !cur || cur.status !== "starting" || cur.stopRequestedAt) {
+				stoppedTask = cur;
+			}
 		} catch (err) {
 			// Storage failed after opening/applying policy: release both the write
 			// claim and the member runtime (restoring its personal policy).
@@ -704,31 +746,7 @@ export class CollaborationService {
 			return this.storeFailure(err);
 		}
 
-		if (transition.go) {
-			// Re-check right before delivering: a stop request may have been queued
-			// while the running transition was in flight.
-			const fresh = this.store.load(cwd).tasks.find((t) => t.taskId === taskId);
-			if (!fresh || (fresh.status !== "running" && fresh.status !== "starting") || fresh.stopRequestedAt) {
-				this.host.releaseMemberWrite?.(sessionId, taskId);
-				try {
-					this.host.releaseIdle(opened.conversationId);
-				} catch {
-					// best effort
-				}
-				const st = fresh?.status ?? "stopped";
-				return {
-					ok: st === "stopped" || st === "succeeded",
-					taskId,
-					status: st,
-					...(fresh ? { task: this.taskSummary(fresh) } : {}),
-					revision: transition.revision,
-					childSessionId: sessionId,
-					parentSessionId: fresh?.parentSessionId,
-				};
-			}
-		}
-
-		if (!transition.go) {
+		if (stoppedTask !== undefined || !go) {
 			// Stop-before-start / already terminal: release the opened member and
 			// never deliver the task text.
 			this.host.releaseMemberWrite?.(sessionId, taskId);
@@ -737,14 +755,14 @@ export class CollaborationService {
 			} catch {
 				// best effort
 			}
-			const cur = this.store.load(cwd).tasks.find((t) => t.taskId === taskId);
+			const cur = stoppedTask ?? this.store.load(cwd).tasks.find((t) => t.taskId === taskId);
 			const status = cur?.status ?? "stopped";
 			return {
 				ok: status === "stopped" || status === "succeeded",
 				taskId,
 				status,
 				...(cur ? { task: this.taskSummary(cur) } : {}),
-				revision: transition.revision,
+				revision: transitionRevision,
 				childSessionId: sessionId,
 				parentSessionId: cur?.parentSessionId,
 			};
@@ -759,7 +777,7 @@ export class CollaborationService {
 		});
 		try {
 			// Must resolve quickly after the message is accepted — the run itself
-			// reports completion via runtime events.
+			// reports start/completion via runtime events.
 			await this.host.dispatchTask(opened.conversationId, instruction, taskId);
 		} catch (err) {
 			this.bindings.delete(opened.conversationId);
@@ -922,7 +940,15 @@ export class CollaborationService {
 		}
 		void revisionBefore;
 
-		let created: { conversationId: string; sessionId: string; path?: string };
+		let created: {
+			conversationId: string;
+			sessionId: string;
+			path?: string;
+			title?: string;
+			sessionFile?: string;
+			model?: string;
+			thinkingLevel?: string;
+		};
 		try {
 			created = await this.host.createMember(input.cwd, {
 				...(name ? { name } : {}),
@@ -1007,6 +1033,16 @@ export class CollaborationService {
 				};
 				draft.links.push(newLink);
 				draft.tasks.push(task);
+				if (!draft.pendingMembers) draft.pendingMembers = {};
+				draft.pendingMembers[childId] = {
+					sessionId: childId,
+					title: (created.title || name || makeTitle(instruction, input.title ?? name) || "协作成员").slice(0, 120),
+					cwd: input.cwd,
+					...(created.sessionFile ? { sessionFile: created.sessionFile } : {}),
+					...(created.model ? { model: created.model } : {}),
+					...(created.thinkingLevel ? { thinkingLevel: created.thinkingLevel } : {}),
+					createdAt: this.now(),
+				};
 				draft.requests[reqKey] = {
 					fingerprint: createFp,
 					taskId: task.taskId,
@@ -1066,6 +1102,7 @@ export class CollaborationService {
 						if (idx < 0) return { changed: false, result: null };
 						draft.links.splice(idx, 1);
 						if (!draft.formerMembers.includes(childId)) draft.formerMembers.push(childId);
+						if (draft.pendingMembers?.[childId]) delete draft.pendingMembers[childId];
 						return { changed: true, result: null };
 					});
 					if (rm.changed) {
@@ -1187,16 +1224,34 @@ export class CollaborationService {
 			return { ok: true, taskId: task!.taskId, status: "stopped", revision: res?.revision };
 		}
 		try {
-			await this.host.abortTask(binding.conversationId, "用户停止协作任务");
+			await this.host.abortTask(binding.conversationId, "用户停止协作任务", task!.taskId);
 		} catch (err) {
 			return fail("BUSY", `停止失败：${(err as Error).message}`);
 		}
-		const after = this.store.load(input.cwd).tasks.find((t) => t.taskId === task!.taskId);
+		let after = this.store.load(input.cwd).tasks.find((t) => t.taskId === task!.taskId);
+		if (after && (after.status === "starting" || after.status === "running")) {
+			// Abort confirmed (or the delivery gate canceled a not-yet-started
+			// prompt). Commit stopped now so waiters/UI never wait forever for an
+			// agent_end that will never arrive; late runtime events are ignored
+			// because the task is terminal and the binding is removed.
+			if (this.bindings.get(binding.conversationId)?.taskId === task!.taskId) {
+				this.bindings.delete(binding.conversationId);
+			}
+			await this.finishTask(input.cwd, task!.taskId, { status: "stopped", errorCode: "USER_STOPPED" });
+			after = this.store.load(input.cwd).tasks.find((t) => t.taskId === task!.taskId);
+			setTimeout(() => {
+				try {
+					this.host.releaseIdle(binding.conversationId);
+				} catch {
+					// best effort
+				}
+			}, 50);
+		}
 		this.pokeWaiters();
 		return {
 			ok: true,
 			taskId: task!.taskId,
-			status: after?.status ?? "running",
+			status: after?.status ?? "stopped",
 			revision: this.store.load(input.cwd).revision,
 		};
 	}
@@ -1414,11 +1469,59 @@ export class CollaborationService {
 	async handleRuntimeEvent(ev: CollabRuntimeEvent): Promise<void> {
 		const binding = this.bindings.get(ev.conversationId);
 		if (!binding) return;
+		if (ev.taskId && ev.taskId !== binding.taskId) return;
 		if (ev.sessionId && binding.sessionId && ev.sessionId !== binding.sessionId) return;
 		const st = this.store.load(binding.cwd);
 		const task = st.tasks.find((t) => t.taskId === binding.taskId);
 		if (!task || task.targetSessionId !== ev.sessionId) {
 			this.bindings.delete(ev.conversationId);
+			return;
+		}
+		if (ev.kind === "input") {
+			const entryId = ev.inputEntryId ?? undefined;
+			if (!entryId) return;
+			try {
+				const before = this.store.load(binding.cwd).revision;
+				const res = await this.store.mutate(binding.cwd, (draft) => {
+					const t = draft.tasks.find((x) => x.taskId === binding.taskId);
+					if (!t || (t.status !== "starting" && t.status !== "running")) return { changed: false, result: null };
+					if (t.inputEntryId) return { changed: false, result: this.taskSummary(t) };
+					t.inputEntryId = entryId;
+					t.updatedAt = this.now();
+					return { changed: true, result: this.taskSummary(t) };
+				});
+				if (res.changed) {
+					this.emitUpdate({
+						projectCwd: binding.cwd,
+						baseRevision: res.revision === before + 1 ? before : res.revision - 1,
+						revision: res.revision,
+						...(res.result ? { task: res.result } : {}),
+					});
+				}
+			} catch {
+				// best effort — run_end carries the confirmed inputEntryId too
+			}
+			return;
+		}
+		if (ev.kind === "delivery_settled") {
+			if (task.status !== "starting" && task.status !== "running") {
+				if (this.bindings.get(ev.conversationId) === binding) this.bindings.delete(ev.conversationId);
+				return;
+			}
+			if (this.bindings.get(ev.conversationId) === binding) this.bindings.delete(ev.conversationId);
+			const canceled = !!task.stopRequestedAt || ev.canceled === true;
+			await this.finishTask(binding.cwd, binding.taskId, {
+				status: canceled ? "stopped" : "failed",
+				errorCode: canceled ? "USER_STOPPED" : (ev.errorCode ?? "NOT_STARTED"),
+				errorMessage: canceled ? undefined : (ev.errorMessage ?? ev.text ?? "任务输入未启动模型"),
+			});
+			setTimeout(() => {
+				try {
+					if (!this.host.isConversationBusy(ev.conversationId)) this.host.releaseIdle(ev.conversationId);
+				} catch {
+					// best effort
+				}
+			}, 50);
 			return;
 		}
 		if (ev.kind === "pending") {
@@ -1459,8 +1562,8 @@ export class CollaborationService {
 						return { changed: false, result: this.taskSummary(t) };
 					}
 					t.runIds.push(ev.runId!);
-					t.status = "running";
-					if (!t.startedAt) t.startedAt = this.now();
+					if (!t.stopRequestedAt) t.status = "running";
+					if (!t.startedAt && !t.stopRequestedAt) t.startedAt = this.now();
 					t.updatedAt = this.now();
 					return { changed: true, result: this.taskSummary(t) };
 				});
@@ -1479,7 +1582,7 @@ export class CollaborationService {
 			if (stopRequested) {
 				// Stop was requested before the run actually started: abort the bound run.
 				try {
-					await this.host.abortTask(ev.conversationId, "用户停止协作任务");
+					await this.host.abortTask(ev.conversationId, "用户停止协作任务", binding.taskId);
 				} catch {
 					// best effort
 				}
@@ -1502,6 +1605,7 @@ export class CollaborationService {
 					const t = draft.tasks.find((x) => x.taskId === binding.taskId);
 					if (!t || (t.status !== "running" && t.status !== "starting")) return { changed: false, result: null };
 					if (ev.runId && !t.runIds.includes(ev.runId)) t.runIds.push(ev.runId!);
+					if (ev.inputEntryId && !t.inputEntryId) t.inputEntryId = ev.inputEntryId;
 					t.updatedAt = this.now();
 					return { changed: true, result: this.taskSummary(t) };
 				});
@@ -1539,7 +1643,8 @@ export class CollaborationService {
 			runId: ev.runId,
 			errorCode:
 				outcome === "failed" ? (ev.errorCode ?? "RUN_FAILED") : outcome === "stopped" ? "USER_STOPPED" : undefined,
-			errorMessage: outcome === "failed" ? ev.text : undefined,
+			errorMessage:
+				outcome === "failed" ? (ev.errorMessage ?? (ev.text ? ev.text.slice(0, 500) : undefined)) : undefined,
 		});
 		// Release an idle background runtime after the task settles.
 		setTimeout(() => {
@@ -1573,10 +1678,14 @@ export class CollaborationService {
 				if (t.status !== "starting" && t.status !== "running") return { changed: false, result: null };
 				t.status = patch.status;
 				if (patch.resultEntryId) t.resultEntryId = patch.resultEntryId;
-				if (patch.inputEntryId) t.inputEntryId = patch.inputEntryId;
+				if (patch.inputEntryId && !t.inputEntryId) t.inputEntryId = patch.inputEntryId;
 				if (patch.runId && !t.runIds.includes(patch.runId)) t.runIds.push(patch.runId);
 				if (patch.errorCode) t.errorCode = patch.errorCode;
-				if (!t.startedAt) t.startedAt = t.createdAt;
+				if (patch.errorMessage) t.errorMessage = patch.errorMessage.slice(0, 1000);
+				if (patch.resultEntryId && draft.pendingMembers?.[t.targetSessionId]) {
+					delete draft.pendingMembers[t.targetSessionId];
+				}
+				if (!t.startedAt && t.runIds.length > 0) t.startedAt = t.createdAt;
 				t.endedAt = this.now();
 				t.updatedAt = this.now();
 				return { changed: true, result: this.taskSummary(t) };
@@ -1626,6 +1735,7 @@ export class CollaborationService {
 export function toAckPayload(r: CollabResult): CollabAckPayload {
 	return {
 		...(r.instruction !== undefined ? { instruction: r.instruction } : {}),
+		...(r.task ? { task: r.task } : {}),
 		...(r.members ? { members: r.members } : {}),
 		...(r.linkId ? { linkId: r.linkId } : {}),
 		...(r.link?.linkId ? { linkId: r.link.linkId } : {}),

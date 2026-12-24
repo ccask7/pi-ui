@@ -41,6 +41,7 @@ export interface StoredTask {
 	inputEntryId?: string;
 	resultEntryId?: string;
 	errorCode?: string;
+	errorMessage?: string;
 	createdAt: number;
 	startedAt?: number;
 	endedAt?: number;
@@ -48,6 +49,18 @@ export interface StoredTask {
 	updatedAt?: number;
 	/** Known session file path of the target (cache only, verified on read). */
 	targetSessionPath?: string;
+}
+
+/** Minimal recovery identity for a just-created member whose session file has
+ *  not been written yet (SDK writes it only after the first assistant message). */
+export interface PendingMemberMeta {
+	sessionId: string;
+	title: string;
+	cwd: string;
+	sessionFile?: string;
+	model?: string;
+	thinkingLevel?: string;
+	createdAt: number;
 }
 
 export interface RequestRecord {
@@ -68,6 +81,8 @@ export interface ProjectState {
 	/** Session ids that were collaboration members at some point (tombstone so
 	 *  legacy subagent tools never regain control after detach). */
 	formerMembers: string[];
+	/** Explicitly recorded not-yet-persisted new members (keyed by sessionId). */
+	pendingMembers: Record<string, PendingMemberMeta>;
 }
 
 /** Per-member personal preset snapshot (keyed by stable SDK session id). */
@@ -118,6 +133,7 @@ function emptyState(cwd: string): ProjectState {
 		tasks: [],
 		requests: {},
 		formerMembers: [],
+		pendingMembers: {},
 	};
 }
 
@@ -259,6 +275,23 @@ export class CollabStore {
 		}
 		if (!parsed || typeof parsed !== "object") throw new CollabStoreError(`协作状态文件格式无效（${file}）`);
 		const raw = parsed as Partial<ProjectState>;
+		const pendingMembers: Record<string, PendingMemberMeta> = {};
+		if (raw.pendingMembers && typeof raw.pendingMembers === "object" && !Array.isArray(raw.pendingMembers)) {
+			for (const [sid, value] of Object.entries(raw.pendingMembers as Record<string, unknown>)) {
+				if (!sid || !value || typeof value !== "object" || Array.isArray(value)) continue;
+				const o = value as Record<string, unknown>;
+				if (o.sessionId !== sid || typeof o.title !== "string" || typeof o.cwd !== "string") continue;
+				pendingMembers[sid] = {
+					sessionId: sid,
+					title: o.title,
+					cwd: o.cwd,
+					...(typeof o.sessionFile === "string" && o.sessionFile ? { sessionFile: o.sessionFile } : {}),
+					...(typeof o.model === "string" && o.model ? { model: o.model } : {}),
+					...(typeof o.thinkingLevel === "string" && o.thinkingLevel ? { thinkingLevel: o.thinkingLevel } : {}),
+					createdAt: typeof o.createdAt === "number" && Number.isFinite(o.createdAt) ? o.createdAt : 0,
+				};
+			}
+		}
 		const st: ProjectState = {
 			schemaVersion: 1,
 			revision: Number.isFinite(raw.revision) ? Number(raw.revision) : 0,
@@ -267,6 +300,7 @@ export class CollabStore {
 			tasks: Array.isArray(raw.tasks) ? (raw.tasks as StoredTask[]) : [],
 			requests: raw.requests && typeof raw.requests === "object" ? (raw.requests as Record<string, RequestRecord>) : {},
 			formerMembers: Array.isArray(raw.formerMembers) ? (raw.formerMembers as string[]) : [],
+			pendingMembers,
 		};
 		return st;
 	}

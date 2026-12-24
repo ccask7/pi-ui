@@ -77,7 +77,8 @@ import { PluginFilePreview } from "./components/PluginFilePreview";
 import { useChat } from "./use-chat";
 import { EMPTY_TOOLS } from "./live-output";
 import { appUrl } from "./base-url";
-import type { ClientMessage, CommandDef, PromptAttachment, UiMessage } from "./types";
+import type { ClientMessage, CollabTaskSummary, CommandDef, PromptAttachment, UiMessage } from "./types";
+import { normalizeCollabCwd } from "./collab-client";
 import { useT, useI18n } from "./i18n";
 import { QUICK_PHRASE_DEFAULTS } from "./quick-phrases";
 import { FiAlertCircle, FiAlertTriangle, FiInfo, FiSidebar, FiX } from "react-icons/fi";
@@ -357,6 +358,72 @@ export function App() {
 	/** 新建任务先停留在前端草稿；首条消息由服务端按选中项目原子创建。 */
 	const [newTaskOpen, setNewTaskOpen] = useState(false);
 	const [newTaskCwd, setNewTaskCwd] = useState(cwd);
+	// Active member's current collaboration task detail (instruction text shown
+	// as a temporary dispatch card until the formal user message lands).
+	const [collabTaskDetail, setCollabTaskDetail] = useState<{
+		taskId: string;
+		loading?: boolean;
+		instruction?: string;
+		title?: string;
+		error?: string;
+	} | null>(null);
+	const activeSessionId = chat.state?.sessionId ?? "";
+	const activeCollabTask = useMemo<CollabTaskSummary | undefined>(() => {
+		if (!activeSessionId || !cwd) return undefined;
+		const st = chat.collab[normalizeCollabCwd(cwd)];
+		if (!st) return undefined;
+		const link = st.links.find((l) => l.childSessionId === activeSessionId);
+		if (!link) return undefined;
+		return st.tasks.filter((x) => x.linkId === link.linkId).sort((a, b) => b.createdAt - a.createdAt)[0];
+	}, [activeSessionId, cwd, chat.collab]);
+	const activeCollabTaskId = activeCollabTask?.taskId ?? "";
+	useEffect(() => {
+		if (!activeCollabTaskId || !cwd) {
+			setCollabTaskDetail(null);
+			return;
+		}
+		let cancelled = false;
+		setCollabTaskDetail((prev) =>
+			prev?.taskId === activeCollabTaskId ? prev : { taskId: activeCollabTaskId, loading: true },
+		);
+		void collabRequest({ kind: "task", taskId: activeCollabTaskId, projectCwd: cwd }).then((ack) => {
+			if (cancelled) return;
+			if (!ack.ok) {
+				setCollabTaskDetail({
+					taskId: activeCollabTaskId,
+					error: ack.error || ack.errorCode || "",
+				});
+				return;
+			}
+			setCollabTaskDetail({
+				taskId: activeCollabTaskId,
+				instruction: ack.result?.instruction,
+				title: ack.result?.title,
+			});
+		});
+		return () => {
+			cancelled = true;
+		};
+	}, [activeCollabTaskId, cwd, collabRequest, activeSessionId]);
+	const collabTaskOverlay = useMemo(() => {
+		if (!activeCollabTask) return null;
+		const detail = collabTaskDetail?.taskId === activeCollabTask.taskId ? collabTaskDetail : undefined;
+		return {
+			taskId: activeCollabTask.taskId,
+			title: activeCollabTask.title,
+			status: activeCollabTask.status,
+			...(activeCollabTask.pending ? { pending: activeCollabTask.pending } : {}),
+			createdAt: activeCollabTask.createdAt,
+			...(activeCollabTask.startedAt !== undefined ? { startedAt: activeCollabTask.startedAt } : {}),
+			...(activeCollabTask.endedAt !== undefined ? { endedAt: activeCollabTask.endedAt } : {}),
+			...(activeCollabTask.inputEntryId ? { inputEntryId: activeCollabTask.inputEntryId } : {}),
+			...(activeCollabTask.errorCode ? { errorCode: activeCollabTask.errorCode } : {}),
+			...(activeCollabTask.errorMessage ? { errorMessage: activeCollabTask.errorMessage } : {}),
+			instruction: detail?.instruction,
+			loading: !detail || detail.loading === true,
+			...(detail?.error ? { detailError: detail.error } : {}),
+		};
+	}, [activeCollabTask, collabTaskDetail]);
 	const openNewTask = useCallback(() => {
 		setNewTaskCwd(cwd);
 		setNewTaskOpen(true);
@@ -1258,8 +1325,21 @@ export function App() {
 	// carry the question's original images (fork drops their aside cards) plus
 	// any newly pasted/dropped ones — same pipeline as a normal prompt.
 	const onEditMessage = useCallback(
-		(messageId: string, text: string, attachments?: PromptAttachment[]) => {
-			send({ type: "edit_message", messageId, text, attachments });
+		(
+			messageId: string,
+			text: string,
+			attachments?: PromptAttachment[],
+			target?: { conversationId?: string; sessionId?: string; sessionFile?: string },
+		) => {
+			return send({
+				type: "edit_message",
+				messageId,
+				text,
+				attachments,
+				...(target?.conversationId ? { conversationId: target.conversationId } : {}),
+				...(target?.sessionId ? { sessionId: target.sessionId } : {}),
+				...(target?.sessionFile ? { sessionFile: target.sessionFile } : {}),
+			});
 		},
 		[send],
 	);
@@ -1560,6 +1640,8 @@ export function App() {
 							<ChatTabBar
 								conversations={chat.conversations}
 								elsewhere={chat.elsewhere}
+								collab={chat.collab}
+								approvalId={chat.approval?.conversationId}
 								activeConversationId={chat.activeConversationId}
 								page={workspaceTab}
 								onClosePage={() => setWorkspacePage(null)}
@@ -1599,6 +1681,7 @@ export function App() {
 												onUiAction={onUiAction}
 												key={chat.state.conversationId ?? "boot"}
 												state={chat.state}
+												collabTaskOverlay={collabTaskOverlay}
 												{...(chat.tools.get(chat.state.conversationId) ?? EMPTY_TOOLS)}
 												onEdit={onEditMessage}
 												onKillBash={onKillBash}
@@ -2211,6 +2294,7 @@ export function App() {
 					}}
 					onRestore={(path) => send({ type: "archive_session", path, archived: false })}
 					onDelete={(path) => send({ type: "delete_session", path })}
+					onDeleteMany={(paths) => send({ type: "delete_sessions", paths })}
 				/>
 			)}
 			{/* 工具定义说明弹窗（工具卡右键菜单 host:tool-info）：自己订阅 store，无 props。 */}
