@@ -187,6 +187,63 @@ function setup() {
 const user = { kind: "user" as const, clientId: "c1" };
 
 describe("collaboration service", () => {
+	it("scopes history pages and redispatch to the exact current membership", async () => {
+		const t = setup();
+		try {
+			const parentSessionId = "sess-A";
+			const actor = { kind: "agent" as const, parentSessionId };
+			const target = { cwd: t.cwd, parentSessionId, childSessionId: "sess-B" };
+			const linkId = (await t.service.attach({ ...target, actor: user })).linkId!;
+			const query = { cwd: t.cwd, parentSessionId, actor, linkId };
+			const send = (n: number) =>
+				t.service.dispatch({
+					...target,
+					actor,
+					linkId,
+					instruction: "private input",
+					title: "round " + n,
+					requestKey: "history-" + n,
+				});
+			const ids: string[] = [];
+			for (let i = 0; i < 11; i++) {
+				const d = await send(i);
+				expect(d.ok).toBe(true);
+				ids.push(d.taskId!);
+				await t.host.__complete("sess-B", "private result " + i);
+			}
+			const first = t.service.history(query);
+			if (!("tasks" in first)) throw new Error("missing page");
+			expect(first.tasks.map((x) => x.taskId)).toEqual(ids.slice(1).reverse());
+			expect(first.nextBeforeTaskId).toBe(ids[1]);
+			expect(JSON.stringify(first)).not.toContain("private");
+			const more = await send(11);
+			expect(more.ok).toBe(true);
+			expect((await t.service.steer({ cwd: t.cwd, taskId: ids[1], instruction: "late", actor })).errorCode).toBe(
+				"INVALID",
+			);
+			await t.service.stop({ cwd: t.cwd, taskId: ids[1], actor });
+			expect((await t.service.status({ cwd: t.cwd, taskId: more.taskId!, actor })).status).toBe("running");
+			await t.host.__complete("sess-B", "another result");
+			expect(t.service.history({ ...query, beforeTaskId: first.nextBeforeTaskId })).toMatchObject({
+				tasks: [{ taskId: ids[0], title: "round 0" }],
+			});
+			expect(t.service.history({ ...query, beforeTaskId: "missing" })).toMatchObject({ errorCode: "INVALID" });
+			expect(t.service.history({ ...query, actor: { kind: "agent", parentSessionId: "sess-C" } })).toMatchObject({
+				errorCode: "FORBIDDEN",
+			});
+			expect((await t.service.result({ cwd: t.cwd, actor, taskId: ids[0] })).text).toBe("private result 0");
+			expect((await t.service.detach({ cwd: t.cwd, linkId, actor: user })).ok).toBe(true);
+			const fresh = await t.service.attach({ ...target, actor: user });
+			expect(fresh.linkId).not.toBe(linkId);
+			expect(t.service.history(query)).toMatchObject({ errorCode: "FORBIDDEN" });
+			expect(t.service.history({ ...query, linkId: fresh.linkId! })).toMatchObject({ tasks: [] });
+			expect((await send(12)).errorCode).toBe("RELATION_CONFLICT");
+			expect((await t.service.result({ cwd: t.cwd, actor, taskId: ids[0] })).ok).toBe(false);
+		} finally {
+			t.cleanup();
+		}
+	});
+
 	it("validates attach rules (self, multi-parent, nested, children-as-child)", async () => {
 		const t = setup();
 		try {
@@ -334,6 +391,20 @@ describe("collaboration service", () => {
 			expect(res1Again.text).toBe("任务 1 的结论");
 			const res2 = await t.service.result({ cwd: t.cwd, taskId: d2.taskId!, actor: actorA });
 			expect(res2.text).toBe("任务 2 的结论");
+			const refs = await t.service.prepareResultPrompt(
+				t.cwd,
+				"sess-A",
+				[d2.taskId!, d1.taskId!, d2.taskId!],
+				"独立比较",
+			);
+			expect(refs.ok).toBe(true);
+			expect(refs.text).toContain("独立比较");
+			expect(refs.text!.indexOf("任务 2 的结论")).toBeLessThan(refs.text!.indexOf("任务 1 的结论"));
+			expect(refs.text!.split("任务 2 的结论")).toHaveLength(2);
+			expect((await t.service.prepareResultPrompt(t.cwd, "sess-C", [d1.taskId!], "")).errorCode).toBe("FORBIDDEN");
+			const missing = await t.service.prepareResultPrompt(t.cwd, "sess-A", [d1.taskId!, "missing"], "");
+			expect(missing.ok).toBe(false);
+			expect(missing.text).toBeUndefined();
 
 			// Steer while running does not create a new task.
 			const d3 = await t.service.dispatch({
@@ -435,6 +506,28 @@ describe("collaboration service", () => {
 		}
 	});
 
+	it("refuses a result if the member is detached while its text is being read", async () => {
+		const t = setup();
+		try {
+			const parentSessionId = "sess-A";
+			const target = { cwd: t.cwd, parentSessionId, childSessionId: "sess-B", actor: user };
+			const link = await t.service.attach(target);
+			const task = await t.service.dispatch({ ...target, instruction: "check", requestKey: "read-race" });
+			await t.host.__complete("sess-B", "private result");
+			const read = t.host.readEntryText;
+			t.host.readEntryText = async (...args) => {
+				const result = await read(...args);
+				await t.service.detach({ cwd: t.cwd, linkId: link.linkId!, actor: user });
+				return result;
+			};
+			const reply = await t.service.prepareResultPrompt(t.cwd, parentSessionId, [task.taskId!], "compare");
+			expect(reply.ok).toBe(false);
+			expect(reply.text).toBeUndefined();
+		} finally {
+			t.cleanup();
+		}
+	});
+
 	it("enforces 3 parallel tasks per project", async () => {
 		const t = setup();
 		try {
@@ -518,6 +611,37 @@ describe("collaboration service", () => {
 			// Same key with different params rejected.
 			const mismatch = await t.service.createMember({ ...input, instruction: "别的任务" });
 			expect(mismatch.ok).toBe(false);
+			expect((await t.service.createMember({ ...input, model: "provider/id" })).errorCode).toBe("INVALID");
+			expect((await t.service.createMember({ ...input, thinkingLevel: "low" })).errorCode).toBe("INVALID");
+			expect(t.host.__createCount).toBe(1);
+		} finally {
+			t.cleanup();
+		}
+	});
+
+	it("validates model choices before reservation and distinguishes concurrent configuration changes", async () => {
+		const t = setup();
+		try {
+			const input = {
+				cwd: t.cwd,
+				parentSessionId: "sess-A",
+				name: "实验",
+				instruction: "检查这个假设",
+				requestKey: "worker-choice",
+				actor: { kind: "user" as const },
+			};
+			for (const config of [{ model: "/bad" }, { model: "bad/" }, { thinkingLevel: "nonsense" }]) {
+				expect((await t.service.createMember({ ...input, ...config })).errorCode).toBe("INVALID");
+			}
+			expect(t.host.__createCount).toBe(0);
+			const choice = { ...input, model: "provider/group/id", thinkingLevel: "high" };
+			const results = await Promise.all([
+				t.service.createMember(choice),
+				t.service.createMember({ ...choice, model: "other/id" }),
+				t.service.createMember({ ...choice, thinkingLevel: "off" }),
+			]);
+			expect(results[0].ok).toBe(true);
+			expect(results.slice(1).map((r) => r.errorCode)).toEqual(["INVALID", "INVALID"]);
 			expect(t.host.__createCount).toBe(1);
 		} finally {
 			t.cleanup();

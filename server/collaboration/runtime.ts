@@ -67,7 +67,14 @@ export interface CollabRuntimeHost {
 	/** Create a brand-new ordinary persisted session for a new member. */
 	createMember(
 		cwd: string,
-		opts: { name?: string; followSessionId?: string; preferClientId?: string; policy?: CollabDispatchPolicy },
+		opts: {
+			name?: string;
+			followSessionId?: string;
+			model?: string;
+			thinkingLevel?: string;
+			preferClientId?: string;
+			policy?: CollabDispatchPolicy;
+		},
 	): Promise<{
 		conversationId: string;
 		sessionId: string;
@@ -93,7 +100,7 @@ export interface CollabRuntimeHost {
 	releaseMemberWrite?(sessionId: string, taskId: string): void;
 	/** Deliver the task as an ordinary user message to the bound instance. */
 	dispatchTask(conversationId: string, text: string, taskId: string): Promise<void>;
-	steerTask(conversationId: string, text: string): Promise<void>;
+	steerTask(conversationId: string, text: string, taskId: string): Promise<void>;
 	abortTask(conversationId: string, reason: string, taskId?: string): Promise<void>;
 	isConversationBusy(conversationId: string): boolean;
 	findOpenBySession(sessionId: string): { conversationId: string; busy: boolean } | null;

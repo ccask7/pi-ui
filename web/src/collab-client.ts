@@ -25,14 +25,19 @@ export function handleCollabAck(msg: CollabAckMsg): void {
 }
 
 export function clearCollabPending(): void {
-	for (const entry of pending.values()) {
-		clearTimeout(entry.timer);
+	for (const requestId of pending.keys()) {
+		handleCollabAck({
+			type: "collab_ack",
+			requestId,
+			ok: false,
+			errorCode: "STORAGE_ERROR",
+			error: "连接中断，请核对任务状态 / Disconnected. Check task status before retrying.",
+		});
 	}
-	pending.clear();
 }
 
 export function requestCollab(
-	send: (msg: ClientMessage) => void,
+	send: (msg: ClientMessage) => boolean | void,
 	command: CollabCommand,
 	timeoutMs = 20_000,
 ): Promise<CollabAckMsg> {
@@ -49,7 +54,21 @@ export function requestCollab(
 			});
 		}, timeoutMs);
 		pending.set(requestId, { resolve, timer });
-		send({ type: "collab_command", requestId, command });
+		let sent = false;
+		try {
+			sent = send({ type: "collab_command", requestId, command }) !== false;
+		} catch {
+			// A closing socket can throw between the readyState check and send.
+		}
+		if (!sent) {
+			handleCollabAck({
+				type: "collab_ack",
+				requestId,
+				ok: false,
+				errorCode: "STORAGE_ERROR",
+				error: "连接不可用或会话切换中 / Disconnected or switching sessions",
+			});
+		}
 	});
 }
 

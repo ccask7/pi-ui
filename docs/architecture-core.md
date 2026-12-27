@@ -105,13 +105,21 @@ Windows 桌面安装版的「设置 → 通用 → 检查更新」通过 Electro
 - **百分比基准**：`--chat-inset` 内含百分比，只在「包含块宽度 == `.main` 内容宽」的元素上使用（`.messages` / `.inputbar` / `.goalbar` / `.dialog-inline`）；fixed 浮层（文件预览的 markdown 缩放列、`/help` 面板）自成包含块，仍走定距写法。
 - **滚动容器补偿**：`.messages` 带 `scrollbar-gutter: stable both-edges`，内容盒左右各被扣掉一条 gutter，所以它用 `padding-inline: max(0px, calc(var(--chat-inset) - var(--msgs-gutter)))`（外面那层 `max(0px, …)` 是防御：负 padding 会让整条声明失效、内容直接贴边）；`--msgs-gutter` 由 `web/src/scrollbar-gutter.ts` 维护——首帧前用与 `.messages` 同设置的探针给初值（必须 `overflow-y: auto` + `stable both-edges`，用 `overflow-y: scroll` 量到的是叠加层滚动条 0px，与实际占位宽度不符，这正是历史上「消息列比输入框窄 20px」的根因），`.messages` 挂载后改用真实元素实测并覆盖，窗口尺寸变化时再校一次。
 - **长会话动态首屏窗口**：`message-window.ts` 只控制 `MessageList` 的渲染范围，不截断后端快照或 AI 上下文。切换会话后先挂载最后一个用户回合：`useLayoutEffect` 用 `.messages-content` 实际内容高度（扣除 `.messages` 上下内边距）同步补齐到可视区域后即提交首帧，额外约 0.75 屏缓冲由首帧绘制后的异步任务分批补充（卸载/切换/上滚立即取消）；用户上滚加载每次扩展两个完整回合。窗口起点用消息 ID 锚定，向上插入时以 `[data-lazy-id]` 消息为锚并按相对视口偏移补偿 `scrollTop`；`ResizeObserver` 监听内容高度变化（图片/代码/公式）同帧合并校正，滚动高亮/锚点捕获也合并到同一 rAF。搜索、问题导航与图片导出仍通过同一窗口扩展路径显示目标；已加载消息保持真实渲染，未加载前缀仅在搜索打开时扫描。导出目录改为按需构建，整条消息复制文本延迟到点击时计算，首屏不再全量跑 `useLayoutEffect`。
-- **流式渲染**。以最后一个用户问题为界复用前面各回合的工作记录。最后一问尚无助手消息时，运行状态仍属于最近的助手回合。问题导航保留完整序号，只在已加载范围查询位置。导航按钮依赖问题、当前序号、尺寸、语言和跳转回调，正文增量无需重建。
+- **流式渲染**。以最后一个用户问题为界复用前面各回合的工作记录。最后一问尚无助手消息时，运行状态仍属于最近的助手回合。问题导航保留完整序号，只在已加载范围查询位置。导航按钮依赖问题、当前序号、尺寸、语言和跳转回调，正文增量无需重建。自动重试等待期间保留最后一份不带错误态的流式消息作为视觉内容，权威快照撤掉失败 attempt 时不让长回复塌缩并跳到顶部；新 attempt 到达或重试结算后立即恢复权威消息，临时错误仍不进入 UI 转录。
 - **流式状态拆分**。`MessageList` 分别传递会话级生成状态 `isConversationStreaming` 与单条消息生成状态 `isMessageStreaming`：历史消息在会话生成期间仍可复制/导出，编辑重问、派生分支、回滚保留入口但禁用并提示等待；已打开的编辑重问框在会话进入生成状态后禁止提交（含 Ctrl+Enter）并保留草稿；正在生成的消息按原流式逻辑渲染并隐藏结构操作。聚合工作记录仍以 `turnActivity.streaming` 判断运行态。
 - **分支派生持久化**。`forkSession()` 对持久会话用独立 `SessionManager` 执行 `createBranchedSession()` 后直接复用该实例创建 runtime，不再按路径二次 `open()`。SDK 在分支尚无 assistant 消息时会延迟落盘，该实例仍保留完整上下文与父会话信息，首次助手回复后写盘；派生完成与延迟落盘后的列表刷新都会失效短期 session-info 缓存。
 - **提问导航条让位**：`qn-rail` 钉在消息区右侧 14~38px，桌面（≥641px，rail 仅此时存在）恒定预留 `--chat-rail: 48px`，左右同时加 → 两列依旧等宽、左右边缘依旧对齐；主列够宽时（居中留白 > 48px）`max()` 取原值，宽屏观感不变。恒定预留而非「有 rail 才预留」是为了避免第一条消息发出、rail 出现时整列突然缩 28px。
 - **回归**：`tests/message-pagination-test.mjs` 验证上翻、跨页跳转、搜索和导出预览。`tests/chat-column-align-test.mjs`（多视口 × 宽屏聊天列开关 × 手机，逐一比对 `.msg` / `.msg-text` / `.retry-notice` / `.inputbox` / `.goalbar` / `.slash-menu` / `.dialog-inline` 的左右边缘与宽度，并断言 rail 不压消息列）。
 
 ## 左栏会话导航
+
+协议 v36 为 `sessions` 增加所属项目 `path`。它与 `project_sessions` 都写入按规范化路径索引的 `projectSessions`。旧服务端未标项目的历史响应会被忽略，展开目录仍通过 `list_project_sessions` 订阅。左栏、协作候选和插件的历史入口都按项目取数。未收到历史和已收到空历史分别显示加载中和无记录。
+
+`web/src/session-list.ts` 按项目和 SDK 会话 ID 关联历史、置顶与运行实例，缺少 ID 时用规范化文件路径匹配，无路径行可用实例 ID。全局置顶序列决定位置、顺序和操作，收到置顶变更前保留原区域。协作成员在父会话存在时收进协作面板。置顶区整体只截取一次预览。
+
+新建运行实例时，服务端记录 SDK 已分配但尚未写入的文件。首次列入历史前通过 `pendingHistorySince` 提供稳定的活动时间。历史接管或归档后清除此标记，打开的会话可留在顶部标签栏。左栏和标签栏同时识别路径与实例 ID 两种等待目标，保留已确认选中状态。确认前点回原会话时，优先按已保存的路径重新请求，避免原实例被释放后无法返回。
+
+运行 `node tests/left-panel-navigation-test.mjs` 可用临时构建、隔离数据目录和本地模拟模型做浏览器复验。
 
 顶部保留搜索、新建任务和插件提供的导航，底部左侧是设置，右侧是插件和归档图标，悬停可查看名称。默认宽度为 252 px，保留用户已有的宽度。小于 220 px 隐藏时间，220–279 px 使用简写，280 px 起显示完整时间。鼠标悬停或键盘聚焦时显示置顶、归档操作，归档后 5 秒内可撤销。
 
@@ -308,12 +316,20 @@ pointer-events:none、2.2s 淡出），避免用户以为页面自己在动。�
 
 离线回归见 `tests/unit/token-session.test.ts` 和 `tests/unit/token-policy.test.ts`，前者使用临时项目与模拟响应执行真实 SDK 会话。
 
-## 会话协作（session-collab，协议 v33）
+## 会话协作（session-collab，协议 v35）
+
+插件的 `dispatchMode` 支持 `native`、`collaboration` 和 `both`。宿主兼容旧 `enableDispatch`，在工具同步和实际调用时检查普通主会话的派遣方式。仅协作模式暂停 `subagent_spawn` 与 `delegate_task`，保留旧代理管理能力。切换模式后按原有工具设置和当前会话预设恢复。插件工具的注册代次变更后，旧调用失效。面板及 `@` 仍以用户身份派发。
+
+AI 续派使用成员当前的 `linkId` 和 `childSessionId`，同一写入操作内校验两者。新版面板和 `@` 也携带 `linkId`，协议兼容旧客户端。按成员查历史只返回分页任务摘要，游标使用同一关系中的任务 ID。补充、停止和读取结果按指定任务处理。
+
+原生子代理和协作成员共用 `ClientSession.makeBackgroundConversation`、`registerBackgroundConversation` 和 `applyRuntimeSelection`，负责运行时创建、事件订阅、重试与压缩设置，以及先切模型再设置思考强度。各自的会话存储、工具权限、任务归属和释放流程独立处理。两者都不自动复制派遣者的聊天历史。
+
+仅创建成员时接收 `model`、`thinkingLevel`，缺省值从派遣会话按 ID 获取。首次落盘前，`pendingMembers` 保存实际生效的模型与强度，落盘后按 SDK 会话分支恢复。成员的普通模型和强度切换不写项目模型或全局思考偏好。SDK 恢复原模型失败时，后台派遣先检查分支中的模型记录，防止任务意外使用其他模型。
 
 宿主侧唯一事实源在 `server/collaboration/`：
 
 - `store.ts`：每项目 `collaboration/v1/<projectKey>/state.json`（`schemaVersion: 1` + 单调 `revision`），只存关系（`Link`）与任务元数据（`Task`，含 `runIds`、`inputEntryId`、`resultEntryId`、幂等 `requests`），不复制聊天正文；单写队列 + 临时文件原子替换 + 跨进程 `state.lock` 检测；首次加载按进程生命周期对账，`starting/running` → `interrupted`。
-- `service.ts`：关系校验（同项目、一级、一父、无环、拒绝已有父级/有下属者作为成员）、鉴权（直属关系，`FORBIDDEN` 不泄漏存在性）、`createMember/attach/detach/dispatch/steer/stop/status/result/wait/taskDetail/snapshot`、3 个并行任务上限、幂等 requestKey、终态只提交一次、`wait` 事件驱动且支持 AbortSignal。`result` 按 `targetSessionId + resultEntryId` 读取，不取「最后一条回复」。
+- `service.ts`：关系校验（同项目、一级、一父、无环、拒绝已有父级/有下属者作为成员）、鉴权（直属关系，`FORBIDDEN` 不泄漏存在性）、`createMember/attach/detach/dispatch/steer/stop/list/history/status/result/wait/taskDetail/snapshot`、3 个并行任务上限、幂等 requestKey、终态只提交一次、`wait` 事件驱动且支持 AbortSignal。`result` 按 `targetSessionId + resultEntryId` 读取，不取「最后一条回复」。
 - `runtime.ts`：运行时宿主契约与结果条目匹配辅助（按角色+时间戳+文本解析持久 entry id）。
 - `projection.ts`：轻量快照（links + task summaries）、按 entry id 流式读取单条 JSONL 文本（8000 字截断）、不读全文。
 
@@ -332,5 +348,6 @@ pointer-events:none、2.2s 淡出），避免用户以为页面自己在动。�
 - **停用语义**：插件停用即时落插件管理器并移除工具；服务端仅对新建/添加/派发/补充返回 `DISABLED`，查看任务、停止、解除归属保持可用；左栏成员查看/停止/解除入口在停用期间保留，新建/添加/补充隐藏。
 - **旧工具隔离与权限交集**：`withSubagentOwner` 把调用方会话传给 `getSubagent/listSubagents/steerSubagent/stopSubagent/handoffSubagent`，`ClientSession.collabAccessDenied` + `collabMemberAccessDenied` 拒绝无关主会话访问其他主会话的成员（含其私聊内容/旧任务），用户直接打开会话不受影响；派发前由 `resolveDispatchPolicy` 取发起者权限/预设，打开或复用成员时按更严格者取交集（`collabApplyPolicy`），任务收口恢复原配置，无法确定时拒绝派发。
 - **插件清单一致性**：`PluginManager.decoratePluginList` 统一 attach / list / pushToAll 的 `active` 与 `agentTools` 字段；`pluginsDisabledReader/Writer` 已转交到每个 ClientSession。
-- **前端展示**：`web/src/collab-status.ts` + `CollabStatusIcon` 为左栏与顶部标签提供统一四态图标（执行/等待/待回答审批/失败），完成或主动停止清除；左栏合并历史、置顶、运行实例与任务摘要生成单行（项目池保留完整行，按根决定展示分区：置顶父级整组在置顶区、非置顶父级下的置顶成员在项目区父级组内且仅一行，路径缺失时按稳定 sessionId 打开），空项目首轮也可显示树；AI/右键新关系共享一次性自动展开，已选成员状态刷新不覆盖手动折叠；父级折叠时显示未结束子任务数字并带待处理明细；主模型 `collab_wait` 阻塞期间经 `setCollabWaitingForPlugins` 推送主会话静态时钟。成员会话正文通过 `task` 详情在正式输入到达前显示临时派发卡片（不进转录），并按 `UiMessage.entryId === task.inputEntryId` 精确替换（不再用时间戳推断）；失败未执行时显示原因与原指令。任务详情弹窗按打开的 `taskId` 订阅摘要，终态读取结果或展示失败原因。
+- **前端展示**　`web/src/collab-workspace.ts` 以项目和 SDK 主会话 ID 组织成员、待发引用与通知。`CollaborationPanel` 通过顶部入口在右侧展开，按任务 ID 查看历史、预览最近文字、继续派发和处理异常。左栏在父级旁显示运行数或待处理标记，关联成员不再常驻历史树。成员正文的派发卡片仍按 `UiMessage.entryId === task.inputEntryId` 替换。连续的 WebSocket 增量按当前连接已接收的项目修订号排序，不依赖 React 提交时序。
+- **显式发送**　从 `@` 候选选择的成员使用现有 `dispatch` 直接派发。点「带入主会话」时只保存任务 ID 和标签。点击发送时由 `send_results` 在读取每项结果前后检查归属，复核原会话和实例，整组交给一次正常 prompt。任何一项不可用则拒绝整组。完成通知不触发模型，无默认的自动验收。运行中的任务仅在详情展开时请求 `progress`，以项目、成员和任务 ID 定位。
 - **测试**：`tests/unit/collaboration-store.test.ts`、`tests/unit/collaboration-service.test.ts`、`tests/unit/collaboration-guard.test.ts`、`tests/unit/collaboration-ui-status.test.ts`、`tests/collaboration-test.mjs`（协议/启停/重启）、`tests/collaboration-flow-test.mjs`（真实宿主 + 真实 SDK 会话文件 + 本地 mock 模型：后台派发、打开运行中成员、AI 工具派发、停用移除工具、重启后再派发、启动前暂停/停止、扩展接管输入未启动、输入条目绑定等）、`plugins/session-collab/test/collab.test.mjs`。

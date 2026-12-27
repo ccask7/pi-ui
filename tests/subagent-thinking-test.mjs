@@ -22,12 +22,11 @@ import { join } from "node:path";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import WebSocket from "ws";
-import { freePort } from "./lib/port-utils.mjs";
+import { portUp } from "./lib/port-utils.mjs";
 
 const PORT = Number(process.argv[2] || 8939);
 const MOCK_PORT = PORT + 2;
-freePort(PORT);
-freePort(MOCK_PORT);
+if (PORT < 8900 || (await portUp(PORT)) || (await portUp(MOCK_PORT))) throw new Error("Test ports unavailable");
 
 const base = mkdtempSync(join(tmpdir(), "pi-web-subthink-"));
 const projDir = join(base, "proj");
@@ -239,7 +238,7 @@ const waitForPort = async (port, timeout = 20000) => {
 	const started = Date.now();
 	while (Date.now() - started < timeout) {
 		try {
-			const response = await fetch(`http://127.0.0.1:${port}/health`);
+			const response = await fetch(`http://127.0.0.1:${port}/api/health`);
 			if (response.ok) return;
 		} catch {
 			/* starting */
@@ -309,6 +308,14 @@ try {
 	client.send({ type: "hello", clientId: CLIENT_ID, locale: "zh" });
 	await client.waitForType("ready");
 	await client.waitForType("snapshot");
+	// Fresh installs disable native spawning. Enable only the tool under test in this temporary profile.
+	client.send({ type: "get_settings" });
+	const { settings } = await client.waitForType("settings_state");
+	client.send({
+		type: "set_settings",
+		disabledAgentTools: settings.disabledAgentTools.filter((name) => name !== "subagent_spawn"),
+	});
+	await client.waitForState((s) => s.tools.includes("subagent_spawn"), 8000);
 	client.send({ type: "set_model", modelId: `mock/${MODEL_ID}` });
 	await client.waitForState((s) => s.model?.id === MODEL_ID);
 
@@ -367,8 +374,6 @@ try {
 	server.kill();
 	mock.close();
 	await sleep(300);
-	freePort(PORT);
-	freePort(MOCK_PORT);
 }
 
 if (failures > 0) {

@@ -28,6 +28,8 @@ export interface AtAttachment {
 
 /** 归一化后的 `@` 命中（一行 = 一个 provider 的一条结果）。 */
 export interface AtHit {
+	/** Only the built-in member provider can set this, never a plugin. */
+	memberLinkId?: string;
 	providerId: string;
 	providerLabel: string;
 	title: string;

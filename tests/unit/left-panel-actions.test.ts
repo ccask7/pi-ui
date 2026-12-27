@@ -127,6 +127,33 @@ describe("LeftPanel 标题栏操作与项目管理", () => {
 		expect(container.querySelector<HTMLInputElement>(".session-rename-input")?.value).toBe("分支会话(分支)");
 	});
 
+	it("无路径行按实例名提交，编辑期间行被移除也不阻塞其他会话", () => {
+		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
+		const { container, sent, render } = mountLeftPanel({
+			conversations: [{ id: "temp", sessionId: "sid", title: "临时行", cwd: "/test", messageCount: 1 }],
+			uiContextSession: buildUiSlots([], { locale: "zh", t: (key) => key })["contextmenu.session"],
+		});
+		const rename = () => {
+			const row = container.querySelector(".lp-tree-session-row:has([title='临时行'])")!;
+			act(() => row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })));
+			const menu = getContextMenu()!;
+			act(() =>
+				menu.onHostAction?.(
+					menu.entries.find((e) => e.id === "host:conv-rename")!,
+					menu.target,
+				),
+			);
+			return container.querySelector<HTMLInputElement>(".session-rename-input")!;
+		};
+		const input = rename();
+		act(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+		expect(sent.at(-1)).toEqual({ type: "rename_conversation", id: "temp", name: "临时行" });
+		rename();
+		render({ conversations: [] });
+		act(() => container.querySelector<HTMLButtonElement>(".session-item")!.click());
+		expect(sent.at(-1)).toEqual({ type: "switch_session", path: "session-1.jsonl" });
+	});
+
 	it("projects=[] 时仍渲染“项目”标题栏和项目管理按钮，并保留统一树滚动区", () => {
 		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
 		const { container } = mountLeftPanel({ projects: [] });
@@ -221,6 +248,48 @@ describe("LeftPanel 标题栏操作与项目管理", () => {
 		act(() => document.querySelector<HTMLButtonElement>(".lp-undo-toast-btn")!.click());
 		expect(sent).toContainEqual({ type: "archive_session", path: "session-1.jsonl", archived: false });
 		expect(document.querySelector(".lp-undo-toast")).toBeNull();
+	});
+
+	it("新会话在首条消息落盘前就排在项目会话第一位", () => {
+		setAppGlobals({ cwd: "/test", ready: true, status: "open", workspaceRoots: [] });
+		const history = Array.from({ length: 6 }, (_, index) => ({
+			path: `/test/old-${index + 1}.jsonl`,
+			sessionId: `old-${index + 1}`,
+			name: `旧会话 ${index + 1}`,
+			firstMessage: "",
+			modified: 1000 - index,
+			messageCount: 1,
+			cwd: "/test",
+		}));
+		const { container } = mountLeftPanel({
+			sessionFile: "/test/new.jsonl",
+			activeConversationId: "conv-new",
+			sessions: history,
+			projectSessions: { "/test": history },
+			conversations: [
+				{
+					id: "conv-new",
+					title: "新会话",
+					cwd: "/test",
+					messageCount: 0,
+					isStreaming: false,
+					isSubagent: false,
+					sessionId: "new-sid",
+					sessionFile: "/test/new.jsonl",
+				},
+			],
+		});
+		const rows = [...container.querySelectorAll(".project-tree-scroll .lp-tree-session-row")];
+		expect(rows).toHaveLength(5);
+		expect(rows[0].textContent).toContain("新会话");
+		expect(rows[0].querySelector(".session-item")?.getAttribute("aria-current")).toBe("page");
+		// 旧会话保持最近活动时间倒序，未因新会话加入而乱序。
+		expect(rows.slice(1).map((row) => row.querySelector(".session-title")?.textContent)).toEqual([
+			"旧会话 1",
+			"旧会话 2",
+			"旧会话 3",
+			"旧会话 4",
+		]);
 	});
 
 	it("目录默认显示最近 5 个会话，点击查看更多后显示全部", () => {

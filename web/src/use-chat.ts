@@ -59,7 +59,7 @@ import {
 import type { SchedulerTaskView } from "./types";
 import { instrumentSwitchMessage, markSwitchSnapshotReceived } from "./switch-perf";
 import { applyProjectOrder, sameProjectOrder } from "./project-order";
-import { handleCollabAck, normalizeCollabCwd, requestCollab } from "./collab-client";
+import { clearCollabPending, handleCollabAck, normalizeCollabCwd, requestCollab } from "./collab-client";
 import { imageStore } from "./image-store";
 
 export type ConnStatus = "connecting" | "open" | "closed";
@@ -110,9 +110,7 @@ export interface ChatState {
 	/** PI_WEB_TABS on the server: the tabs this instance offers. Undefined
 	 *  means all of them, which is the default. */
 	tabs?: string[];
-	/** Persisted session list for the current project. */
-	sessions: SessionSummary[];
-	/** 项目树按需加载的历史会话，key 为项目绝对路径。 */
+	/** 当前与展开项目共用一份历史，按规范化项目绝对路径保存。 */
 	projectSessions: Record<string, SessionSummary[]>;
 	/** 顶栏历史弹窗中的全部已归档会话。 */
 	archivedSessions: SessionSummary[];
@@ -689,11 +687,12 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
 				notices: state.notices.filter((n) => n.id !== action.id),
 			};
 		case "sessions":
-			return { ...state, sessions: action.sessions };
 		case "project_sessions":
+			// 旧服务端的 sessions 不带项目键，不能推断归属。展开项目另有 project_sessions。
+			if (!action.path) return state;
 			return {
 				...state,
-				projectSessions: { ...state.projectSessions, [action.path]: action.sessions },
+				projectSessions: { ...state.projectSessions, [normalizeCollabCwd(action.path)]: action.sessions },
 			};
 		case "archived_sessions":
 			return { ...state, archivedSessions: action.sessions };
@@ -976,7 +975,6 @@ export function initialChatState(): ChatState {
 		hostMetrics: null,
 		tools: new Map(),
 		notices: [],
-		sessions: [],
 		projectSessions: {},
 		archivedSessions: [],
 		pinnedSessions: [],
@@ -1146,7 +1144,13 @@ export function useChat() {
 		if (ws && ws.readyState === WebSocket.OPEN) {
 			// 切换确认前不把输入投到旧/新任一未确认会话，避免串会话。
 			const switching = chatRef.current.pendingSessionPath !== null || chatRef.current.pendingConversationId !== null;
-			if (switching && (msg.type === "prompt" || msg.type === "new_task" || msg.type === "edit_message")) {
+			if (
+				switching &&
+				((msg.type === "collab_command" && msg.command.kind === "send_results") ||
+					msg.type === "prompt" ||
+					msg.type === "new_task" ||
+					msg.type === "edit_message")
+			) {
 				return false;
 			}
 			let outgoing: ClientMessage = msg;
@@ -1157,7 +1161,7 @@ export function useChat() {
 					type: "switch_begin",
 					requestId,
 					kind: msg.type === "switch_session" ? "session" : "conversation",
-					target: msg.type === "switch_session" ? msg.path : msg.id,
+					target: msg.type === "switch_session" ? msg.path || msg.sessionId || "" : msg.id,
 				});
 			}
 			if (msg.type === "reorder_projects" && Array.isArray(msg.paths)) {
@@ -1225,6 +1229,10 @@ export function useChat() {
 		if (!aliveRef.current) return;
 		dispatch({ type: "status", status: "connecting" });
 		const ws = new WebSocket(wsUrl());
+		// Socket messages can arrive before React commits the previous update.
+		// Track the accepted revision synchronously, per connection.
+		const collabRevisions = new Map<string, number>();
+		collabResyncRef.current.clear();
 		wsRef.current = ws;
 
 		ws.onopen = () => {
@@ -1708,18 +1716,21 @@ export function useChat() {
 					dispatch({ type: "bg_servers", servers: msg.servers });
 					break;
 				case "collab_snapshot":
+					collabRevisions.set(normalizeCollabCwd(msg.projectCwd), msg.revision);
+					collabResyncRef.current.delete(normalizeCollabCwd(msg.projectCwd));
 					dispatch({ type: "collab_snapshot", snap: msg });
 					break;
 				case "collab_update": {
 					const key = normalizeCollabCwd(msg.projectCwd);
-					const cur = chatRef.current.collab[key];
-					if (!cur || (msg.revision > cur.revision && msg.baseRevision !== cur.revision)) {
+					const revision = collabRevisions.get(key);
+					if (revision === undefined || (msg.revision > revision && msg.baseRevision !== revision)) {
 						// Unknown project or revision gap: request one authoritative snapshot
 						// instead of silently dropping the change (deduped per project).
 						requestCollabSnapshot(key);
 						break;
 					}
-					if (msg.revision <= cur.revision) break; // stale incremental
+					if (msg.revision <= revision) break;
+					collabRevisions.set(key, msg.revision);
 					dispatch({
 						type: "collab_update",
 						projectCwd: key,
@@ -1792,7 +1803,10 @@ export function useChat() {
 		};
 
 		ws.onclose = () => {
-			if (wsRef.current === ws) wsRef.current = null;
+			if (wsRef.current === ws) {
+				wsRef.current = null;
+				clearCollabPending();
+			}
 			// Terminals died with the server-side PTYs — drop writers/buffers.
 			bridgeRef.current.clear();
 			// Cleanup closed this socket on purpose — do not reconnect.

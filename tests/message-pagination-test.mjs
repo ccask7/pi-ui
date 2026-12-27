@@ -58,6 +58,29 @@ window.settle = () => {
   state = {...state,streamingMessage:null};
   paint();
 };
+let retryLive;
+window.startRetry = () => {
+  retryLive = msg("stream-54321","assistant","partial ".repeat(3000));
+  retryLive.timestamp = 54321;
+  state = {
+    conversationId:String(++key),
+    messages:[msg("u-retry","user","short question")],
+    queue:{steering:[],followUp:[]},
+    isStreaming:true,
+    streamingMessage:retryLive,
+    retry:null,
+  };
+  paint();
+};
+window.waitRetry = () => {
+  state = {...state,streamingMessage:null,retry:{attempt:1,maxAttempts:3,delayMs:2000,errorMessage:"API request timed out"}};
+  paint();
+};
+window.failRetry = () => {
+  const final = {...retryLive,id:"a-54321-1",stopReason:"error",errorMessage:"API request timed out"};
+  state = {...state,messages:[...state.messages,final],streamingMessage:null,isStreaming:false,retry:null};
+  paint();
+};
 window.openExportImage = openExportImage;`;
 const { outputFiles } = await build({
 	stdin: { contents: source, resolveDir: root, loader: "tsx" },
@@ -212,9 +235,39 @@ try {
 	assert.equal(await page.locator(".messages .msg-custom").count(), 85);
 	assert.match(await page.locator('[data-msg-id="f0"]').textContent(), /file-0\.txt/);
 	assert.match(await page.locator('[data-msg-id="f84"]').textContent(), /file-84\.txt/);
+
+	// Auto-retry hides the transient failed message on the server. Keep the last
+	// visible stream mounted during the backoff so removing that intermediate
+	// state cannot collapse a long reply to scrollTop=0 before the final error.
+	await page.evaluate(() => window.startRetry());
+	await bottom();
+	const retryBefore = await page.evaluate(() => document.querySelector(".messages").scrollTop);
+	await page.evaluate(() => window.waitRetry());
+	await page.locator(".retry-notice").waitFor();
+	await page.waitForTimeout(250);
+	const retryDuring = await page.evaluate(() => ({
+		top: document.querySelector(".messages").scrollTop,
+		gap: (() => {
+			const el = document.querySelector(".messages");
+			return el.scrollHeight - el.scrollTop - el.clientHeight;
+		})(),
+		streams: document.querySelectorAll(".messages [data-msg-id='stream-54321']").length,
+		errors: document.querySelectorAll(".msg-error").length,
+	}));
+	assert.ok(
+		retryDuring.top >= retryBefore && retryDuring.gap < 2,
+		`retry must not jump to top: ${JSON.stringify({ retryBefore, retryDuring })}`,
+	);
+	assert.equal(retryDuring.streams, 1);
+	assert.equal(retryDuring.errors, 0);
+	await page.evaluate(() => window.failRetry());
+	await page.locator(".msg-error").waitFor();
+	await bottom();
+	assert.equal(await page.locator(".messages [data-msg-id='stream-54321']").count(), 0);
+	assert.equal(await page.locator(".messages [data-msg-id='a-54321-1']").count(), 1);
 	assert.deepEqual(errors, []);
 	console.log(
-		"PASS: initial page, anchor, streaming, back to bottom, search, question jump, export preview, oversized turn with attachments",
+		"PASS: initial page, anchor, streaming, auto-retry scroll stability, back to bottom, search, question jump, export preview, oversized turn with attachments",
 	);
 } finally {
 	await browser.close();

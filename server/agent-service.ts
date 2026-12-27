@@ -70,6 +70,7 @@ import {
 } from "./dangling-tools.js";
 import { removeQueuedByIndexOrText } from "./queue-utils.js";
 import type {
+	CollabDispatchMode,
 	PluginAgentTool,
 	PluginChatRequest,
 	PluginChatResult,
@@ -100,7 +101,7 @@ import type {
 } from "./collaboration/runtime.js";
 import { normalizeProjectCwd, type PendingMemberMeta } from "./collaboration/store.js";
 import { legacySubagentAccessDenied } from "./collaboration/runtime.js";
-import { readEntryText as readProjectionEntryText } from "./collaboration/projection.js";
+import { extractMessageText, readEntryText as readProjectionEntryText } from "./collaboration/projection.js";
 import { SettingsService } from "./settings-service.js";
 import { GoalService } from "./goal-service.js";
 import { MarkerService } from "./marker-service.js";
@@ -146,7 +147,9 @@ import {
 	applyAgentToolsGating,
 	ASK_USER_QUESTION_TOOL_NAME,
 	BROWSER_PAGE_TOOL_NAME,
+	DELEGATE_TASK_TOOL_NAME,
 	effectiveDisabledAgentTools,
+	filterToolsByPreset,
 	isAgentToolEnabled,
 	isTerminalGuidanceOn,
 	MARKERS_LIST_TOOL_NAME,
@@ -183,7 +186,6 @@ import { normalizeToolInfo, type RawToolDefinition } from "./tool-info.js";
 import {
 	collectSubagentDescendantIds,
 	makeSubagentTools,
-	subagentTitle,
 	withSubagentOwner,
 	type SubagentSnapshot,
 	type SubagentState,
@@ -616,7 +618,7 @@ export function withToolGuard(
 
 			if (userEdited && result && typeof result === "object") {
 				result.details = {
-					...(result.details ?? {}),
+					...result.details,
 					userEdited: true,
 					originalParams: params,
 					executedParams: effectiveParams,
@@ -745,7 +747,7 @@ function wrapWriteToolWithPermission(
 			};
 			if (userEdited && result && typeof result === "object") {
 				result.details = {
-					...(result.details ?? {}),
+					...result.details,
 					userEdited: true,
 					originalParams: params,
 					executedParams: effectiveParams,
@@ -864,7 +866,7 @@ function wrapEditToolWithPermission(
 			};
 			if (userEdited && result && typeof result === "object") {
 				result.details = {
-					...(result.details ?? {}),
+					...result.details,
 					userEdited: true,
 					originalParams: params,
 					executedParams: effectiveParams,
@@ -983,7 +985,7 @@ function wrapEditSoftToolWithPermission(
 			};
 			if (userEdited && result && typeof result === "object") {
 				result.details = {
-					...(result.details ?? {}),
+					...result.details,
 					userEdited: true,
 					originalParams: params,
 					executedParams: effectiveParams,
@@ -1666,6 +1668,8 @@ export interface Conversation {
 	 *  with this still false counts as "opened but not continued" and is
 	 *  dismissed from the list. */
 	promptedSinceActive: boolean;
+	/** SDK 可能在首次写入前已分配路径。仅为本次创建的转录补临时行。 */
+	pendingHistoryFile?: string;
 	/** Last time this conversation became active — set_cwd picks the target
 	 *  project's most recently active conversation. */
 	lastActiveAt: number;
@@ -1824,6 +1828,17 @@ const MAX_OPEN_CONVERSATIONS = 8;
  *  runtime + TerminalManager，无上限时 AI 一次并行派发几十个会把服务进程拖垮。
  *  主对话的 8 个上限是按项目计的，子代理按客户端全局计（wait_all 本来就是全局口径）。 */
 const MAX_SUBAGENTS = 16;
+const NATIVE_DISPATCH_TOOLS = new Set(["subagent_spawn", DELEGATE_TASK_TOOL_NAME]);
+const COLLAB_TOOLS = new Set([
+	"collab_list",
+	"collab_create",
+	"collab_dispatch",
+	"collab_steer",
+	"collab_status",
+	"collab_result",
+	"collab_wait",
+	"collab_stop",
+]);
 /** SubagentSnapshot.prompt 下发上限：存的是全量 prompt，快照里只带前 N 字符，
  *  避免 subagent_list 一次把几个长 prompt 全推给模型烧 token。 */
 const SUBAGENT_PROMPT_SNAPSHOT_CAP = 2000;
@@ -2305,6 +2320,7 @@ export class ClientSession {
 	onConversationChanged: (() => void) | undefined = undefined;
 	/** index.ts 注入：读取插件当前注册的 AI 工具（attach 时拷贝到每个新会话）。 */
 	pluginToolsProvider: (() => PluginAgentTool[]) | undefined = undefined;
+	collabDispatchMode: () => CollabDispatchMode = () => "native";
 	/** 会话协作运行时钩子（AgentService 接线）：SDK 运行事件转发给协作服务、
 	 *  共享名额预占计数。未接线时协作功能不可用。 */
 	onCollabEvent: ((ev: CollabRuntimeEvent) => void) | undefined = undefined;
@@ -2342,6 +2358,13 @@ export class ClientSession {
 	collabMemberPrefsCorruptReader?: (cwd: string, sessionId: string) => boolean;
 	/** Recovery metadata for a newly-created member whose session file is not written yet. */
 	collabPendingMemberReader?: (cwd: string, sessionId: string) => PendingMemberMeta | null;
+	collabPendingSelectionWriter?: (
+		cwd: string,
+		sessionId: string,
+		model: string,
+		thinkingLevel: string,
+	) => Promise<void>;
+	canEditMemberSelection?: (convId: string, sessionId: string, leafId: string) => boolean;
 	/** Called when a member's session file actually exists on disk (drop recovery metadata). */
 	collabMemberPersistedNotifier?: (cwd: string, sessionId: string) => void;
 	pendingCollabOpens: ((cwd: string) => number) | undefined = undefined;
@@ -2478,6 +2501,84 @@ export class ClientSession {
 		}
 	}
 
+	/** Shared construction only. The caller owns identity, policy and task lifecycle. */
+	private async makeBackgroundConversation(
+		id: string,
+		cwd: string,
+		sessionManager: SessionManager,
+		opts: {
+			template?: SubagentTemplate;
+			member?: { model?: string; thinkingLevel?: string };
+			expectedSessionId?: string;
+		} = {},
+	): Promise<Conversation> {
+		const terminals = this.makeTerminalManager(id, cwd);
+		let runtime: AgentSessionRuntime | undefined;
+		try {
+			runtime = await createAgentSessionRuntime(this.makeRuntimeFactory(terminals, opts.template, id), {
+				cwd,
+				agentDir: this.agentDir,
+				sessionManager,
+			});
+			if (opts.expectedSessionId && runtime.session.sessionId !== opts.expectedSessionId) {
+				throw new Error(
+					`会话 ID 不匹配（期望 ${opts.expectedSessionId}，实际 ${runtime.session.sessionId || "未知"}）`,
+				);
+			}
+			this.sharedModelRuntime ??= runtime.services.modelRuntime;
+			if (opts.member) await this.applyRuntimeSelection(runtime, opts.member);
+			return this.makeConversation(runtime, id, terminals);
+		} catch (err) {
+			terminals.killAll();
+			await runtime?.dispose().catch(() => {});
+			throw err;
+		}
+	}
+
+	private registerBackgroundConversation(conv: Conversation): void {
+		conv.listed = true;
+		this.convs.set(conv.id, conv);
+		conv.unsubscribe = conv.session.subscribe((event) => this.onEvent(conv, event));
+		this.applyRetryOverrides();
+		this.applyCompactionOverrides();
+	}
+
+	/** Always address the target runtime, even if the user switches projects during authentication. */
+	private async setRuntimeModel(runtime: AgentSessionRuntime, key: string): Promise<void> {
+		const slash = key.indexOf("/");
+		const model =
+			slash > 0 && slash < key.length - 1
+				? runtime.services.modelRuntime.getModel(key.slice(0, slash), key.slice(slash + 1))
+				: undefined;
+		if (!model) throw new Error(pick(this.getLang(), `模型不存在：${key}`, `Unknown model: ${key}`));
+		await this.restoreKeyForModel(key, runtime.cwd);
+		await runtime.session.setModel(model);
+	}
+
+	/** SDK model changes reset thinking, so apply the level last and never persist global defaults. */
+	private async applyRuntimeSelection(
+		runtime: AgentSessionRuntime,
+		selection: { model?: string; thinkingLevel?: string },
+		onFailure?: (field: "model" | "thinkingLevel", err: unknown) => void,
+	): Promise<void> {
+		if (selection.model) {
+			try {
+				await this.setRuntimeModel(runtime, selection.model);
+			} catch (err) {
+				if (!onFailure) throw Object.assign(new Error((err as Error).message), { code: "INVALID" });
+				onFailure("model", err);
+			}
+		}
+		if (selection.thinkingLevel) {
+			try {
+				runtime.session.setThinkingLevel(selection.thinkingLevel as Parameters<AgentSession["setThinkingLevel"]>[0]);
+			} catch (err) {
+				if (!onFailure) throw err;
+				onFailure("thinkingLevel", err);
+			}
+		}
+	}
+
 	/** 创建子代理 conversation（inMemory runtime + 独立 terminals），listed 入左栏，
 	 *  并在其上触发一次完整回合。返回 convId（= 工具 runId）。
 	 *
@@ -2536,7 +2637,6 @@ export class ClientSession {
 		// 相对 cwd 按派发者所在目录解析：直接透传会相对 server 进程 cwd 落到别处。
 		const resolvedCwd = cwd ? resolve(baseCwd, cwd) : baseCwd;
 		const conversationId = persist ? `conv-${randomUUID().slice(0, 8)}` : `sa-${randomUUID().slice(0, 8)}`;
-		const terminals = this.makeTerminalManager(conversationId, resolvedCwd);
 		const sessionManager = persist ? SessionManager.create(resolvedCwd) : SessionManager.inMemory(resolvedCwd);
 		if (!persist) {
 			// 为内存子代理提供隔离的临时运行目录（供 SoL-Pi 等依赖 getSessionDir 的扩展正常放置缓存），
@@ -2547,12 +2647,9 @@ export class ClientSession {
 				(sessionManager as unknown as { sessionDir: string }).sessionDir = ephemeralDir;
 			} catch {}
 		}
-		const runtime = await createAgentSessionRuntime(this.makeRuntimeFactory(terminals, apply, conversationId), {
-			cwd: resolvedCwd,
-			agentDir: this.agentDir,
-			sessionManager,
+		const conv = await this.makeBackgroundConversation(conversationId, resolvedCwd, sessionManager, {
+			template: apply,
 		});
-		const conv = this.makeConversation(runtime, conversationId, terminals);
 		conv.isSubagent = !persist;
 		// 父对话 = 真正派发它的会话（按会话归属的 host 包装填入）。直接用 active
 		// 会错：后台对话运行时用户可能正看着别的项目对话，孩子会被记到无关
@@ -2564,17 +2661,7 @@ export class ClientSession {
 		// extensionKey 身份）不进该会话。工厂期 customTools 不注册 + 下面的
 		// syncPluginTools 不回补，模板热改不影响已运行的子代理（与 prompt/技能一致）。
 		conv.subagentBarsPluginTools = !!apply && apply.enabledExtensions.length > 0;
-		conv.listed = true;
-		conv.title = subagentTitle(prompt);
-		this.convs.set(conv.id, conv);
-		// 子代理会话同样订阅 SDK 事件：否则 onEvent 永不触发，点开查看时没有
-		// message_delta 流式增量、快照也不刷新，只能靠切走切回时的 flushSnapshot
-		// 看到新内容（dismiss/释放流程本来就会 unsubscribe，不泄漏）。
-		conv.unsubscribe = conv.session.subscribe((event) => this.onEvent(conv, event));
-		// 子代理不走 bindSession——这里同样注入面板的重试次数覆盖。
-		this.applyRetryOverrides();
-		// 软上限覆盖同样重放（子代理跟随主对话的压缩阈值，issue #229）。
-		this.applyCompactionOverrides();
+		this.registerBackgroundConversation(conv);
 		// 扩展绑定（rpc 模式）；用 headless 的 Web UI context：
 		// 扩展绑定时不会因缺方法崩，UI 输出也不下发（不会与主对话的 widget/status 冲突）。
 		try {
@@ -2595,62 +2682,28 @@ export class ClientSession {
 		// 指定模型（显式 model 参数 → 模板 model → 设置面板默认）时，在首回合前
 		// 给子代理会话换模型；全都不给 = 跟随主对话：把发起会话当前的模型也
 		// 显式搬过来（新 runtime 的默认模型未必等于主对话刚选的模型）。
-		const resolvedModel =
-			model ?? (apply?.model?.trim() || null) ?? (this.settingsSvc.current.subagentDefaultModel || null);
-		const followModel = resolvedModel
-			? resolvedModel
-			: spawnerSession.model
-				? `${spawnerSession.model.provider}/${spawnerSession.model.id}`
-				: null;
-		if (followModel) {
-			const slash = followModel.indexOf("/");
-			const m =
-				slash > 0 && slash < followModel.length - 1
-					? this.sharedModelRuntime?.getModel(followModel.slice(0, slash), followModel.slice(slash + 1))
-					: undefined;
-			if (m) {
-				try {
-					// 先恢复该 provider 的项目密钥（setModel 的鉴权检查要用），再换模型。
-					// 按子代理自己的目录恢复（跨目录派发时派发者的密钥不一定适用）。
-					await this.restoreKeyForModel(followModel, resolvedCwd);
-					await conv.session.setModel(m);
-				} catch (err) {
-					// 换模型失败不阻断运行——沿用默认模型继续。
-					this.emit({
-						type: "notice",
-						level: "warning",
-						text: `子代理模型切换失败（将按默认模型运行）：${followModel}（${(err as Error).message}）`,
-						textEn: `Failed to set subagent model, running with default: ${followModel} (${(err as Error).message})`,
-					});
-				}
-			} else {
-				this.emit({
-					type: "notice",
-					level: "warning",
-					text: `子代理模型不存在，将按默认模型运行：${followModel}`,
-					textEn: `Subagent model not found, running with default: ${followModel}`,
-				});
-			}
-		}
-		// 思考强度：模板指定则固定用它，否则跟随派发者当前强度（与「跟随派发者模型」
-		// 同一取数源：spawnerSession）。所以子代理默认与派发者一致，而不是默默回到
-		// SDK 默认档位。放在换模型之后：setModel 会按模型能力重算强度，我们先让它
-		// 算完再覆盖。不传 persist：只影响这个子代理会话，不动全局默认强度；模型不
-		// 支持的档位由 SDK 自动收敛（reasoning:false 的模型只能是 off）。
+		const followModel =
+			model ||
+			apply?.model?.trim() ||
+			this.settingsSvc.current.subagentDefaultModel ||
+			modelKeyOf(spawnerSession) ||
+			undefined;
 		const thinkingLevel = apply?.thinkingLevel?.trim() || spawnerSession.thinkingLevel;
-		if (thinkingLevel) {
-			try {
-				conv.session.setThinkingLevel(thinkingLevel as Parameters<AgentSession["setThinkingLevel"]>[0]);
-			} catch (err) {
-				// 强度不合法/会话未就绪都不阻断运行（沿用当前档位）。
-				this.emit({
-					type: "notice",
-					level: "warning",
-					text: `子代理思考强度设置失败（将按当前档位运行）：${thinkingLevel}（${(err as Error).message}）`,
-					textEn: `Failed to set subagent thinking level, keeping the current one: ${thinkingLevel} (${(err as Error).message})`,
-				});
-			}
-		}
+		// Native subagents have always warned and continued with the SDK default.
+		await this.applyRuntimeSelection(conv.runtime, { model: followModel, thinkingLevel }, (field, err) => {
+			const reason = (err as Error).message;
+			const switching = field === "model";
+			this.emit({
+				type: "notice",
+				level: "warning",
+				text: switching
+					? `子代理模型切换失败（将按默认模型运行）：${followModel}（${reason}）`
+					: `子代理思考强度设置失败（将按当前档位运行）：${thinkingLevel}（${reason}）`,
+				textEn: switching
+					? `Failed to set subagent model, running with default: ${followModel} (${reason})`
+					: `Failed to set subagent thinking level, keeping the current one: ${thinkingLevel} (${reason})`,
+			});
+		});
 		// 触发回合（后台执行；失败转识为通知）。
 		const stopTracking = trackExtra(parentTask, conv.session, "subagent");
 		void conv.session
@@ -3030,8 +3083,49 @@ export class ClientSession {
 		this.flushSnapshot();
 	}
 
+	/** Only a regular, non-member chat can be the parent. Never infer it from the active tab. */
+	private isCollabParent(conv: Conversation): boolean {
+		if (conv.isEphemeral || conv.isSubagent || conv.parentId || conv.collabTaskId) return false;
+		const sid = conv.session.sessionId;
+		return !!sid && !this.collabLinksProvider?.(conv.cwd).some((l) => l.childSessionId === sid);
+	}
+
+	/** A mode change must also affect tools already sent to the model. */
+	private dispatchBlockReason(name: string, ownerId?: string): string | undefined {
+		const native = NATIVE_DISPATCH_TOOLS.has(name);
+		if (!native && !COLLAB_TOOLS.has(name)) return;
+		const conv = ownerId ? this.convs.get(ownerId) : undefined;
+		const mode = this.collabDispatchMode();
+		const lang = this.getLang();
+		if (native) {
+			if (mode === "collaboration" && (!conv || this.isCollabParent(conv))) {
+				return pick(
+					lang,
+					"当前仅允许协作成员派遣。请使用 collab_create 或 collab_dispatch，不可用时告知用户。",
+					"Members only. Use collab_create or collab_dispatch. If unavailable, tell the user.",
+					"collab.dispatch.membersOnly",
+				);
+			}
+		} else if (
+			mode === "native" ||
+			!conv ||
+			!this.isCollabParent(conv) ||
+			!presetAllowsPluginTools(conv.agentPreset) ||
+			this.settingsSvc.current.disabledPluginTools?.includes(name)
+		) {
+			return pick(
+				lang,
+				"此会话未启用该协作工具。",
+				"This collaboration tool is unavailable in this chat.",
+				"collab.dispatch.unavailable",
+			);
+		}
+	}
+
 	private subagentHost: SubagentToolHost = {
 		spawnSubagent: (prompt, type, cwd, templateName, model, parentId, persist) => {
+			const blocked = this.dispatchBlockReason("subagent_spawn", parentId);
+			if (blocked) return Promise.reject(new Error(blocked));
 			// 模板：存在且启用时应用；传了名字但不可用 → 抛错让工具转给 AI。
 			const tpl = templateName ? this.subagentTemplates.get(templateName) : undefined;
 			if (templateName && (!tpl || !tpl.enabled)) {
@@ -3856,8 +3950,10 @@ export class ClientSession {
 									restore = undefined;
 									done?.();
 								});
-								pi.on("tool_call", () => {
+								pi.on("tool_call", (event) => {
 									const cs = host();
+									const blocked = cs.dispatchBlockReason(event.toolName, ownerId);
+									if (blocked) return { block: true, reason: blocked };
 									if (!meter.overBudget(cs.settingsSvc.current.tokenPolicy?.taskLimit)) return;
 									if (!meter.usage.paused) {
 										meter.usage.paused = true;
@@ -3890,8 +3986,11 @@ export class ClientSession {
 											// Restore only our own temporary reduction. Respect live permission and tool changes.
 											restore = () => {
 												if (!matches(pi.getActiveTools(), reduced)) return;
-												const disabled = new Set(effectiveDisabledAgentTools(host().settingsSvc.current));
-												pi.setActiveTools(all.filter((t) => !disabled.has(t)));
+												const currentHost = host();
+												const disabled = new Set(effectiveDisabledAgentTools(currentHost.settingsSvc.current));
+												pi.setActiveTools(
+													all.filter((t) => !disabled.has(t) && !currentHost.dispatchBlockReason(t, ownerId)),
+												);
 											};
 										}
 									}
@@ -4266,7 +4365,9 @@ export class ClientSession {
 
 	/** Wrap a fresh runtime as a new conversation record. */
 	private makeConversation(runtime: AgentSessionRuntime, id: string, terminals: TerminalManager): Conversation {
+		const file = runtime.session.sessionFile;
 		return {
+			pendingHistoryFile: file && !existsSync(file) ? file : undefined,
 			id,
 			title: conversationTitle(runtime.session),
 			isSubagent: false,
@@ -7272,8 +7373,7 @@ export class ClientSession {
 	 *  not only after a turn — so switching back to the project restores the exact
 	 *  {model, key} left behind, even for a fresh conversation with no assistant
 	 *  message yet (the SDK only flushes a model_change to disk once one exists). */
-	private rememberProjectModel(modelId: string): void {
-		const cwd = this.cwd;
+	private rememberProjectModel(modelId: string, cwd: string): void {
 		this.stateStore.saveProjectModel(this.clientId, cwd, modelId);
 		const slash = modelId.indexOf("/");
 		if (slash <= 0) return;
@@ -7566,6 +7666,25 @@ export class ClientSession {
 		}
 	}
 
+	/** Only overlay the native creation tools. Never mutate the user's saved tool switches. */
+	private readonly membersOnly = new WeakSet<AgentSession>();
+	private syncDispatchGating(conv: Conversation, exclusive: boolean): void {
+		const { session } = conv;
+		if (exclusive) {
+			this.membersOnly.add(session);
+			const active = session.getActiveToolNames();
+			const next = active.filter((t) => !NATIVE_DISPATCH_TOOLS.has(t));
+			if (next.length !== active.length) session.setActiveToolsByName(next);
+		} else if (this.membersOnly.delete(session)) {
+			const settings = this.settingsSvc.current;
+			const off = effectiveDisabledAgentTools(settings);
+			const allowed = filterToolsByPreset(NATIVE_DISPATCH_TOOLS, conv.agentPreset ?? settings.defaultAgentPreset);
+			const active = session.getActiveToolNames();
+			const add = allowed.filter((name) => !off.includes(name) && !active.includes(name));
+			if (add.length) session.setActiveToolsByName([...active, ...add]);
+		}
+	}
+
 	private applyToolGating(session: AgentSession, preset?: string): void {
 		const targetPreset =
 			preset ?? this.presetOfSession(session) ?? this.settingsSvc.current.defaultAgentPreset ?? "standard";
@@ -7744,14 +7863,21 @@ export class ClientSession {
 	private syncPluginTools(session: AgentSession, preset?: string): void {
 		let targetPreset = preset;
 		let targetConvId: string | undefined;
+		let allowCollab = false;
 		for (const conv of this.convs.values()) {
 			if (conv.session !== session) continue;
+			const mode = this.collabDispatchMode();
+			allowCollab = mode !== "native" && this.isCollabParent(conv);
+			this.syncDispatchGating(conv, allowCollab && mode === "collaboration");
 			if (conv.subagentBarsPluginTools) return;
 			targetPreset ??= conv.agentPreset;
 			targetConvId = conv.id;
+			break;
 		}
 		try {
-			const defs = this.enabledPluginToolDefs(targetPreset, targetConvId);
+			const defs = this.enabledPluginToolDefs(targetPreset, targetConvId).filter(
+				(d) => allowCollab || !COLLAB_TOOLS.has(d.name),
+			);
 			// 移除口径 = 本会话上次同步集合 ∪ 全量插件工具宇宙（只增不减）：
 			// 创建时工厂直接注册进 _customTools 的工具不在 applied 表里，首轮同步
 			// 或停用插件时靠全集才能删掉；不能把某个会话的结果写回全局集合。
@@ -9045,6 +9171,12 @@ export class ClientSession {
 					// naming best effort
 				}
 				runtime = await makeRuntime(manager);
+				try {
+					await this.applyRuntimeSelection(runtime, pendingMeta);
+				} catch (err) {
+					await runtime.dispose().catch(() => {});
+					throw err;
+				}
 			} else if (!collabResetTaskId && priorMsgCount <= 0) {
 				// Ordinary blank chat whose file was never written: safe to recreate empty
 				// with the SAME id; never use SessionManager.continueRecent.
@@ -9924,7 +10056,12 @@ export class ClientSession {
 				...(() => {
 					try {
 						const f = conv.session.sessionFile;
-						return f ? { sessionFile: f } : {};
+						return f
+							? {
+									sessionFile: f,
+									pendingHistorySince: conv.pendingHistoryFile === f ? (conv.lastRunAt ?? conv.createdAt) : null,
+								}
+							: {};
 					} catch {
 						return {};
 					}
@@ -10383,8 +10520,24 @@ export class ClientSession {
 			}
 			if ((this.sessionMetadataEpoch ?? 0) !== epoch) return;
 			if (!failed) (this.lastEmittedSessions ??= new Map()).set(`${path}\u0001${cwd}`, sessions);
-			if (!project && path === cwd && cwd === this.cwd) this.emit({ type: "sessions", sessions });
+			if (!project && path === cwd && cwd === this.cwd) this.emit({ type: "sessions", path, sessions });
 			if (this.projectSessionsRequested.has(path)) this.emit({ type: "project_sessions", path, sessions });
+			// 历史已接管显示。后续归档或移出最近 200 条时，打开的实例不能补回这行。
+			if (!failed) {
+				let changed = false;
+				for (const conv of this.convs.values()) {
+					const file = conv.pendingHistoryFile;
+					if (
+						file &&
+						normalizeProjectCwd(conv.cwd) === normalizeProjectCwd(path) &&
+						(flags?.archives.has(resolve(file)) || sessions.some((s) => s.path === file))
+					) {
+						conv.pendingHistoryFile = undefined;
+						changed = true;
+					}
+				}
+				if (changed) this.emitConversations();
+			}
 		};
 		if (project) return push(project);
 		await push(cwd);
@@ -11438,6 +11591,19 @@ export class ClientSession {
 		}
 		const meta = sessionId ? (this.collabPendingMemberReader?.(this.cwd, sessionId) ?? null) : null;
 		if (!meta || meta.sessionId !== sessionId) {
+			// The collaboration panel may outlive a background runtime, before
+			// the history list receives its newly written transcript.
+			const cwd = this.cwd;
+			if (
+				this.collabLinksProvider?.(cwd).some(
+					(link) => link.childSessionId === sessionId || link.parentSessionId === sessionId,
+				)
+			) {
+				const infos = await SessionManager.list(cwd, piSessionsRoot()).catch(() => []);
+				if (!this.isLatestNavigation(seq)) return;
+				const stored = infos.find((info) => info.id === sessionId && sameCwd(info.cwd, cwd));
+				if (stored) return this.performSwitchSession(stored.path, opts, seq, sessionId);
+			}
 			this.emit({
 				type: "notice",
 				level: "error",
@@ -11498,6 +11664,7 @@ export class ClientSession {
 			if (openedRuntime.session.sessionId !== sessionId) {
 				throw new Error(`会话 ID 不匹配（期望 ${sessionId}，实际 ${openedRuntime.session.sessionId || "未知"}）`);
 			}
+			await this.applyRuntimeSelection(openedRuntime, meta);
 			t3 = traceId ? performance.now() : 0;
 			if (!this.isLatestNavigation(seq)) {
 				openedTerminals.killAll();
@@ -11530,16 +11697,7 @@ export class ClientSession {
 			}
 			const conv = this.makeConversation(openedRuntime, conversationId, openedTerminals);
 			conv.listed = true;
-			const title = String(meta.title ?? "").trim();
-			if (title) {
-				conv.title = title;
-				try {
-					const sm = conv.session.sessionManager as unknown as { appendSessionInfo?: (n: string) => unknown };
-					sm.appendSessionInfo?.(title);
-				} catch {
-					// naming best effort
-				}
-			}
+			this.nameMember(conv, meta.title);
 			this.applySavedMemberPrefs(conv);
 			conv.promptedSinceActive = false;
 			this.convs.set(conv.id, conv);
@@ -11550,30 +11708,6 @@ export class ClientSession {
 			await this.bindSession();
 			this.cwd = targetCwd;
 			await this.restoreProjectProviderKeysForCwd(targetCwd);
-			await this.restoreProjectModelForCwd(targetCwd);
-			if (meta.model) {
-				const slash = meta.model.indexOf("/");
-				if (slash > 0 && slash < meta.model.length - 1) {
-					const provider = meta.model.slice(0, slash);
-					const id = meta.model.slice(slash + 1);
-					const model = this.runtime.services.modelRuntime.getModel(provider, id);
-					if (model) {
-						try {
-							await this.restoreKeyForModel(meta.model, targetCwd);
-							await conv.session.setModel(model);
-						} catch {
-							// keep project/default model when pending hint unavailable
-						}
-					}
-				}
-			}
-			if (meta.thinkingLevel) {
-				try {
-					conv.session.setThinkingLevel(meta.thinkingLevel as Parameters<AgentSession["setThinkingLevel"]>[0]);
-				} catch {
-					// unsupported thinking level
-				}
-			}
 			conv.lastActiveAt = Date.now();
 			this.notifyLeafChanged(conv);
 			this.webUi.refresh();
@@ -11600,6 +11734,7 @@ export class ClientSession {
 		path: string,
 		opts: { traceId?: string; requestId?: number } | undefined,
 		seq: number,
+		expectedSessionId?: string,
 	): Promise<void> {
 		const requestId = opts?.requestId;
 		const ack = (ok: boolean) =>
@@ -11632,6 +11767,8 @@ export class ClientSession {
 			for (const conv of this.convs.values()) {
 				const sessionFile = conv.session.sessionFile;
 				if (sessionFile && resolve(sessionFile) === targetPath) {
+					if (expectedSessionId && conv.session.sessionId !== expectedSessionId)
+						throw new Error("Collaboration session changed");
 					await this.performSwitchConversation(conv.id, opts, seq);
 					return;
 				}
@@ -11669,6 +11806,8 @@ export class ClientSession {
 			this.repairTranscriptFileBeforeOpen(targetPath);
 			const sessionManager = SessionManager.open(targetPath);
 			const targetCwd = sessionManager.getCwd();
+			if (expectedSessionId && (sessionManager.getSessionId() !== expectedSessionId || !sameCwd(this.cwd, targetCwd)))
+				throw new Error("Collaboration session changed");
 			const conversationId = this.nextConversationId();
 			openedTerminals = this.makeTerminalManager(conversationId, targetCwd);
 			openedRuntime = await createAgentSessionRuntime(
@@ -12552,14 +12691,51 @@ export class ClientSession {
 		}
 	}
 
+	/** Picker changes in a linked member belong to its branch, never to project/global defaults. */
+	private isMemberSelection(conv: Conversation): boolean {
+		const sid = conv.session.sessionId;
+		if (!conv.collabTaskId && !this.collabLinksProvider?.(conv.cwd).some((link) => link.childSessionId === sid)) {
+			return false;
+		}
+		if (this.canEditMemberSelection?.(conv.id, sid, this.leafIdOfConv(conv)) === false) {
+			throw new Error(
+				pick(
+					this.getLang(),
+					"成员在其他窗口有更新，请重新打开后调整",
+					"Reopen the member to load changes from another window.",
+				),
+			);
+		}
+		return true;
+	}
+
+	private saveMemberSelection(conv: Conversation): void {
+		this.notifyLeafChanged(conv);
+		const sid = conv.session.sessionId;
+		const model = modelKeyOf(conv.session);
+		if (model && this.collabPendingMemberReader?.(conv.cwd, sid)) {
+			void this.collabPendingSelectionWriter?.(conv.cwd, sid, model, conv.session.thinkingLevel).catch(() => {
+				this.emit({
+					type: "notice",
+					level: "warning",
+					text: "成员模型设置未保存，重新打开时可能恢复原设置",
+					textEn: "Member settings could not be saved and may revert on reopen.",
+				});
+			});
+		}
+	}
+
 	async cycleModel(): Promise<void> {
 		try {
-			const result = await this.session.cycleModel();
+			const conv = this.conv;
+			const member = this.isMemberSelection(conv);
+			const result = await conv.session.cycleModel();
 			if (result?.model) {
 				const mid = `${result.model.provider}/${result.model.id}`;
-				await this.restoreKeyForModel(mid, this.cwd);
-				// Remember per-project like setModel — cycling is also a model switch.
-				this.rememberProjectModel(mid);
+				await this.restoreKeyForModel(mid, conv.cwd);
+				if (member) this.saveMemberSelection(conv);
+				else this.rememberProjectModel(mid, conv.cwd);
+				this.applyCompactionOverrides();
 			}
 		} catch (err) {
 			this.emit({
@@ -12878,22 +13054,11 @@ export class ClientSession {
 	 *  需要「失败即拒绝」的无头路径（插件/定时任务）用 switchModelOrThrow。 */
 	async setModel(modelId: string): Promise<void> {
 		try {
-			const mr = this.runtime.services.modelRuntime;
-			const slash = modelId.indexOf("/");
-			if (slash <= 0 || slash === modelId.length - 1) {
-				throw new Error(`无效的模型 ID：${modelId}`);
-			}
-			const provider = modelId.slice(0, slash);
-			const id = modelId.slice(slash + 1);
-			const model = mr.getModel(provider, id);
-			if (!model) throw new Error(`模型不存在：${modelId}`);
-			// 先恢复 provider key，再 setModel（否则 checkAuth 鉴权失败）
-			await this.restoreKeyForModel(modelId, this.cwd);
-			await this.session.setModel(model);
-			// Immediately remember the model + the key it uses for the current
-			// project (not only after a turn). This is what makes project switching
-			// restore both the model and the provider key.
-			this.rememberProjectModel(modelId);
+			const conv = this.conv;
+			const member = this.isMemberSelection(conv);
+			await this.setRuntimeModel(conv.runtime, modelId);
+			if (member) this.saveMemberSelection(conv);
+			else this.rememberProjectModel(modelId, conv.cwd);
 			// 换模型后按新模型的窗口重算软上限覆盖（按模型覆盖可能不同，issue #229）。
 			this.applyCompactionOverrides();
 		} catch (err) {
@@ -12996,10 +13161,12 @@ export class ClientSession {
 	/** Set the thinking level for future turns. */
 	setThinking(level: string): void {
 		try {
+			const member = this.isMemberSelection(this.conv);
 			const thinkingLevel = level as Parameters<AgentSession["setThinkingLevel"]>[0];
-			this.session.setThinkingLevel(thinkingLevel, { persist: true });
+			this.session.setThinkingLevel(thinkingLevel, { persist: !member });
 			const cur = this.session.model;
-			if (cur) {
+			if (member) this.saveMemberSelection(this.conv);
+			else if (cur) {
 				this.session.settingsManager.setModelThinkingLevel(cur.provider, cur.id, thinkingLevel);
 			}
 		} catch (err) {
@@ -13015,9 +13182,11 @@ export class ClientSession {
 
 	cycleThinking(): void {
 		try {
-			const nextLevel = this.session.cycleThinkingLevel({ persist: true });
+			const member = this.isMemberSelection(this.conv);
+			const nextLevel = this.session.cycleThinkingLevel({ persist: !member });
 			const cur = this.session.model;
-			if (cur && nextLevel) {
+			if (member) this.saveMemberSelection(this.conv);
+			else if (cur && nextLevel) {
 				this.session.settingsManager.setModelThinkingLevel(cur.provider, cur.id, nextLevel);
 			}
 		} catch (err) {
@@ -13349,6 +13518,34 @@ export class ClientSession {
 		return { ...(model ? { model } : {}), ...(thinkingLevel ? { thinkingLevel } : {}) };
 	}
 
+	/** A delayed collaboration request must never follow the foreground tab. */
+	collabPromptTarget(cwd: string, conversationId: string, sessionId: string): AgentSession | null {
+		const conv = this.convs.get(this.activeId);
+		return conv && conv.id === conversationId && sameCwd(cwd, conv.cwd) && conv.session.sessionId === sessionId
+			? conv.session
+			: null;
+	}
+
+	/** Text-only peek at a running task. Never serialize images, reasoning or tool arguments. */
+	collabProgress(cwd: string, sessionId: string, taskId: string): string {
+		for (const conv of this.convs.values()) {
+			if (conv.collabTaskId !== taskId || !sameCwd(cwd, conv.cwd) || conv.session.sessionId !== sessionId) continue;
+			const { messages, streamingMessage } = conv.session.agent.state;
+			const lines: string[] = [];
+			for (const m of [...messages.slice(-12), streamingMessage].reverse()) {
+				if (!m) continue;
+				if (m.role === "user") break;
+				if (m.role === "toolResult") lines.unshift(m.toolName);
+				if (m.role === "assistant") {
+					const text = extractMessageText(m.content);
+					if (text) lines.unshift(text.slice(-2400));
+				}
+			}
+			return lines.join("\n\n").slice(-4000);
+		}
+		return "";
+	}
+
 	/** All open conversations in THIS client holding the given SDK session id. */
 	collabFindConvs(sessionId: string): Array<{
 		convId: string;
@@ -13485,8 +13682,11 @@ export class ClientSession {
 
 	/** Cancel pending questions/approvals for ONE conversation only (stop path). */
 	cancelPendingInteractionsFor(convId: string): void {
+		if (!this.pendingQuestions.size && !this.pendingApprovals.size) return;
 		let changed = false;
-		for (const [id, p] of [...this.pendingQuestions]) {
+		// 分别在每轮开始时取快照，避免同步通知期间新增的同类请求也被取消。
+		const questions = [...this.pendingQuestions];
+		for (const [id, p] of questions) {
 			const target = p.conversationId ?? this.activeId;
 			if (target !== convId) continue;
 			this.pendingQuestions.delete(id);
@@ -13494,7 +13694,8 @@ export class ClientSession {
 			this.emit({ type: "question_retracted", id });
 			changed = true;
 		}
-		for (const [id, a] of [...this.pendingApprovals]) {
+		const approvals = [...this.pendingApprovals];
+		for (const [id, a] of approvals) {
 			const target = a.conversationId ?? this.activeId;
 			if (target !== convId) continue;
 			this.pendingApprovals.delete(id);
@@ -13588,40 +13789,16 @@ export class ClientSession {
 			this.collabApplyPolicy(existing.convId, opts.policy);
 			return { convId: existing.convId, sessionId };
 		}
-		const conversationId = this.nextConversationId();
-		const terminals = this.makeTerminalManager(conversationId, cwd);
 		const sessionManager = SessionManager.open(path);
 		const openedId = sessionManager.getSessionId();
 		if (openedId !== sessionId) {
-			terminals.killAll();
 			throw new Error(`会话 ID 不匹配（期望 ${sessionId}，实际 ${openedId || "未知"}）`);
 		}
-		if (!sameCwd(sessionManager.getCwd(), cwd)) {
-			terminals.killAll();
-			throw new Error("会话不属于当前项目或身份无法确认");
-		}
-		const runtime = await createAgentSessionRuntime(this.makeRuntimeFactory(terminals, undefined, conversationId), {
-			cwd,
-			agentDir: this.agentDir,
-			sessionManager,
+		if (!sameCwd(sessionManager.getCwd(), cwd)) throw new Error("会话不属于当前项目或身份无法确认");
+		const conv = await this.makeBackgroundConversation(this.nextConversationId(), cwd, sessionManager, {
+			expectedSessionId: sessionId,
 		});
-		if (runtime.session.sessionId !== sessionId) {
-			terminals.killAll();
-			await runtime.dispose().catch(() => {});
-			throw new Error(`会话 ID 不匹配（期望 ${sessionId}，实际 ${runtime.session.sessionId || "未知"}）`);
-		}
-		if (!this.sharedModelRuntime) this.sharedModelRuntime = runtime.services.modelRuntime;
-		const conv = this.makeConversation(runtime, conversationId, terminals);
-		conv.listed = true;
-		this.convs.set(conv.id, conv);
-		conv.unsubscribe = conv.session.subscribe((event) => this.onEvent(conv, event));
-		this.applyRetryOverrides();
-		this.applyCompactionOverrides();
-		try {
-			this.applyToolGating(conv.session, conv.agentPreset);
-		} catch {
-			// gating replay is best-effort here
-		}
+		this.registerMember(conv);
 		this.applySavedMemberPrefs(conv);
 		this.collabApplyPolicy(conv.id, opts.policy);
 		this.notifyLeafChanged(conv);
@@ -13647,86 +13824,42 @@ export class ClientSession {
 			this.collabApplyPolicy(existing.convId, opts.policy);
 			return { convId: existing.convId, sessionId };
 		}
-		const conversationId = this.nextConversationId();
-		const terminals = this.makeTerminalManager(conversationId, cwd);
-		let runtime: AgentSessionRuntime | null = null;
+		const manager = SessionManager.create(cwd, undefined, { id: sessionId });
+		if (meta.sessionFile) (manager as unknown as { sessionFile?: string }).sessionFile = meta.sessionFile;
+		if (manager.getSessionId() !== sessionId) {
+			throw new Error(`会话 ID 不匹配（期望 ${sessionId}，实际 ${manager.getSessionId() || "未知"}）`);
+		}
+		const conv = await this.makeBackgroundConversation(this.nextConversationId(), cwd, manager, {
+			member: meta,
+			expectedSessionId: sessionId,
+		});
+		this.nameMember(conv, meta.title);
+		this.registerMember(conv);
+		this.applySavedMemberPrefs(conv);
+		this.collabApplyPolicy(conv.id, opts.policy);
+		this.notifyLeafChanged(conv);
+		this.invalidateSessionInfos();
+		this.emitConversations();
+		return { convId: conv.id, sessionId, sessionFile: conv.session.sessionFile };
+	}
+
+	private nameMember(conv: Conversation, name?: string): void {
+		const title = name?.trim();
+		if (!title) return;
+		conv.title = title;
 		try {
-			const sessionManager = SessionManager.create(cwd, undefined, { id: sessionId });
-			if (meta.sessionFile) {
-				(sessionManager as unknown as { sessionFile?: string }).sessionFile = meta.sessionFile;
-			}
-			if (sessionManager.getSessionId() !== sessionId) {
-				throw new Error(`会话 ID 不匹配（期望 ${sessionId}，实际 ${sessionManager.getSessionId() || "未知"}）`);
-			}
-			runtime = await createAgentSessionRuntime(this.makeRuntimeFactory(terminals, undefined, conversationId), {
-				cwd,
-				agentDir: this.agentDir,
-				sessionManager,
-			});
-			if (runtime.session.sessionId !== sessionId) {
-				throw new Error(`会话 ID 不匹配（期望 ${sessionId}，实际 ${runtime.session.sessionId || "未知"}）`);
-			}
-			if (!this.sharedModelRuntime) this.sharedModelRuntime = runtime.services.modelRuntime;
-			const conv = this.makeConversation(runtime, conversationId, terminals);
-			conv.listed = true;
-			const title = String(meta.title ?? "").trim();
-			if (title) {
-				try {
-					const sm = conv.session.sessionManager as unknown as { appendSessionInfo?: (n: string) => unknown };
-					sm.appendSessionInfo?.(title);
-					conv.title = title;
-				} catch {
-					conv.title = title;
-				}
-			}
-			if (meta.model) {
-				const slash = meta.model.indexOf("/");
-				if (slash > 0 && slash < meta.model.length - 1) {
-					const provider = meta.model.slice(0, slash);
-					const id = meta.model.slice(slash + 1);
-					const m = this.sharedModelRuntime?.getModel(provider, id);
-					if (m) {
-						try {
-							await this.restoreKeyForModel(meta.model, cwd);
-							await conv.session.setModel(m);
-						} catch {
-							// keep default model when unavailable
-						}
-					}
-				}
-			}
-			if (meta.thinkingLevel) {
-				try {
-					conv.session.setThinkingLevel(meta.thinkingLevel as Parameters<AgentSession["setThinkingLevel"]>[0]);
-				} catch {
-					// unsupported by model
-				}
-			}
-			this.convs.set(conv.id, conv);
-			conv.unsubscribe = conv.session.subscribe((event) => this.onEvent(conv, event));
-			this.applyRetryOverrides();
-			this.applyCompactionOverrides();
-			try {
-				this.applyToolGating(conv.session, conv.agentPreset);
-			} catch {
-				// best effort
-			}
-			this.applySavedMemberPrefs(conv);
-			this.collabApplyPolicy(conv.id, opts.policy);
-			this.notifyLeafChanged(conv);
-			this.invalidateSessionInfos();
-			this.emitConversations();
-			let sessionFile: string | undefined;
-			try {
-				sessionFile = conv.session.sessionFile ?? undefined;
-			} catch {
-				sessionFile = undefined;
-			}
-			return { convId: conv.id, sessionId: conv.session.sessionId, ...(sessionFile ? { sessionFile } : {}) };
-		} catch (err) {
-			terminals.killAll();
-			if (runtime) await runtime.dispose().catch(() => {});
-			throw err;
+			conv.session.sessionManager.appendSessionInfo(title);
+		} catch {
+			// Naming is best effort.
+		}
+	}
+
+	private registerMember(conv: Conversation): void {
+		this.registerBackgroundConversation(conv);
+		try {
+			this.applyToolGating(conv.session, conv.agentPreset);
+		} catch {
+			// The factory has already applied initial tool gating.
 		}
 	}
 
@@ -13749,77 +13882,26 @@ export class ClientSession {
 		thinkingLevel?: string;
 	}> {
 		const conversationId = `conv-${randomUUID().slice(0, 8)}`;
-		const terminals = this.makeTerminalManager(conversationId, cwd);
-		const sessionManager = SessionManager.create(cwd);
-		const runtime = await createAgentSessionRuntime(this.makeRuntimeFactory(terminals, undefined, conversationId), {
-			cwd,
-			agentDir: this.agentDir,
-			sessionManager,
+		const conv = await this.makeBackgroundConversation(conversationId, cwd, SessionManager.create(cwd), {
+			member: opts,
 		});
-		if (!this.sharedModelRuntime) this.sharedModelRuntime = runtime.services.modelRuntime;
-		const conv = this.makeConversation(runtime, conversationId, terminals);
-		conv.listed = true;
-		if (opts.name) {
-			try {
-				const sm = conv.session.sessionManager as unknown as { appendSessionInfo?: (n: string) => unknown };
-				sm.appendSessionInfo?.(opts.name);
-				conv.title = opts.name;
-			} catch {
-				// naming is best-effort
-			}
-		}
-		if (opts.model) {
-			const slash = opts.model.indexOf("/");
-			if (slash > 0 && slash < opts.model.length - 1) {
-				const provider = opts.model.slice(0, slash);
-				const id = opts.model.slice(slash + 1);
-				const m = this.sharedModelRuntime?.getModel(provider, id);
-				if (m) {
-					try {
-						await this.restoreKeyForModel(opts.model, cwd);
-						await conv.session.setModel(m);
-					} catch {
-						// keep default model when the parent's model is unavailable
-					}
-				}
-			}
-		}
-		if (opts.thinkingLevel) {
-			try {
-				conv.session.setThinkingLevel(opts.thinkingLevel as Parameters<AgentSession["setThinkingLevel"]>[0]);
-			} catch {
-				// model may not support the level
-			}
-		}
-		this.convs.set(conv.id, conv);
-		conv.unsubscribe = conv.session.subscribe((event) => this.onEvent(conv, event));
-		this.applyRetryOverrides();
-		this.applyCompactionOverrides();
-		try {
-			this.applyToolGating(conv.session, conv.agentPreset);
-		} catch {
-			// best-effort
-		}
+		this.nameMember(conv, opts.name);
+		this.registerMember(conv);
 		this.collabApplyPolicy(conv.id, opts.policy);
 		this.notifyLeafChanged(conv);
 		this.saveCollabPrefs(conv.id, true);
 		this.invalidateSessionInfos();
 		// Do NOT emit the conversation before the relation exists: the service
 		// commits the link first, then dispatchTask emits it under the parent.
-		let sessionFile: string | undefined;
-		try {
-			sessionFile = conv.session.sessionFile ?? undefined;
-		} catch {
-			sessionFile = undefined;
-		}
+		const sessionFile = conv.session.sessionFile;
 		return {
 			convId: conv.id,
 			sessionId: conv.session.sessionId,
 			conversationId,
 			title: conv.title,
 			...(sessionFile ? { sessionFile } : {}),
-			...(opts.model ? { model: opts.model } : {}),
-			...(opts.thinkingLevel ? { thinkingLevel: opts.thinkingLevel } : {}),
+			model: modelKeyOf(conv.session) ?? undefined,
+			thinkingLevel: conv.session.thinkingLevel,
 		};
 	}
 
@@ -13831,7 +13913,22 @@ export class ClientSession {
 		if (conv.session.isStreaming) throw new Error("成员会话正在运行");
 		if (conv.collabDelivery && !conv.collabDelivery.settled) throw new Error("成员会话正在准备上一轮任务");
 		const sid = conv.session.sessionId;
+		// SDK may silently choose a fallback after a provider/model disappears.
+		// A deliberate new picker selection writes a model_change to this same branch.
+		if (conv.runtime.modelFallbackMessage) {
+			const saved = conv.session.sessionManager.buildSessionContext().model;
+			if (!conv.session.model || (saved && modelKeyOf(conv.session) !== `${saved.provider}/${saved.modelId}`)) {
+				throw new Error(
+					pick(
+						this.getLang(),
+						"成员原模型不可用，请打开成员会话重新选择模型",
+						"Open the member and select an available model before dispatching.",
+					),
+				);
+			}
+		}
 		conv.collabTaskId = taskId;
+		this.syncPluginTools(conv.session, conv.agentPreset);
 		conv.collabTaskStartedAt = Date.now();
 		conv.collabTaskInstruction = text;
 		conv.collabTaskInputMessage = undefined;
@@ -13943,16 +14040,17 @@ export class ClientSession {
 		);
 	}
 
-	async collabSteerTask(convId: string, text: string): Promise<void> {
+	async collabSteerTask(convId: string, text: string, taskId: string): Promise<void> {
 		const conv = this.convs.get(convId);
 		if (!conv) throw new Error("成员会话未打开");
-		if (!conv.session.isStreaming) throw new Error("任务当前没有运行中的回合");
+		if (conv.collabTaskId !== taskId || !conv.session.isStreaming) throw new Error("指定任务当前没有运行中的回合");
 		await conv.session.sendUserMessage(text, { deliverAs: "steer" });
 	}
 
 	async collabAbortTask(convId: string, reason: string, taskId?: string): Promise<void> {
 		const conv = this.convs.get(convId);
 		if (!conv) throw new Error("成员会话未打开");
+		if (taskId && conv.collabTaskId !== taskId) return;
 		const targetTask = taskId ?? conv.collabTaskId;
 		const delivery =
 			conv.collabDelivery && (!targetTask || conv.collabDelivery.taskId === targetTask)
@@ -14816,6 +14914,7 @@ export class AgentService {
 		cs.onRunningChanged = () => this.pokeExternalRunning(clientId);
 		cs.steerConversationElsewhere = (id, text) => this.steerElsewhere(clientId, id, text);
 		cs.schedulerStore = this.schedulerStore;
+		cs.collabDispatchMode = this.collabDispatchMode;
 		cs.onCollabEvent = (ev) => this.forwardCollabEvent(clientId, ev);
 		cs.pendingCollabOpens = (cwd) => this.collabPendingCount(cwd);
 		cs.reserveCollabOpen = (cwd) => this.collabReserveOpen(cwd);
@@ -14829,6 +14928,15 @@ export class AgentService {
 		cs.collabMemberPrefsCorruptReader = (cwd, sessionId) =>
 			this.collaboration?.isMemberPrefsCorrupt(cwd, sessionId) ?? false;
 		cs.collabPendingMemberReader = (cwd, sessionId) => this.collaboration?.pendingMemberFor(cwd, sessionId) ?? null;
+		cs.collabPendingSelectionWriter = async (cwd, sid, model, level) => {
+			await this.collaboration?.updatePendingSelection(cwd, sid, model, level);
+		};
+		cs.canEditMemberSelection = (convId, sid, leaf) => {
+			const writer = this.sessionWrites.get(sid);
+			if (writer && (writer.clientId !== clientId || writer.convId !== convId)) return false;
+			const latest = this.sessionLatestLeaf(sid);
+			return latest === undefined || latest === leaf;
+		};
 		cs.collabMemberPersistedNotifier = (cwd, sessionId) => {
 			void this.collaboration?.noteMemberPersisted(cwd, sessionId);
 		};
@@ -15438,9 +15546,7 @@ export class AgentService {
 			path: string,
 			opts?: CollabOpenMemberOptions,
 		): Promise<{ handleId: string; convId: string }> => {
-			const opened = await cs.collabOpenSession(cwd, sessionId, path, {
-				...(opts?.policy ? { policy: opts.policy } : {}),
-			});
+			const opened = await cs.collabOpenSession(cwd, sessionId, path, { policy: opts?.policy });
 			const handleId = this.registerCollabHandle(sessionId, cwd);
 			this.pinCollabHandle(handleId, cs.clientId, opened.convId);
 			return { handleId, convId: opened.convId };
@@ -15553,9 +15659,7 @@ export class AgentService {
 						this.rememberMemberPrefsFromConv(cs, opened.convId, cwd, sessionId, true);
 						return { conversationId: opened.handleId, sessionId };
 					}
-					const opened = await cs.collabOpenPendingSession(cwd, pending!, {
-						...(opts?.policy ? { policy: opts.policy } : {}),
-					});
+					const opened = await cs.collabOpenPendingSession(cwd, pending!, { policy: opts?.policy });
 					const handleId = this.registerCollabHandle(sessionId, cwd);
 					this.pinCollabHandle(handleId, cs.clientId, opened.convId);
 					this.rememberMemberPrefsFromConv(cs, opened.convId, cwd, sessionId, true);
@@ -15585,8 +15689,8 @@ export class AgentService {
 					const cs = await pickClient(opts.preferClientId);
 					const created = await cs.collabCreateSession(cwd, {
 						...(opts.name ? { name: opts.name } : {}),
-						...(hint?.model ? { model: hint.model } : {}),
-						...(hint?.thinkingLevel ? { thinkingLevel: hint.thinkingLevel } : {}),
+						model: opts.model ?? hint?.model,
+						thinkingLevel: opts.thinkingLevel ?? hint?.thinkingLevel,
 						...(opts.policy ? { policy: opts.policy } : {}),
 					});
 					const handleId = this.registerCollabHandle(created.sessionId, cwd);
@@ -15609,10 +15713,10 @@ export class AgentService {
 				if (!cur) throw new Error("成员会话不可用");
 				await cur.cs.collabDispatchTask(cur.convId, text, taskId);
 			},
-			steerTask: async (handleId, text) => {
+			steerTask: async (handleId, text, taskId) => {
 				const cur = this.resolveCollabConv(handleId);
 				if (!cur) throw new Error("成员会话不可用");
-				await cur.cs.collabSteerTask(cur.convId, text);
+				await cur.cs.collabSteerTask(cur.convId, text, taskId);
 			},
 			abortTask: async (handleId, reason, taskId) => {
 				const cur = this.resolveCollabConv(handleId);
@@ -15656,8 +15760,23 @@ export class AgentService {
 		};
 	}
 
+	collabProgress(cwd: string, sessionId: string, taskId: string): string {
+		for (const cs of this.clients.values()) {
+			const text = cs.collabProgress(cwd, sessionId, taskId);
+			if (text) return text;
+		}
+		return "";
+	}
+
+	private collabDispatchMode: () => CollabDispatchMode = () => "native";
+
 	/** Wire the collaboration service (called once by index.ts after DATA_DIR is known). */
-	initCollaboration(opts: { dataDir: string; isEnabled?: () => Promise<boolean> | boolean }): CollaborationService {
+	initCollaboration(opts: {
+		dataDir: string;
+		isEnabled?: () => Promise<boolean> | boolean;
+		dispatchMode?: () => CollabDispatchMode;
+	}): CollaborationService {
+		if (opts.dispatchMode) this.collabDispatchMode = opts.dispatchMode;
 		const svc = new CollaborationService({
 			dataDir: opts.dataDir,
 			host: this.collabRuntimeHost(),
@@ -15786,6 +15905,7 @@ export class AgentService {
 		// notifyCwd 幂等去重；此后 set_cwd 成功时由 cs.onCwdChanged 继续驱动。
 		cs.onCwdChanged = (abs, roots) => this.onClientCwdChanged?.(abs, roots);
 		this.onClientCwdChanged?.(cs.cwd, cs.workspaceRoots);
+		cs.refreshPluginTools();
 		void cs.resumeInterrupted(this.stateStore.takeInterrupted(clientId));
 		return cs;
 	}

@@ -21,8 +21,8 @@ function makeHost(initialSettings = { enableDispatch: false }) {
 			return () => tools.delete(tool.name);
 		},
 		collaboration: {
-			list: async (binding, toolCallId) => {
-				calls.push({ method: "list", binding, toolCallId });
+			list: async (binding, toolCallId, args) => {
+				calls.push({ method: "list", binding, toolCallId, args });
 				return { ok: true, members: [] };
 			},
 			create: async (binding, toolCallId, args) => {
@@ -74,6 +74,59 @@ const binding = {
 	cwd: "/tmp/project",
 };
 
+test("dispatch mode switches invalidate cached tools and history queries never select a parent", async () => {
+	const made = makeHost({ dispatchMode: "native" });
+	const off = plugin.activate(made.host);
+	assert.equal(made.tools.size, 0);
+	made.setSettings({ dispatchMode: "collaboration" });
+	assert.equal(made.tools.size, 8);
+	const old = made.tools.get("collab_create");
+	const query = made.tools.get("collab_list");
+	await query.execute(
+		"history",
+		{ linkId: "link-2", beforeTaskId: "task-26", parentSessionId: "forged" },
+		undefined,
+		undefined,
+		binding,
+	);
+	assert.deepEqual(made.calls[0].args, { linkId: "link-2", beforeTaskId: "task-26" });
+	made.setSettings({ dispatchMode: "both" });
+	assert.equal(made.tools.size, 8);
+	const next = made.tools.get("collab_create");
+	made.setSettings({ dispatchMode: "native" });
+	assert.equal(made.tools.size, 0);
+	for (const tool of [old, next]) {
+		const r = await tool.execute("stale", { name: "noop", instruction: "stale" }, undefined, undefined, binding);
+		assert.equal(r.details.errorCode, "DISABLED");
+	}
+	assert.equal(made.calls.length, 1);
+	off();
+});
+
+test("new members accept optional model settings without forwarding parent identity or conversation history", async () => {
+	const made = makeHost({ dispatchMode: "collaboration" });
+	const off = plugin.activate(made.host);
+	const create = made.tools.get("collab_create");
+	assert.deepEqual(create.parameters.required, ["name", "instruction"]);
+	assert.match(create.parameters.properties.instruction.description, /cannot see the parent conversation/);
+	assert.match(made.tools.get("collab_dispatch").parameters.properties.instruction.description, /own history only/);
+	const simple = { name: "小助手", instruction: "回复你好" };
+	const specific = { ...simple, model: "mock/worker", thinkingLevel: "high" };
+	await create.execute("simple", simple, undefined, undefined, binding);
+	await create.execute(
+		"custom",
+		{ ...specific, parentSessionId: "spoof", context: "private" },
+		undefined,
+		undefined,
+		binding,
+	);
+	assert.deepEqual(
+		made.calls.map((c) => c.args),
+		[simple, specific],
+	);
+	off();
+});
+
 test("session-collab registers no AI tools by default (dispatch opt-in)", () => {
 	const made = makeHost({ enableDispatch: false });
 	const off = plugin.activate(made.host);
@@ -104,13 +157,14 @@ test("session-collab registers all 8 tools when AI dispatch is enabled and unreg
 	const dispatchTool = made.tools.get("collab_dispatch");
 	await dispatchTool.execute(
 		"tc-2",
-		{ childSessionId: "sess-child", instruction: "do it" },
+		{ childSessionId: "sess-child", linkId: "link-1", instruction: "do it" },
 		undefined,
 		undefined,
 		binding,
 	);
 	assert.equal(made.calls[1].method, "dispatch");
 	assert.equal(made.calls[1].args.childSessionId, "sess-child");
+	assert.equal(made.calls[1].args.linkId, "link-1");
 
 	// Disabling unregisters tools; re-enabling re-registers once (no duplicates).
 	made.setSettings({ enableDispatch: false });

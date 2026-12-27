@@ -851,6 +851,21 @@ export const Message = memo(function Message({
 	const exportForceTools = exportSelected && exportImage.includeTools;
 	const hasAssistantText =
 		message.role === "assistant" && message.content.some((block) => !!asText(block)?.text.trim());
+	// 纯过程消息（只有思考/工具调用）挂载收纳栏后，若同轮后面还有最终正文，不在这条
+	// 内部消息上重复渲染消息操作条 —— 否则「更多」按钮会夹在收纳栏与正文之间。
+	const hasActivityBlock = message.content.some((block) => !!asThinking(block) || !!asToolCall(block));
+	const onlyActivityBlocks = message.content.every(
+		(block) => !!asThinking(block) || !!asToolCall(block) || (!!asText(block) && !asText(block)?.text.trim()),
+	);
+	const hideTurnProcessActions =
+		message.role === "assistant" &&
+		!!turnActivity &&
+		!!turnActivity.finalTextId &&
+		turnActivity.finalTextId !== message.id &&
+		!hasAssistantText &&
+		!message.errorMessage &&
+		hasActivityBlock &&
+		onlyActivityBlocks;
 	const isStageMessage = hasAssistantText && isStageAssistantMessage(message, turnActivity);
 	const isTurnContinuation = message.role === "assistant" && !!turnActivity && turnActivity.headerId !== message.id;
 	const showMessageMeta = message.role !== "assistant" || !turnActivity || !isTurnContinuation;
@@ -1124,7 +1139,7 @@ export const Message = memo(function Message({
 					</>
 				)}
 			</div>
-			{!editing && renderMessageActions()}
+			{!editing && !hideTurnProcessActions && renderMessageActions()}
 		</div>
 	);
 });

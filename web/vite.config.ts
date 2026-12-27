@@ -32,11 +32,8 @@ export default defineConfig({
 		target: "es2022",
 		rollupOptions: {
 			output: {
-				// 手动分包：大体积第三方库拆出主 chunk，利于浏览器缓存——
-				// 业务代码变动时不让用户重新下载 xterm / markdown 渲染器。
-				// Vite 8 底层换成 rolldown：manualChunks 对象形式已移除（只剩函数形式，
-				// 且已标记废弃），改用 advancedChunks.groups（test 用 [\\/] 兼容 Windows 路径）。
-				advancedChunks: {
+				// 第三方库独立分包，业务代码更新时可复用浏览器缓存。路径匹配兼容 Windows。
+				codeSplitting: {
 					groups: [
 						{ name: "react", test: /node_modules[\\/](react|react-dom)[\\/]/ },
 						{

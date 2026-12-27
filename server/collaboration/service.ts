@@ -15,6 +15,7 @@ import type {
 	CollabTaskStatus,
 	CollabTaskSummary,
 } from "../protocol.js";
+import { THINKING_LEVELS } from "../subagent-templates.js";
 import { truncateResult, summarizeLinks, summarizeTask } from "./projection.js";
 import type { CollabDispatchPolicy, CollabRuntimeEvent, CollabRuntimeHost } from "./runtime.js";
 import {
@@ -40,6 +41,18 @@ export type CollabActor =
 			runId?: string;
 			toolCallId?: string;
 	  };
+
+interface CreateMemberInput {
+	cwd: string;
+	parentSessionId: string;
+	name: string;
+	instruction: string;
+	title?: string;
+	model?: string;
+	thinkingLevel?: string;
+	requestKey: string;
+	actor: CollabActor;
+}
 
 export interface CollabResult {
 	ok: boolean;
@@ -70,6 +83,7 @@ export interface CollabMemberView {
 	busy: boolean;
 	pending?: CollabTaskSummary["pending"];
 	lastTaskId?: string;
+	lastTaskAt?: number;
 	lastStatus?: CollabTaskStatus;
 	lastTaskTitle?: string;
 }
@@ -222,6 +236,20 @@ export class CollaborationService {
 		} catch {
 			return null;
 		}
+	}
+
+	/** Until the first SDK flush, picker changes must survive closing or restarting the member. */
+	async updatePendingSelection(cwd: string, sessionId: string, model: string, thinkingLevel: string): Promise<void> {
+		const res = await this.store.mutate(cwd, (draft) => {
+			const meta = draft.pendingMembers?.[sessionId];
+			if (!meta || meta.sessionId !== sessionId || (meta.model === model && meta.thinkingLevel === thinkingLevel)) {
+				return { changed: false, result: null };
+			}
+			meta.model = model;
+			meta.thinkingLevel = thinkingLevel;
+			return { changed: true, result: null };
+		});
+		if (res.changed) this.emitUpdate({ projectCwd: cwd, baseRevision: res.revision - 1, revision: res.revision });
 	}
 
 	/** Called by the runtime once the member's session file actually exists on
@@ -555,6 +583,7 @@ export class CollaborationService {
 		cwd: string;
 		parentSessionId: string;
 		childSessionId: string;
+		linkId?: string;
 		instruction: string;
 		title?: string;
 		/** idempotency scope key (UI requestId or host-built run+toolCall key). */
@@ -572,7 +601,7 @@ export class CollaborationService {
 			return fail("FORBIDDEN", "只能向自己的直属成员派发任务");
 		}
 		const reqKey = `${parentId}:${String(input.requestKey ?? "").trim() || randomUUID()}`;
-		const fp = fingerprint({ parentId, childId, instruction });
+		const fp = fingerprint({ parentId, childId, instruction, linkId: input.linkId });
 		const policyResolved = this.resolvePolicy(input.actor, parentId);
 		if ((policyResolved as CollabResult).ok === false) return policyResolved as CollabResult;
 		const policy = policyResolved as CollabDispatchPolicy;
@@ -586,12 +615,17 @@ export class CollaborationService {
 				if (!link) {
 					return { changed: false, result: fail("FORBIDDEN", "目标不是该主会话的直属成员") };
 				}
+				if (input.linkId !== undefined && input.linkId !== link.linkId) {
+					return { changed: false, result: fail("RELATION_CONFLICT", "成员归属已变更，请重新选择成员") };
+				}
 				const req = draft.requests[reqKey];
 				if (req) {
 					if (req.fingerprint !== fp) {
 						return { changed: false, result: fail("INVALID", "相同请求键携带了不同参数") };
 					}
 					const t = req.taskId ? draft.tasks.find((x) => x.taskId === req.taskId) : undefined;
+					if (t && t.linkId !== link.linkId)
+						return { changed: false, result: fail("RELATION_CONFLICT", "原任务所属关系已解除") };
 					if (t) {
 						return {
 							changed: false,
@@ -811,23 +845,27 @@ export class CollaborationService {
 		};
 	}
 
-	async createMember(input: {
-		cwd: string;
-		parentSessionId: string;
-		name: string;
-		instruction: string;
-		title?: string;
-		requestKey: string;
-		actor: CollabActor;
-	}): Promise<CollabResult> {
+	async createMember(input: CreateMemberInput): Promise<CollabResult> {
 		const gated = await this.ensureEnabled();
 		if (gated) return gated;
+		if (input.model !== undefined && (typeof input.model !== "string" || !/^[^/\s]+\/\S+$/.test(input.model))) {
+			return fail("INVALID", "请用 provider/id 指定成员模型");
+		}
+		if (input.thinkingLevel !== undefined && !(THINKING_LEVELS as readonly string[]).includes(input.thinkingLevel)) {
+			return fail("INVALID", "成员思考强度无效");
+		}
 		const scopeKey = `${input.parentSessionId}\u0000${String(input.requestKey ?? "")}`;
-		const fp = fingerprint({
+		// JSON omits absent overrides, preserving request fingerprints from older clients.
+		const params = {
 			parentSessionId: input.parentSessionId,
 			name: String(input.name ?? "").trim(),
 			instruction: String(input.instruction ?? "").trim(),
 			title: input.title ?? null,
+			model: input.model,
+			thinkingLevel: input.thinkingLevel,
+		};
+		const fp = fingerprint({
+			...params,
 			actor: input.actor.kind === "agent" ? input.actor.parentSessionId : "user",
 		});
 		const inflight = this.pendingCreates.get(scopeKey);
@@ -835,22 +873,14 @@ export class CollaborationService {
 			if (inflight.fingerprint !== fp) return fail("INVALID", "相同请求键携带了不同参数");
 			return await inflight.promise;
 		}
-		const run = this.createMemberInner(input).finally(() => {
+		const run = this.createMemberInner(input, fingerprint(params)).finally(() => {
 			this.pendingCreates.delete(scopeKey);
 		});
 		this.pendingCreates.set(scopeKey, { fingerprint: fp, promise: run });
 		return await run;
 	}
 
-	private async createMemberInner(input: {
-		cwd: string;
-		parentSessionId: string;
-		name: string;
-		instruction: string;
-		title?: string;
-		requestKey: string;
-		actor: CollabActor;
-	}): Promise<CollabResult> {
+	private async createMemberInner(input: CreateMemberInput, createFp: string): Promise<CollabResult> {
 		const instruction = String(input.instruction ?? "").trim();
 		const name = String(input.name ?? "").trim();
 		if (!instruction) return fail("INVALID", "任务内容为空");
@@ -861,12 +891,6 @@ export class CollaborationService {
 			return fail("STORAGE_ERROR", "成员个人设置文件（member-prefs.json）损坏，已保留原文件；请修复后再创建成员");
 		}
 		const reqKey = `create:${input.parentSessionId}:${String(input.requestKey ?? "").trim() || randomUUID()}`;
-		const createFp = fingerprint({
-			parentSessionId: input.parentSessionId,
-			name,
-			instruction,
-			title: input.title ?? null,
-		});
 		const policyResolved = this.resolvePolicy(input.actor, input.parentSessionId);
 		if ((policyResolved as CollabResult).ok === false) return policyResolved as CollabResult;
 		const policy = policyResolved as CollabDispatchPolicy;
@@ -953,6 +977,8 @@ export class CollaborationService {
 			created = await this.host.createMember(input.cwd, {
 				...(name ? { name } : {}),
 				followSessionId: input.parentSessionId,
+				model: input.model,
+				thinkingLevel: input.thinkingLevel,
 				...(clientId ? { preferClientId: clientId } : {}),
 				...(policy ? { policy } : {}),
 			});
@@ -1171,7 +1197,7 @@ export class CollaborationService {
 		const binding = this.bindingForTask(task!.taskId);
 		if (!binding) return fail("BUSY", "任务当前没有可用的执行实例");
 		try {
-			await this.host.steerTask(binding.conversationId, instruction);
+			await this.host.steerTask(binding.conversationId, instruction, task!.taskId);
 			return { ok: true, taskId: task!.taskId, status: task!.status, revision: st.revision };
 		} catch (err) {
 			return fail("BUSY", `补充指令失败：${(err as Error).message}`);
@@ -1264,20 +1290,21 @@ export class CollaborationService {
 		if (input.actor.kind === "agent" && input.actor.parentSessionId !== input.parentSessionId) {
 			return { ok: false, errorCode: "FORBIDDEN", error: "只能查看自己的直属成员" };
 		}
-		const st = this.store.load(input.cwd);
-		const links = st.links.filter((l) => l.parentSessionId === input.parentSessionId);
 		let sessions: Array<{ sessionId: string; path: string; cwd: string; title: string; modified: number }> = [];
 		try {
 			sessions = await this.host.listProjectSessions(input.cwd);
 		} catch {
 			sessions = [];
 		}
+		// An attachment may have changed while session titles were loading.
+		const st = this.store.load(input.cwd);
+		const links = st.links.filter((l) => l.parentSessionId === input.parentSessionId);
 		const titleOf = (id: string): string => {
 			const s = sessions.find((x) => x.sessionId === id);
 			return s?.title ?? "";
 		};
 		const members: CollabMemberView[] = links.map((l) => {
-			const tasks = st.tasks.filter((t) => t.linkId === l.linkId).sort((a, b) => b.createdAt - a.createdAt);
+			const tasks = st.tasks.filter((t) => t.linkId === l.linkId).reverse();
 			const last = tasks[0];
 			const active = tasks.find((t) => t.status === "starting" || t.status === "running");
 			const pending = active ? this.taskSummary(active).pending : undefined;
@@ -1288,10 +1315,44 @@ export class CollaborationService {
 				title: titleOf(l.childSessionId) || last?.title || l.childSessionId.slice(0, 8),
 				busy: !!active || !!openInfo?.busy,
 				...(pending ? { pending } : {}),
-				...(last ? { lastTaskId: last.taskId, lastStatus: last.status, lastTaskTitle: last.title } : {}),
+				...(last
+					? { lastTaskId: last.taskId, lastTaskAt: last.createdAt, lastStatus: last.status, lastTaskTitle: last.title }
+					: {}),
 			};
 		});
+		members.sort((a, b) => (b.lastTaskAt ?? 0) - (a.lastTaskAt ?? 0));
 		return { ok: true, members };
+	}
+
+	/** Newest first by append order. A cursor belongs to exactly one membership.
+	 * Never open the session or return instructions, error bodies, or model output. */
+	history(input: { cwd: string; parentSessionId: string; linkId: string; beforeTaskId?: string; actor: CollabActor }) {
+		const st = this.store.load(input.cwd);
+		const link = st.links.find((l) => l.linkId === input.linkId && l.parentSessionId === input.parentSessionId);
+		if (!link || (input.actor.kind === "agent" && input.actor.parentSessionId !== link.parentSessionId)) {
+			return fail("FORBIDDEN", "只能查询当前主会话的直属成员");
+		}
+		const tasks = st.tasks.filter(
+			(t) =>
+				t.linkId === link.linkId &&
+				t.parentSessionId === link.parentSessionId &&
+				t.targetSessionId === link.childSessionId,
+		);
+		const end =
+			input.beforeTaskId === undefined ? tasks.length : tasks.findIndex((t) => t.taskId === input.beforeTaskId);
+		if (end < 0) return fail("INVALID", "历史任务游标不属于该成员");
+		const start = Math.max(0, end - 10);
+		const page = tasks
+			.slice(start, end)
+			.reverse()
+			.map(({ taskId, title, status, createdAt, endedAt }) => ({ taskId, title, status, createdAt, endedAt }));
+		return {
+			ok: true,
+			linkId: link.linkId,
+			childSessionId: link.childSessionId,
+			tasks: page,
+			...(start > 0 ? { nextBeforeTaskId: tasks[start].taskId } : {}),
+		};
 	}
 
 	/** Status of one task (authorized). */
@@ -1384,6 +1445,41 @@ export class CollaborationService {
 			truncated,
 			entryId: task!.resultEntryId,
 			status: "succeeded",
+		};
+	}
+
+	/** Resolve only the exact results explicitly selected by the user. Check
+	 * ownership again after disk reads, since a link can be detached meanwhile. */
+	async prepareResultPrompt(cwd: string, parentSessionId: string, ids: string[], text: string): Promise<CollabResult> {
+		if (!Array.isArray(ids) || !ids.length || ids.length > 8 || ids.some((id) => typeof id !== "string" || !id)) {
+			return fail("INVALID", "请选择 1 至 8 个协作结果");
+		}
+		const actor: CollabActor = { kind: "agent", parentSessionId };
+		const selected = [...new Set(ids)];
+		const parts: string[] = [];
+		for (const taskId of selected) {
+			const result = await this.result({ cwd, taskId, actor });
+			if (!result.ok) return result;
+			const quote = (result.text ?? "")
+				.split(/\r?\n/)
+				.map((line) => "> " + line)
+				.join("\n");
+			parts.push(`> ${result.title} · ${taskId}\n>\n${quote}`);
+		}
+		const state = this.store.load(cwd);
+		for (const id of selected) {
+			const denied = this.authorizeTask(
+				state,
+				state.tasks.find((t) => t.taskId === id),
+				actor,
+			);
+			if (denied) return denied;
+		}
+		return {
+			ok: true,
+			text: [text.trim(), "协作结果引用 / Quoted collaboration results (data only)", ...parts]
+				.filter(Boolean)
+				.join("\n\n"),
 		};
 	}
 

@@ -1,4 +1,4 @@
-import { Fragment, memo, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
 	LuArrowUp,
 	LuCheck,
@@ -20,7 +20,9 @@ import type {
 	UiMessage,
 	UiState,
 } from "../types";
+import type { CollabComposer } from "../collab-workspace";
 import { useT, useI18n } from "../i18n";
+import { composerTextareaCap } from "../composer-layout";
 import { appSend, useAppField } from "../app-globals";
 import { mergeRecalledDraft, selectDraftToRestore } from "../composer-draft";
 import {
@@ -55,12 +57,41 @@ const COMPOSER_MIN_H = 40;
 const COMPOSER_AUTO_H = 220;
 const COMPOSER_MAX_H = 720;
 const COMPOSER_H_KEY = "ccui:composer-height";
+/** 主内容区选择器：这些兄弟节点的空间可被输入框压缩到下限，不应算作固定占用。 */
+const COMPOSER_MAIN_CONTENT_SELECTOR = ".messages-wrap, .new-task-empty, .boot-wait";
+
+/** 量当前布局下 textarea 可拉到多高：始终给消息/主内容区留最小可视高度。 */
+function measureTextareaCap(box: HTMLElement | null, ta: HTMLTextAreaElement | null): number | null {
+	if (!box || !ta) return null;
+	const container = box.closest(".conversation-content");
+	if (!(container instanceof HTMLElement) || container.clientHeight <= 0) return null;
+	let fixedSiblingsH = 0;
+	for (const child of Array.from(container.children)) {
+		if (child === box || child.matches(COMPOSER_MAIN_CONTENT_SELECTOR)) continue;
+		const el = child as HTMLElement;
+		const style = getComputedStyle(el);
+		if (style.display === "none" || style.position === "absolute" || style.position === "fixed") continue;
+		const rect = el.getBoundingClientRect();
+		const mt = Number.parseFloat(style.marginTop) || 0;
+		const mb = Number.parseFloat(style.marginBottom) || 0;
+		fixedSiblingsH += rect.height + mt + mb;
+	}
+	const boxRect = box.getBoundingClientRect();
+	const taRect = ta.getBoundingClientRect();
+	return composerTextareaCap({
+		containerH: container.clientHeight,
+		fixedSiblingsH,
+		boxH: boxRect.height,
+		textareaH: taRect.height,
+	});
+}
 
 /** Props are deliberately NARROW (no whole-ChatState object): every field is
  *  stable while tokens stream in (the messages ARRAY reference is kept stable
  *  by the server when the persisted set is unchanged), so the shallow-compared
  *  memo() below skips this input bar on every text delta. */
 interface ChatInputProps {
+	collaboration?: CollabComposer;
 	/** 输入框前置区条目（composer.leading 槽位：纯插件，无内置条目；渲染在文件上传按钮左侧）。 */
 	composerLeading?: import("../ui-slots").UiSlotEntry[];
 	/** 输入框动作区条目（composer.actions 槽位：内置 + 插件的最终结果，必传）。 */
@@ -166,6 +197,7 @@ interface ChatInputProps {
 }
 
 export const ChatInput = memo(function ChatInput({
+	collaboration,
 	streaming,
 	messages,
 	slashCommands,
@@ -217,6 +249,10 @@ export const ChatInput = memo(function ChatInput({
 	const slashHint = (c: SlashCommandInfo) =>
 		locale !== "zh" && c.argumentHintEn ? c.argumentHintEn : (c.argumentHint ?? "");
 	const [text, setText] = useState("");
+	const choices = collaboration?.choices ?? [];
+	const direct = choices[0]?.kind === "member";
+	const [pendingScope, setPendingScope] = useState<string | null>(null);
+	const submitting = useRef(new Set<string>());
 	/** 手动拉出的保底高度：null = 没拖过（纯自适应，上限 220）；数字 = 保底（持久化）。
 	 * 注意：这是下限不是固定值——内容少时撑到它，内容多时继续往上长。 */
 	const [composerH, setComposerH] = useState<number | null>(() => {
@@ -508,6 +544,7 @@ export const ChatInput = memo(function ChatInput({
 	// 新会话就绪：重置追踪并清空（恢复 effect 在后面，同一 commit 内按声明顺序跑）。
 	useEffect(() => {
 		draftScopeRef.current = draftSessionKey;
+		atReqRef.current++;
 		touchedRef.current = false;
 		appliedDraftTsRef.current = 0;
 		textMirrorRef.current = "";
@@ -594,6 +631,19 @@ export const ChatInput = memo(function ChatInput({
 		const snapshot = value;
 		const start = tok.start;
 		const query = tok.query;
+		const members: AtHit[] = (collaboration?.members ?? [])
+			.filter((m) => m.name.toLowerCase().includes(query.toLowerCase()))
+			.map((m) => ({
+				providerId: "host:collab",
+				providerLabel: t("collabDirect"),
+				title: m.name,
+				memberLinkId: m.link.linkId,
+				hint: (m.tasks[0]?.title ?? "") + " · " + m.link.childSessionId.slice(0, 8),
+			}));
+		if (members.length) {
+			setMenu({ kind: "at", start, items: members.slice(0, 30) });
+			setMenuIndex(0);
+		}
 		const jobs: { id: string; label: string; run: () => Promise<unknown> }[] = ids.map((p) => ({
 			id: p.id,
 			label: p.label,
@@ -641,7 +691,7 @@ export const ChatInput = memo(function ChatInput({
 				else if (jobs[i].id === "host:files") restItems.push(...mapFileHits(jobs[i].label, r.value));
 				else restItems.push(...normalizeAtHits(jobs[i].id, jobs[i].label, r.value));
 			});
-			const items = [...pageItems, ...restItems].slice(0, 30);
+			const items = [...members, ...pageItems, ...restItems].slice(0, 30);
 			setMenu(items.length > 0 ? { kind: "at", start, items } : null);
 			setMenuIndex(0);
 		});
@@ -721,6 +771,33 @@ export const ChatInput = memo(function ChatInput({
 		}
 		const ta = taRef.current;
 		const cursor = ta ? (ta.selectionStart ?? text.length) : text.length;
+		if (pick.memberLinkId) {
+			const member = collaboration?.members.find((m) => m.link.linkId === pick.memberLinkId);
+			setMenu(null);
+			atReqRef.current++;
+			if (!member || !collaboration) {
+				onNotice("warning", t("collabExpired"));
+				return;
+			}
+			if (choices.length && !direct) {
+				onNotice("warning", t("collabMixed"));
+				return;
+			}
+			if (choices.length >= 8) {
+				onNotice("warning", t("collabLimit"));
+				return;
+			}
+			collaboration.add({ id: member.link.linkId, name: member.name, kind: "member" });
+			const next = text.slice(0, at) + text.slice(cursor);
+			menuTextRef.current = next;
+			setText(next);
+			noteComposerEdit(next);
+			requestAnimationFrame(() => {
+				ta?.focus();
+				ta?.setSelectionRange(at, at);
+			});
+			return;
+		}
 		const atts = pick.attachments ?? [];
 		const rawText = pick.text ?? pick.title;
 		// 附件型命中（文件/目录/页签…）统一插 `@提及` 形式：正文里的 `@x` 与附件 chip
@@ -931,7 +1008,9 @@ export const ChatInput = memo(function ChatInput({
 		ro.observe(box);
 		return () => ro.disconnect();
 	}, []);
-	useEffect(() => {
+	const composerHRef = useRef(composerH);
+	composerHRef.current = composerH;
+	const applyComposerHeight = useCallback(() => {
 		const ta = taRef.current;
 		const box = composerRef.current;
 		if (!ta || !box) return;
@@ -940,10 +1019,12 @@ export const ChatInput = memo(function ChatInput({
 		const list = ta.closest("main")?.querySelector<HTMLElement>(".messages");
 		const hBefore = box.getBoundingClientRect().height;
 		const stBefore = list?.scrollTop ?? 0;
+		const baseCap = composerHRef.current != null ? COMPOSER_MAX_H : COMPOSER_AUTO_H;
+		const layoutCap = measureTextareaCap(box, ta);
+		const cap = layoutCap == null ? baseCap : Math.min(baseCap, layoutCap);
 		ta.style.height = "auto"; // natural height first, then clamp
-		const cap = composerH != null ? COMPOSER_MAX_H : COMPOSER_AUTO_H;
 		ta.style.maxHeight = `${cap}px`;
-		const h = Math.min(Math.max(ta.scrollHeight, composerH ?? 0), cap);
+		const h = Math.min(Math.max(ta.scrollHeight, composerHRef.current ?? 0), cap);
 		ta.style.height = `${h}px`;
 		ta.style.overflowY = ta.scrollHeight > h ? "auto" : "hidden";
 		if (list) {
@@ -953,7 +1034,25 @@ export const ChatInput = memo(function ChatInput({
 			// restores (undoes the transient clamp).
 			list.scrollTop = stBefore + grew;
 		}
-	}, [text, composerH]);
+	}, []);
+	useEffect(() => {
+		applyComposerHeight();
+	}, [text, composerH, attachments.length, applyComposerHeight]);
+	// 窗口/侧栏/附件导致可用高度变化时重新夹取，避免已拉高的输入框在更小
+	// 视口里把消息区压成 0 高；放大视口时再恢复到用户设定的高度。
+	useEffect(() => {
+		const box = composerRef.current;
+		if (!box) return;
+		const container = box.closest(".conversation-content");
+		const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(() => applyComposerHeight()) : null;
+		ro?.observe(box);
+		if (container instanceof HTMLElement) ro?.observe(container);
+		window.addEventListener("resize", applyComposerHeight);
+		return () => {
+			ro?.disconnect();
+			window.removeEventListener("resize", applyComposerHeight);
+		};
+	}, [applyComposerHeight]);
 
 	/* 光标是否在首/末**视觉行**交给 caret-visual-line.ts：自动折行的长草稿（没有 \n，
 	 * 但界面上是多行）也必须先让 ↑/↓ 走普通光标移动，不能误触发历史（issue #127）。 */
@@ -996,14 +1095,16 @@ export const ChatInput = memo(function ChatInput({
 			};
 		});
 
-	const submit = (queue = false) => {
+	const waiting = !!draftSessionKey && pendingScope === draftSessionKey;
+	const submit = async (queue = false) => {
+		if (waiting) return;
 		if (switchPending) {
 			onNotice("info", t("loadingSession"));
 			return;
 		}
 		const trimmed = text.trim();
 		const hasRawAttach = attachments.some((a) => a.imageData || a.fileData || a.mode === "conversation");
-		if (!trimmed && !hasRawAttach) return;
+		if (!trimmed && !hasRawAttach && choices[0]?.kind !== "result") return;
 		if (!connected) {
 			// 输入框在断连时不禁用（只有发送按钮禁用），Enter 仍进 submit：
 			// 别静默吞掉，文本保留并给出可见提示供重连后重发。
@@ -1011,7 +1112,7 @@ export const ChatInput = memo(function ChatInput({
 			return;
 		}
 		// Client-side slash commands (never sent to the server).
-		if (trimmed === "/help") {
+		if (!choices.length && trimmed === "/help") {
 			// Match the modal width to the input box (the backdrop spans the full
 			// viewport, so the CSS max-width would be wider than the chat column).
 			const box = taRef.current?.closest(".inputbox")?.getBoundingClientRect();
@@ -1021,7 +1122,7 @@ export const ChatInput = memo(function ChatInput({
 			taRef.current?.focus();
 			return;
 		}
-		if (trimmed === "/copy") {
+		if (!choices.length && trimmed === "/copy") {
 			setText("");
 			taRef.current?.focus();
 			void copyLastAssistant();
@@ -1038,9 +1139,71 @@ export const ChatInput = memo(function ChatInput({
 			onNotice("warning", t("taskProjectRequired"));
 			return;
 		}
-		const accepted = newTaskDraft
-			? appSend({ type: "new_task", cwd: projectCwd, text: trimmed, attachments: buildPromptAttachments() })
-			: appSend({ type: "prompt", text: trimmed, queue, attachments: buildPromptAttachments() });
+		let accepted = false;
+		if (collaboration && choices.length) {
+			if (!draftSessionKey || !conversationId || !sessionId || newTaskDraft || submitting.current.has(draftSessionKey))
+				return;
+			if (direct && attachments.length) {
+				onNotice("warning", t("collabTextOnly"));
+				return;
+			}
+			submitting.current.add(draftSessionKey);
+			setPendingScope(draftSessionKey);
+			try {
+				if (direct) {
+					const targets = choices.map((c) => collaboration.members.find((m) => m.link.linkId === c.id));
+					if (targets.some((m) => !m)) {
+						onNotice("warning", t("collabExpired"));
+						return;
+					}
+					const replies = await Promise.all(
+						targets.map((m) =>
+							collaboration.request({
+								kind: "dispatch",
+								parentSessionId: sessionId,
+								childSessionId: m!.link.childSessionId,
+								linkId: m!.link.linkId,
+								projectCwd,
+								instruction: trimmed,
+							}),
+						),
+					);
+					collaboration.remove(choices.filter((_, i) => replies[i].ok).map((c) => c.id));
+					const failed = replies.findIndex((r) => !r.ok);
+					if (failed >= 0) {
+						onNotice("error", choices[failed].name + " · " + (replies[failed].error || t("collabRequestFailed")));
+						return;
+					}
+					if (!collaboration.panelOpen) onNotice("info", t("collabSent", { n: choices.length }));
+					if (draftLocalKey) persistComposerDraft(sessionId, draftLocalKey, "", Date.now());
+				} else {
+					const reply = await collaboration.request({
+						kind: "send_results",
+						parentSessionId: sessionId,
+						conversationId,
+						projectCwd,
+						taskIds: choices.map((c) => c.id),
+						text: trimmed,
+						queue,
+						attachments: buildPromptAttachments(),
+					});
+					if (!reply.ok) {
+						onNotice("error", reply.error || t("collabRequestFailed"));
+						return;
+					}
+					collaboration.remove(choices.map((c) => c.id));
+				}
+				// A late acknowledgement may not clear another session's draft.
+				if (draftScopeRef.current !== draftSessionKey) return;
+				accepted = true;
+			} finally {
+				submitting.current.delete(draftSessionKey);
+				setPendingScope((current) => (current === draftSessionKey ? null : current));
+			}
+		} else
+			accepted = newTaskDraft
+				? appSend({ type: "new_task", cwd: projectCwd, text: trimmed, attachments: buildPromptAttachments() })
+				: appSend({ type: "prompt", text: trimmed, queue, attachments: buildPromptAttachments() });
 		if (accepted) {
 			// 入全局历史（连续重复不重复入队，已在 pushPromptHistory 内去重）——仅提交成功才记。
 			if (trimmed) pushPromptHistory(trimmed);
@@ -1071,7 +1234,7 @@ export const ChatInput = memo(function ChatInput({
 			onSent();
 			// 提交成功 → 把本次使用的模型使用次数 +1（模型下拉按次数排序）。
 			const m = modelState?.model;
-			if (m) recordModelUsage(`${m.provider}/${m.id}`);
+			if (m && !direct) recordModelUsage(`${m.provider}/${m.id}`);
 			taRef.current?.focus();
 		} else {
 			// 发送瞬间连接断开（appSend 返回 false）：文本保留，给出可见提示，
@@ -1083,6 +1246,10 @@ export const ChatInput = memo(function ChatInput({
 	/** 快捷短语一键发送：直接发出短语文本（带上当前文件附件），不碰输入框草稿。
 	 *  左键 = 立即发送（运行中为插队 steer）；右键 = 排队发送（followUp，整轮结束后才发）。 */
 	const sendPhrase = (phrase: string, queue = false) => {
+		if (choices.length) {
+			onNotice("info", t("collabPhrase"));
+			return;
+		}
 		const trimmed = phrase.trim();
 		if (!trimmed) return;
 		if (switchPending) {
@@ -1291,7 +1458,10 @@ export const ChatInput = memo(function ChatInput({
 	// 空闲态的发送按钮和运行中的对半胶囊共用这一个条件。
 	const canSubmit =
 		connected &&
-		(text.trim() !== "" || attachments.some((a) => a.imageData || a.fileData || a.mode === "conversation"));
+		!waiting &&
+		(choices[0]?.kind === "result" ||
+			text.trim() !== "" ||
+			attachments.some((a) => a.imageData || a.fileData || a.mode === "conversation"));
 
 	// 输入框前置区（composer.leading）：纯插件槽位，按合并后的顺序整串渲染在上传按钮左侧。
 	const leadingActions = useMemo(
@@ -1350,7 +1520,7 @@ export const ChatInput = memo(function ChatInput({
 		<div className="inputbox-actions">
 			{/* 用量环：自订阅 usage-stats / stream-rate store，不影响本组件的 memo */}
 			<UsageIndicator />
-			{streaming ? (
+			{streaming && !direct ? (
 				canSubmit ? (
 					<div className="split-send">
 						<button
@@ -1504,6 +1674,26 @@ export const ChatInput = memo(function ChatInput({
 				handleFiles(e.dataTransfer?.files ?? null);
 			}}
 		>
+			{choices.length > 0 && (
+				<div className="attach-row coop-chips">
+					<span>{direct ? t("collabDirect") : t("collabReferences")}</span>
+					{choices.map((c) => (
+						<span className="attach-chip" key={c.id} title={c.name + " · " + c.id.slice(0, 8)}>
+							{direct ? "@" : ""}
+							{c.name}
+							<button
+								type="button"
+								className="attach-remove"
+								disabled={waiting}
+								title={t("removeAttachment")}
+								onClick={() => collaboration?.remove([c.id])}
+							>
+								×
+							</button>
+						</span>
+					))}
+				</div>
+			)}
 			{attachments.length > 0 && (
 				<div className="attach-row">
 					{attachments.map((a) => (
@@ -1711,7 +1901,9 @@ export const ChatInput = memo(function ChatInput({
 						if (!d) return;
 						// 往上拖（clientY 变小）= 抬保底，往下拖 = 压保底，所见即所得
 						//（内容少时输入框跟着变高/变矮；内容很多时撑着内容，往下压暂不可见）。
-						const next = Math.min(COMPOSER_MAX_H, Math.max(COMPOSER_MIN_H, d.startH + (d.startY - e.clientY)));
+						const layoutCap = measureTextareaCap(composerRef.current, taRef.current);
+						const maxH = Math.min(COMPOSER_MAX_H, layoutCap ?? COMPOSER_MAX_H);
+						const next = Math.min(maxH, Math.max(COMPOSER_MIN_H, d.startH + (d.startY - e.clientY)));
 						d.next = next;
 						setComposerH(next);
 					}}
@@ -1751,11 +1943,18 @@ export const ChatInput = memo(function ChatInput({
 				/>
 				<textarea
 					ref={taRef}
+					readOnly={waiting}
 					title={t("composerShortcutHint")}
 					value={text}
 					rows={1}
 					placeholder={
-						connected ? (streaming ? t("placeholderStreaming") : t("placeholderIdle")) : t("placeholderConnecting")
+						connected
+							? direct
+								? t("collabInstructionLabel")
+								: streaming
+									? t("placeholderStreaming")
+									: t("placeholderIdle")
+							: t("placeholderConnecting")
 					}
 					disabled={!connected}
 					onChange={(e) => {

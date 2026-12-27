@@ -11,6 +11,8 @@ import {
 } from "react";
 import { TopBar } from "./components/TopBar";
 import { mainPanelPluginId, type WorkspacePageId } from "./workspace-page";
+import { CollaborationButton, CollaborationPanel } from "./components/CollaborationPanel";
+import { useCollabWorkspace } from "./collab-workspace";
 import { ChatTabBar } from "./components/ChatTabBar.js";
 import { LeftPanel } from "./components/LeftPanel";
 import { RightPanel } from "./components/RightPanel";
@@ -79,6 +81,7 @@ import { EMPTY_TOOLS } from "./live-output";
 import { appUrl } from "./base-url";
 import type { ClientMessage, CollabTaskSummary, CommandDef, PromptAttachment, UiMessage } from "./types";
 import { normalizeCollabCwd } from "./collab-client";
+import { switchTarget } from "./session-list";
 import { useT, useI18n } from "./i18n";
 import { QUICK_PHRASE_DEFAULTS } from "./quick-phrases";
 import { FiAlertCircle, FiAlertTriangle, FiInfo, FiSidebar, FiX } from "react-icons/fi";
@@ -626,7 +629,7 @@ export function App() {
 							kind: "running" as const,
 							isStreaming: x.isStreaming,
 						})),
-						...c.sessions.map((s) => ({
+						...(c.projectSessions[normalizeCollabCwd(cwd)] ?? []).map((s) => ({
 							id: s.path,
 							title: s.name || s.firstMessage || s.path,
 							cwd,
@@ -1182,6 +1185,17 @@ export function App() {
 	// 后台会话问卷的右上角常驻横幅通知：展示 对话名字 + 问卷名字，点击切换到对应会话，对应横幅消失，其他对话横幅不变。
 	const dismissedQuestionIdsRef = useRef<Set<string>>(new Set());
 	const activeConvId = chat.activeConversationId || chat.state?.conversationId || "";
+	const coop = useCollabWorkspace(chat, collabRequest, pushNotice, newTaskOpen || !!workspacePage);
+	const navigateMember = (id: string) => {
+		const conv = coop.live.find((c) => c.sessionId === id);
+		const target = switchTarget(
+			conv,
+			coop.history.find((s) => s.sessionId === id)?.path,
+			id,
+			conv?.id === activeConvId && !!(chat.pendingConversationId || chat.pendingSessionPath),
+		);
+		if (target) panelSend(target);
+	};
 
 	useEffect(() => {
 		const convsWithQuestion = chat.conversations.filter((c) => c.hasQuestion);
@@ -1605,13 +1619,13 @@ export function App() {
 								active
 								sessionFile={chat.state?.sessionFile ?? null}
 								conversations={chat.conversations}
-								sessions={chat.sessions}
 								pinnedSessions={chat.pinnedSessions}
 								projectSessions={chat.projectSessions}
 								projects={chat.projects}
 								pathCompletions={chat.pathCompletions}
 								activeConversationId={chat.activeConversationId}
 								pendingSessionPath={chat.pendingSessionPath}
+								pendingConversationId={chat.pendingConversationId}
 								pluginsActive={pluginsOpen}
 								onOpenPlugins={openPlugins}
 								onOpenSettings={openSettings}
@@ -1637,16 +1651,26 @@ export function App() {
 						<ResizeHandle side="left" width={leftWidth} onResize={resizeLeft} />
 						<main className={wide ? "main wide-chat" : "main"}>
 							{/* 标签栏：运行的对话（原左栏分区）——只占对话区顶部，不横跨左右面板。 */}
-							<ChatTabBar
-								conversations={chat.conversations}
-								elsewhere={chat.elsewhere}
-								collab={chat.collab}
-								approvalId={chat.approval?.conversationId}
-								activeConversationId={chat.activeConversationId}
-								page={workspaceTab}
-								onClosePage={() => setWorkspacePage(null)}
-								panelSend={panelSend}
-							/>
+							<div className="coop-tab-row">
+								<ChatTabBar
+									conversations={chat.conversations}
+									elsewhere={chat.elsewhere}
+									collab={chat.collab}
+									approvalId={chat.approval?.conversationId}
+									activeConversationId={chat.activeConversationId}
+									pendingSessionPath={chat.pendingSessionPath}
+									pendingConversationId={chat.pendingConversationId}
+									page={workspaceTab}
+									onClosePage={() => setWorkspacePage(null)}
+									panelSend={panelSend}
+								/>
+								<CollaborationButton
+									workspace={coop}
+									back={() => {
+										if (coop.parentLink) navigateMember(coop.parentLink.parentSessionId);
+									}}
+								/>
+							</div>
 							<div className={`conversation-content${pluginsOpen || mainPanel || settingsOpen ? " hidden" : ""}`}>
 								{/* 对话头部条（chat.header 槽位）：纯插件新增位，无条目时不渲染。 */}
 								{uiChatHeader.length > 0 && (
@@ -2061,6 +2085,7 @@ export function App() {
 								{/* 任务执行看板 (Plan Mode) */}
 								<PlanBoard plan={chat.state?.plan} />
 								<ChatInput
+									collaboration={coop.composer}
 									composerLeading={uiSlots["composer.leading"]}
 									composerActions={uiSlots["composer.actions"]}
 									onUiAction={onUiAction}
@@ -2167,8 +2192,21 @@ export function App() {
 								/>
 							)}
 						</main>
-						{!rightCollapsed && <ResizeHandle side="right" width={rightWidth} onResize={resizeRight} />}
-						<div className={`panel-drawer drawer-right${rightCollapsed ? " hidden" : ""}`}>
+						{coop.open && (
+							<CollaborationPanel
+								key={coop.scope}
+								workspace={coop}
+								cwd={cwd}
+								parent={activeSessionId}
+								models={chat.models}
+								parentLevels={chat.state?.availableThinkingLevels}
+								request={collabRequest}
+								navigate={navigateMember}
+								disabled={!chat.ready || !!(chat.pendingSessionPath || chat.pendingConversationId)}
+							/>
+						)}
+						{!coop.open && !rightCollapsed && <ResizeHandle side="right" width={rightWidth} onResize={resizeRight} />}
+						<div className={`panel-drawer drawer-right${rightCollapsed || coop.open ? " hidden" : ""}`}>
 							<RightPanel
 								collapsible
 								onToggleCollapse={toggleRight}
@@ -2188,7 +2226,7 @@ export function App() {
 								send={send}
 							/>
 						</div>
-						{rightCollapsed && <PanelRail side="right" onClick={toggleRight} />}
+						{!coop.open && rightCollapsed && <PanelRail side="right" onClick={toggleRight} />}
 					</div>
 					<div className={`view-pane ${view === "terminal" ? "" : "hidden"}`}>
 						<Suspense fallback={null}>

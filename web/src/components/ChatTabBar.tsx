@@ -7,6 +7,7 @@ import { ConfirmDialog } from "./ConfirmDialog";
 import { normalizeCollabCwd } from "../collab-client";
 import { resolveSessionStatus } from "../collab-status";
 import { CollabStatusIcon } from "./CollabStatusIcon";
+import { sessionIdentity, switchPending, switchTarget } from "../session-list";
 
 /**
  * 顶部标签栏（VS Code 式）：显示「运行的对话」，替代原先左栏的
@@ -26,6 +27,8 @@ interface ChatTabBarProps {
 	conversations: ConversationSummary[];
 	elsewhere: ElsewhereRunning[];
 	activeConversationId: string;
+	pendingSessionPath?: string | null;
+	pendingConversationId?: string | null;
 	page?: {
 		id: string;
 		title: string;
@@ -46,6 +49,7 @@ interface ChatTabBarProps {
 type ChatPanelMessage =
 	| { type: "new_chat" }
 	| { type: "switch_conversation"; id: string }
+	| { type: "switch_session"; path: string; sessionId?: string }
 	| { type: "dismiss_conversation"; id: string; withFinishedSubagents?: boolean; force?: boolean }
 	| { type: "take_over_conversation"; owner: string; id: string }
 	| { type: "peek_elsewhere_question"; owner: string; id: string };
@@ -64,13 +68,13 @@ function flattenTabs(
 	collab?: Record<string, { revision: number; links: CollabLink[]; tasks: CollabTaskSummary[] }>,
 ): TabRow[] {
 	const byId = new Map(conversations.map((c) => [c.id, c]));
-	const bySid = new Map(conversations.filter((c) => c.sessionId).map((c) => [c.sessionId!, c]));
+	const bySid = new Map(conversations.filter((c) => c.sessionId).map((c) => [sessionIdentity(c.cwd, c.sessionId!), c]));
 	const collabParent = new Map<string, string>();
 	if (collab) {
-		for (const st of Object.values(collab)) {
+		for (const [cwd, st] of Object.entries(collab)) {
 			for (const link of st.links) {
-				const parent = bySid.get(link.parentSessionId);
-				const child = bySid.get(link.childSessionId);
+				const parent = bySid.get(sessionIdentity(cwd, link.parentSessionId));
+				const child = bySid.get(sessionIdentity(cwd, link.childSessionId));
 				if (parent && child && parent.id !== child.id) collabParent.set(child.id, parent.id);
 			}
 		}
@@ -130,6 +134,8 @@ export function ChatTabBar({
 	collab,
 	approvalId,
 	activeConversationId,
+	pendingSessionPath,
+	pendingConversationId,
 	page,
 	onActivatePage,
 	onClosePage,
@@ -212,6 +218,7 @@ export function ChatTabBar({
 				// ---- 本客户端的会话 ----
 				const c = row.conv as ConversationSummary;
 				const active = !page && c.id === activeConversationId;
+				const pending = switchPending(c, c.sessionFile, c.sessionId, pendingConversationId, pendingSessionPath);
 				const status = resolveSessionStatus({
 					task: latestTaskFor(c),
 					conv: c,
@@ -220,7 +227,7 @@ export function ChatTabBar({
 				return (
 					<div
 						key={row.key}
-						className={`chat-tab${active ? " active" : ""}`}
+						className={`chat-tab${active ? " active" : ""}${pending ? " pending" : ""}`}
 						title={`${c.title}${c.cwd ? ` — ${c.cwd}` : ""}`}
 						onMouseLeave={() => setArmed((k) => (k === row.key ? null : k))}
 						onAuxClick={(e) => {
@@ -236,11 +243,18 @@ export function ChatTabBar({
 							className="chat-tab-main"
 							role="tab"
 							aria-selected={active}
+							aria-busy={pending || undefined}
 							onClick={() => {
 								setArmed(null);
 								// 当前标签也要经过 panelSend：插件页中点击它应退出插件并返回会话。
 								onClosePage?.();
-								panelSend({ type: "switch_conversation", id: c.id });
+								const target = switchTarget(
+									c,
+									c.sessionFile,
+									c.sessionId,
+									c.id === activeConversationId && !!(pendingSessionPath || pendingConversationId),
+								);
+								if (!pending && target) panelSend(target);
 							}}
 						>
 							{row.depth > 0 && <span className="chat-tab-indent">↳</span>}

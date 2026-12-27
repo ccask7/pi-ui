@@ -41,6 +41,31 @@ afterEach(() => {
 	rmSync(dir, { recursive: true, force: true });
 });
 
+describe("会话协作派遣方式", () => {
+	it.each([
+		[true, "collaboration"],
+		[false, "native"],
+	] as const)("旧开关 %s 在宿主、插件与界面保持一致且不改写旧文件", async (enableDispatch, expected) => {
+		const id = "session-collab";
+		const folder = join(dir, "plugins", id);
+		mkdirSync(folder, { recursive: true });
+		const file = join(folder, "storage.json");
+		const old = JSON.stringify({ settings: { enableDispatch }, other: 42 });
+		writeFileSync(file, old);
+		const manifest = JSON.parse(readFileSync(join(process.cwd(), "plugins", id, "manifest.json"), "utf8"));
+		const host = await makePlugin(id, { settings: manifest.settings });
+		expect(mgr.collaborationDispatchMode).toBe(expected);
+		expect(host.getSettings()).toEqual({ dispatchMode: expected });
+		expect((await mgr.list()).find((p) => p.id === id)?.settingsValues).toEqual({ dispatchMode: expected });
+		expect(readFileSync(file, "utf8")).toBe(old);
+		expect(mgr.savePluginSettings(id, { dispatchMode: "invalid" }).error).toBeTruthy();
+		expect(mgr.collaborationDispatchMode).toBe(expected);
+		expect(mgr.savePluginSettings(id, { dispatchMode: "both" })).toEqual({});
+		expect(mgr.collaborationDispatchMode).toBe("both");
+		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ settings: { dispatchMode: "both" }, other: 42 });
+	});
+});
+
 describe("schema 解析 + 默认值", () => {
 	it("清单带 schema 与默认合并后的值", async () => {
 		await makePlugin("cfg", SCHEMA_PLUGIN);

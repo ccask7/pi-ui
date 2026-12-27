@@ -219,8 +219,8 @@ export function makeSubagentTools(
 			parameters: Type.Object({
 				prompt: Type.String({
 					description: bilingual(
-						"Full instructions for the subagent (goal + constraints + expected output).",
-						"交给子代理的完整指令（要达成的目标 + 约束 + 期望产出）。",
+						"The subagent cannot see this conversation, even with persist=true. Pass simple tasks directly. For complex work include the goal, agreed decisions, relevant files, constraints, exclusions and expected output. For independent review give the subject and criteria without suggesting a verdict.",
+						"子代理看不到主会话历史，persist=true 也一样。简单任务直接转达。复杂任务写明目标、已确认的决策、相关文件、约束、排除项和预期产出。独立审查只给对象和标准，避免暗示结论。",
 					),
 				}),
 				type: Type.Optional(

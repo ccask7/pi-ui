@@ -6,7 +6,9 @@ import { resolveSessionStatus } from "../../web/src/collab-status.js";
 import { CollabStatusIcon } from "../../web/src/components/CollabStatusIcon.js";
 import { MessageList } from "../../web/src/components/MessageList.js";
 import { LeftPanel } from "../../web/src/components/LeftPanel.js";
-import { getContextMenu, resetContextMenu } from "../../web/src/context-menu-state.js";
+import { memberList } from "../../web/src/collab-workspace.js";
+import { CollaborationPanel } from "../../web/src/components/CollaborationPanel.js";
+import { resetContextMenu } from "../../web/src/context-menu-state.js";
 import { ChatTabBar } from "../../web/src/components/ChatTabBar.js";
 import { LanguageProvider } from "../../web/src/i18n.js";
 import { resetAppGlobals, setAppGlobals } from "../../web/src/app-globals.js";
@@ -268,7 +270,7 @@ describe("LeftPanel collaboration tree/status", () => {
 		document.body.innerHTML = "";
 	});
 
-	it("renders AI-created empty-project member tree, auto-expands once, and collapses to a count badge", () => {
+	it("shows only the parent and its running or pending badge", () => {
 		const parent = {
 			path: "/test/p.jsonl",
 			sessionId: "p1",
@@ -320,13 +322,7 @@ describe("LeftPanel collaboration tree/status", () => {
 			createdAt: 30,
 			pending: "question",
 		});
-		// Relation lands for the active parent -> auto-expands, child visible with status icon.
 		m.render({ ...baseProps, collab: { "/test": { revision: 1, links: [link], tasks: [taskRunning] } } });
-		expect(m.box.textContent).toContain("成员");
-		expect(m.box.querySelector(".lp-collab-count")).toBeNull();
-		expect(m.box.querySelector(".lp-collab-running-count")).toBeNull();
-		// Manual collapse -> child hidden, count badge shown; ordinary status update does not re-expand.
-		act(() => m.box.querySelector<HTMLButtonElement>(".lp-collab-toggle")!.click());
 		expect(m.box.textContent).not.toContain("成员");
 		expect(m.box.querySelector(".lp-collab-count")?.textContent).toBe("1");
 		m.render({
@@ -334,15 +330,16 @@ describe("LeftPanel collaboration tree/status", () => {
 			collab: { "/test": { revision: 2, links: [link], tasks: [taskStarting] } },
 		});
 		expect(m.box.textContent).not.toContain("成员");
-		expect(m.box.querySelector(".lp-collab-toggle")?.getAttribute("title")).toContain("待回答");
-		// Expanding shows member status icons (pending question -> yellow question icon).
-		act(() => m.box.querySelector<HTMLButtonElement>(".lp-collab-toggle")!.click());
-		expect(m.box.textContent).toContain("成员");
+		expect(m.box.querySelector(".lp-collab-count")?.getAttribute("title")).toContain("待回答");
+		expect(m.box.querySelector(".lp-collab-count")?.textContent).toBe("?");
+		m.render({
+			...baseProps,
+			collab: { "/test": { revision: 3, links: [link], tasks: [task({ status: "succeeded" })] } },
+		});
 		expect(m.box.querySelector(".lp-collab-count")).toBeNull();
-		expect(m.box.querySelector(".lp-collab-member .collab-status-icon.question")).not.toBeNull();
 	});
 
-	it("renders pinned parent with its member group once and hides it from the project tree", () => {
+	it("keeps only the pinned parent and its badge", () => {
 		const parent = {
 			path: "/test/p.jsonl",
 			sessionId: "p1",
@@ -385,9 +382,9 @@ describe("LeftPanel collaboration tree/status", () => {
 			collab: { "/test": { revision: 1, links: [link], tasks: [taskRunning] } },
 		});
 		root = m.root;
-		expect(m.box.querySelector(".pinned-sessions-list .lp-collab-member")?.textContent).toContain("成员");
+		expect(m.box.querySelector(".pinned-sessions-list .lp-collab-count")?.textContent).toBe("1");
 		expect(m.box.querySelector(".project-tree-scroll .lp-tree-session-row")).toBeNull();
-		expect(m.box.querySelectorAll(".lp-tree-session-row")).toHaveLength(2);
+		expect(m.box.querySelectorAll(".lp-tree-session-row")).toHaveLength(1);
 	});
 
 	it("renders the project tree instead of noHistory for an empty-project first-round relation", () => {
@@ -439,8 +436,8 @@ describe("LeftPanel collaboration tree/status", () => {
 		});
 		root = m.root;
 		expect(m.box.textContent).not.toContain("还没有历史对话");
-		expect(m.box.querySelector(".lp-collab-group")).not.toBeNull();
-		expect(m.box.querySelector(".lp-collab-member")?.textContent).toContain("成员");
+		expect(m.box.querySelector(".lp-collab-root")).not.toBeNull();
+		expect(m.box.querySelector(".lp-collab-member")).toBeNull();
 	});
 
 	it("top tab bar groups member under open parent and shares status icon", () => {
@@ -497,7 +494,7 @@ describe("LeftPanel collaboration tree/status", () => {
 		expect(tabs[1].querySelector(".collab-status-icon.waiting")).not.toBeNull();
 	});
 
-	it("pinned member under a non-pinned parent is visible once and opens via path", () => {
+	it("keeps a pinned member in its parent panel with its history path", () => {
 		const parent = {
 			path: "/test/p.jsonl",
 			sessionId: "p1",
@@ -540,13 +537,12 @@ describe("LeftPanel collaboration tree/status", () => {
 			collab: { "/test": { revision: 1, links: [link], tasks: [t] } },
 		});
 		root = m.root;
-		expect(m.box.querySelectorAll(".lp-collab-member .session-title")).toHaveLength(1);
-		expect(m.box.querySelector(".lp-collab-member .session-title")?.textContent).toBe("置顶成员");
-		act(() => m.box.querySelector<HTMLButtonElement>(".lp-collab-member .session-item")!.click());
-		expect(m.sent).toContainEqual({ type: "switch_session", path: member.path });
+		expect(m.box.textContent).not.toContain("置顶成员");
+		const rows = memberList("p1", { links: [link], tasks: [t], revision: 1 }, [member], []);
+		expect(rows[0]).toMatchObject({ name: "置顶成员", path: member.path });
 	});
 
-	it("clicking a pathless pending member requests open by stable sessionId", () => {
+	it("retains stable identity of a pathless member in the collaboration panel", () => {
 		const parent = {
 			path: "/test/p.jsonl",
 			sessionId: "p1",
@@ -585,11 +581,14 @@ describe("LeftPanel collaboration tree/status", () => {
 			collab: { "/test": { revision: 1, links: [link], tasks: [t] } },
 		});
 		root = m.root;
-		act(() => m.box.querySelector<HTMLButtonElement>(".lp-collab-member .session-item")!.click());
-		expect(m.sent).toContainEqual({ type: "switch_session", path: "", sessionId: "c-new" });
+		expect(m.box.textContent).not.toContain("待打开成员");
+		expect(memberList("p1", { links: [link], tasks: [t], revision: 1 }, [], [])[0]).toMatchObject({
+			link: { childSessionId: "c-new" },
+			name: "待打开成员",
+		});
 	});
 
-	it("manual collapse of selected member's parent survives task status updates", () => {
+	it("selecting a member retains the return link across status changes", () => {
 		const parent = {
 			path: "/test/p.jsonl",
 			sessionId: "p1",
@@ -631,122 +630,66 @@ describe("LeftPanel collaboration tree/status", () => {
 		};
 		const m = mountLeft(base);
 		root = m.root;
-		expect(m.box.querySelector(".lp-collab-member")).not.toBeNull();
-		act(() => m.box.querySelector<HTMLButtonElement>(".lp-collab-toggle")!.click());
-		expect(m.box.querySelector(".lp-collab-member")).toBeNull();
+		expect(m.box.querySelector(".lp-collab-banner")).not.toBeNull();
 		const t2 = task({ taskId: "t1", linkId: "l1", targetSessionId: "c1", status: "running", createdAt: 20 });
 		m.render({ ...base, collab: { "/test": { revision: 2, links: [link], tasks: [t2] } } });
 		expect(m.box.querySelector(".lp-collab-member")).toBeNull();
-		expect(m.box.querySelector(".lp-collab-toggle")?.getAttribute("aria-expanded")).toBe("false");
+		expect(m.box.querySelector(".lp-collab-banner")).not.toBeNull();
 	});
 
-	it("task detail dialog updates status and fetches result when the bound task finishes", async () => {
-		const calls: Array<{ kind: string; taskId?: string }> = [];
-		const parent = {
-			path: "/test/p.jsonl",
-			sessionId: "p1",
-			name: "主会话",
-			firstMessage: "",
-			messageCount: 1,
-			modified: 100,
-			cwd: "/test",
-		};
-		const member = {
-			path: "/test/c.jsonl",
-			sessionId: "c1",
-			name: "成员",
-			firstMessage: "",
-			messageCount: 1,
-			modified: 90,
-			cwd: "/test",
-		};
-		const link = { linkId: "l1", parentSessionId: "p1", childSessionId: "c1", createdAt: 10 };
-		const running = task({ taskId: "t-dyn", linkId: "l1", targetSessionId: "c1", status: "running", createdAt: 20 });
-		const collabRequest = vi.fn(async (cmd: { kind: string; taskId?: string }) => {
-			calls.push(cmd);
-			if (cmd.kind === "task") {
-				return {
-					type: "collab_ack",
-					requestId: "r",
-					ok: true,
-					result: { instruction: "动态指令", task: running },
-				};
-			}
-			if (cmd.kind === "result") {
-				return { type: "collab_ack", requestId: "r", ok: true, result: { text: "最终结论" } };
-			}
-			return { type: "collab_ack", requestId: "r", ok: true };
-		});
-		const base = {
-			sessionFile: parent.path,
-			activeConversationId: "conv-p",
-			conversations: [
-				{
-					id: "conv-p",
-					title: "主会话",
-					cwd: "/test",
-					messageCount: 1,
-					isStreaming: false,
-					isSubagent: false,
-					sessionId: "p1",
-					sessionFile: parent.path,
-				},
-			],
-			sessions: [parent, member],
-			projectSessions: { "/test": [parent, member] },
-			collabRequest,
-			collabPluginActive: true,
-			uiContextSession: [
-				{
-					id: "host:conv-rename",
-					slot: "contextmenu.session",
-					source: "host",
-					label: "重命名",
-					kind: "action",
-				},
-			],
-			collab: { "/test": { revision: 1, links: [link], tasks: [running] } },
-		};
-		const m = mountLeft(base);
-		root = m.root;
-		const row = m.box.querySelector<HTMLElement>(".lp-collab-member .lp-tree-session-row");
-		act(() => row!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, clientX: 10, clientY: 10 })));
-		const menu = getContextMenu();
-		const taskEntry = menu?.entries.find((e) => e.id === "host:collab-task");
-		expect(taskEntry).toBeTruthy();
-		await act(async () => {
-			menu?.onHostAction?.(taskEntry!, menu.target);
-			await Promise.resolve();
-		});
-		expect(m.box.querySelector(".lp-collab-dialog")?.textContent).toContain("动态指令");
-		expect(m.box.querySelector(".lp-collab-dialog")?.textContent).toContain("运行中");
-		expect(calls.some((c) => c.kind === "result")).toBe(false);
-		const succeeded = task({
-			taskId: "t-dyn",
-			linkId: "l1",
-			targetSessionId: "c1",
-			status: "succeeded",
-			createdAt: 20,
-			endedAt: 40,
-		});
-		const newer = task({
-			taskId: "t-other",
-			linkId: "l1",
-			targetSessionId: "c1",
-			title: "新任务",
-			status: "running",
-			createdAt: 50,
-		});
-		await act(async () => {
-			m.render({ ...base, collab: { "/test": { revision: 2, links: [link], tasks: [succeeded, newer] } } });
-			await Promise.resolve();
-			await Promise.resolve();
-		});
-		const dialogText = m.box.querySelector(".lp-collab-dialog")?.textContent ?? "";
-		expect(dialogText).toContain("已完成");
-		expect(dialogText).toContain("最终结论");
-		expect(dialogText).not.toContain("新任务");
-		expect(calls.filter((c) => c.kind === "result")).toHaveLength(1);
+	it("previews the selected task through completion and only references its result on click", async () => {
+		const box = document.createElement("div");
+		document.body.appendChild(box);
+		const r = createRoot(box);
+		root = r;
+		const add = vi.fn(),
+			navigate = vi.fn();
+		const link = { linkId: "l1", parentSessionId: "p1", childSessionId: "c1", createdAt: 1 };
+		const request = vi.fn(async (cmd: { kind: string; taskId: string }) => ({
+			type: "collab_ack",
+			ok: true,
+			requestId: "r",
+			result: { instruction: "动态指令", text: cmd.kind === "result" ? "结果-" + cmd.taskId : "执行中" },
+		}));
+		const render = (tasks: CollabTaskSummary[]) =>
+			act(async () => {
+				r.render(
+					createElement(
+						LanguageProvider,
+						null,
+						createElement(CollaborationPanel as unknown as React.ComponentType<Record<string, unknown>>, {
+							workspace: {
+								enabled: true,
+								members: memberList("p1", { revision: 1, links: [link], tasks }, [], []),
+								choices: [],
+								add,
+								toggle: vi.fn(),
+							},
+							request,
+							cwd: "/test",
+							parent: "p1",
+							disabled: false,
+							navigate,
+						}),
+					),
+				);
+			});
+		await render([task()]);
+		await act(async () => box.querySelector<HTMLButtonElement>(".coop-summary")!.click());
+		expect(box.textContent).toContain("动态指令");
+		expect(request.mock.calls.map(([cmd]) => cmd.kind)).not.toContain("result");
+		const done = task({ status: "succeeded" });
+		await render([done]);
+		expect(box.textContent).toContain("结果-t1");
+		expect(add).not.toHaveBeenCalled();
+		await render([done, task({ taskId: "t2", createdAt: 2000, title: "新任务" })]);
+		expect(box.textContent).toContain("结果-t1");
+		act(() => box.querySelector<HTMLButtonElement>(".coop-actions .accent")!.click());
+		expect(add).toHaveBeenCalledWith(expect.objectContaining({ kind: "result", id: "t1" }));
+		act(() => box.querySelector<HTMLButtonElement>(".coop-name")!.click());
+		expect(navigate).toHaveBeenCalledWith("c1");
+		act(() => box.querySelector<HTMLButtonElement>("header button")!.click());
+		expect(request.mock.calls.map(([cmd]) => cmd.kind)).not.toContain("send_results");
 	});
 
 	it("shares the same status icon component in the top tab bar", () => {

@@ -1,0 +1,188 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { ChatState } from "./use-chat";
+import { normalizeCollabCwd, type CollabAckMsg } from "./collab-client";
+import { projectHistory } from "./session-list";
+import type { CollabCommand, CollabLink, CollabTaskSummary, ConversationSummary, SessionSummary } from "./types";
+import { cleanSessionTitle } from "./session-title";
+import { useT } from "./i18n";
+import { focusComposer } from "./composer-bridge";
+
+export type CollabRequest = (command: CollabCommand) => Promise<CollabAckMsg>;
+export interface Member {
+	link: CollabLink;
+	name: string;
+	tasks: CollabTaskSummary[];
+	live?: ConversationSummary;
+	path?: string;
+}
+export interface Choice {
+	id: string;
+	name: string;
+	kind: "result" | "member";
+}
+export interface CollabComposer {
+	members: Member[];
+	panelOpen: boolean;
+	request: CollabRequest;
+	choices: Choice[];
+	add: (item: Choice) => void;
+	remove: (ids: string[]) => void;
+}
+export function isActiveTask(task?: CollabTaskSummary) {
+	return task?.status === "running" || task?.status === "starting";
+}
+export function needsReply(task?: CollabTaskSummary) {
+	return isActiveTask(task) && (task?.pending === "approval" || task?.pending === "question");
+}
+export function memberList(
+	parent: string,
+	state: ChatState["collab"][string] | undefined,
+	history: SessionSummary[],
+	live: ConversationSummary[],
+): Member[] {
+	if (!state || !parent) return [];
+	const tasks = new Map<string, CollabTaskSummary[]>();
+	for (const task of state.tasks) {
+		if (task.parentSessionId !== parent) continue;
+		const group = tasks.get(task.linkId) ?? [];
+		group.push(task);
+		tasks.set(task.linkId, group);
+	}
+	return state.links
+		.filter((l) => l.parentSessionId === parent)
+		.map((link) => {
+			const id = link.childSessionId;
+			const conv = live.find((c) => c.sessionId === id);
+			const row = history.find((s) => s.sessionId === id);
+			const runs = (tasks.get(link.linkId) ?? []).reverse().sort((a, b) => b.createdAt - a.createdAt);
+			const name =
+				row?.name || conv?.title || cleanSessionTitle(row?.firstMessage ?? "") || runs.at(-1)?.title || id.slice(0, 8);
+			return { link, name, tasks: runs, live: conv, path: row?.path || conv?.sessionFile || undefined };
+		})
+		.sort(
+			(a, b) =>
+				Number(needsReply(b.tasks[0])) - Number(needsReply(a.tasks[0])) ||
+				Number(isActiveTask(b.tasks[0])) - Number(isActiveTask(a.tasks[0])) ||
+				(b.tasks[0]?.createdAt ?? b.link.createdAt) - (a.tasks[0]?.createdAt ?? a.link.createdAt),
+		);
+}
+
+type Notice = (level: "info" | "error" | "warning", text: string) => void;
+export function useCollabWorkspace(chat: ChatState, request: CollabRequest, notice: Notice, hidden: boolean) {
+	const t = useT();
+	const cwd = chat.state?.cwd ?? "";
+	const key = normalizeCollabCwd(cwd);
+	const sid = chat.state?.sessionId ?? "";
+	const state = chat.collab[key];
+	const parentLink = state?.links.find((l) => l.childSessionId === sid);
+	const enabled = chat.plugins.some((p) => p.id === "session-collab" && p.active === true);
+	const temporary =
+		chat.state?.isEphemeral || chat.conversations.find((c) => c.id === chat.activeConversationId)?.isSubagent;
+	const scope = JSON.stringify([key, sid]);
+	const [openFor, setOpenFor] = useState("");
+	const [drafts, setDrafts] = useState<Record<string, Choice[]>>({});
+	const history = useMemo(
+		() => projectHistory(chat.projectSessions, chat.pinnedSessions, key),
+		[chat.pinnedSessions, chat.projectSessions, key],
+	);
+	const live = useMemo(
+		() => chat.conversations.filter((c) => normalizeCollabCwd(c.cwd) === key),
+		[chat.conversations, key],
+	);
+	const members = useMemo(() => memberList(sid, state, history, live), [sid, state, history, live]);
+	const available = !!sid && !temporary && !hidden && (enabled || members.length > 0 || !!parentLink);
+	const open = available && !parentLink && openFor === scope;
+	const choices = drafts[scope] ?? EMPTY;
+	const add = useCallback(
+		(item: Choice) => {
+			if (choices.length && choices[0].kind !== item.kind) {
+				notice("warning", t("collabMixed"));
+				return;
+			}
+			if (choices.length >= 8) {
+				notice("warning", t("collabLimit"));
+				return;
+			}
+			setDrafts((prev) => {
+				const group = prev[scope] ?? [];
+				if (group.some((c) => c.id === item.id) || group.length >= 8 || (group.length && group[0].kind !== item.kind))
+					return prev;
+				return { ...prev, [scope]: [...group, item] };
+			});
+			focusComposer();
+		},
+		[scope, choices, notice, t],
+	);
+	const remove = useCallback(
+		(ids: string[]) => {
+			setDrafts((prev) => ({ ...prev, [scope]: (prev[scope] ?? []).filter((c) => !ids.includes(c.id)) }));
+		},
+		[scope],
+	);
+	const composer = useMemo<CollabComposer | undefined>(
+		() =>
+			!hidden && sid && !parentLink && (choices.length || (enabled && members.length))
+				? {
+						members: enabled ? members : [],
+						panelOpen: open,
+						request,
+						choices,
+						add,
+						remove,
+					}
+				: undefined,
+		[hidden, sid, parentLink, choices, enabled, members, request, add, remove, open],
+	);
+
+	// Report transitions only. A restored snapshot is history, not a new completion.
+	const previous = useRef(chat.collab);
+	useEffect(() => {
+		const old = previous.current;
+		previous.current = chat.collab;
+		for (const [project, st] of Object.entries(chat.collab)) {
+			if (!old[project] || old[project] === st) continue;
+			const before = new Map(old[project].tasks.map((task) => [task.taskId, task]));
+			for (const task of st.tasks) {
+				const prev = before.get(task.taskId);
+				if (!isActiveTask(prev)) continue;
+				// An open panel shows these changes in place. Do not cover the chat with duplicate notices.
+				if (open && key === project && task.parentSessionId === sid && task.status === "succeeded") continue;
+				if (needsReply(task) && !needsReply(prev))
+					notice(
+						"warning",
+						t("collabAlert", {
+							name: task.title,
+							status: t(task.pending === "approval" ? "collabPendingApproval" : "collabPendingQuestion"),
+						}),
+					);
+				if (isActiveTask(task) || task.status === "stopped") continue;
+				const ok = task.status === "succeeded";
+				notice(
+					ok ? "info" : "warning",
+					t("collabAlert", {
+						name: task.title,
+						status: t(
+							ok ? "collabTaskSucceeded" : task.status === "failed" ? "collabTaskFailed" : "collabTaskInterrupted",
+						),
+					}),
+				);
+			}
+		}
+	}, [chat.collab, notice, t, open, key, sid]);
+	return {
+		available,
+		enabled,
+		open,
+		members,
+		composer,
+		parentLink,
+		history,
+		live,
+		choices,
+		add,
+		revision: state?.revision,
+		toggle: () => setOpenFor(open ? "" : scope),
+		scope,
+	};
+}
+const EMPTY: Choice[] = [];

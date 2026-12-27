@@ -30,7 +30,7 @@ import { join, resolve } from "node:path";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import WebSocket from "ws";
-import { freePort, portUp } from "./lib/port-utils.mjs";
+import { portUp } from "./lib/port-utils.mjs";
 
 const PORT = Number(process.argv[2] || 8983);
 const MOCK_PORT = PORT + 2;
@@ -45,6 +45,8 @@ const dataDir = join(base, "data");
 const agentDir = join(base, "agent");
 for (const dir of [projDir, dataDir, agentDir]) mkdirSync(dir, { recursive: true });
 const MODEL_ID = "mock-flow";
+const MEMBER_MODEL = "mock-worker";
+const RETIRED_MODEL = "mock-retired";
 const LOG = join(base, "provider.log");
 writeFileSync(LOG, "");
 
@@ -192,6 +194,11 @@ const askQuestionCall = (model) => ({
 	],
 });
 
+// Hold an old tool call until the host has applied a stricter mode.
+let releaseOldRequest;
+const oldRequestGate = new Promise((resolve) => {
+	releaseOldRequest = resolve;
+});
 const mock = createServer(async (req, res) => {
 	const url = new URL(req.url ?? "/", `http://127.0.0.1:${MOCK_PORT}`);
 	if (url.pathname.endsWith("/models")) {
@@ -232,12 +239,32 @@ const mock = createServer(async (req, res) => {
 					lastUserText,
 				)?.[0] ?? "-",
 			tools: toolNames,
+			model: payload.model,
+			hasParentMark: allText.includes("PARENT_MARK"),
 			hasToolResult,
 			hasMemberMark: allText.includes("MEMBER_MARK"),
 			hasPersonalSlow: allText.includes("PERSONAL_SLOW_OK"),
 		}),
 	);
 
+	if (lastUserText.includes("RACE_OLD_SPAWN")) {
+		if (!hasToolResult) {
+			await oldRequestGate;
+			sse(res, [
+				toolCall(payload.model, "subagent_spawn", { prompt: "MARK_FORBIDDEN_FALLBACK" }),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+		} else {
+			note(JSON.stringify({ marker: "RACE_TOOL_OUTCOME", spawned: turnToolTexts.some((t) => t.includes("sa-")) }));
+			sse(res, [delta(payload.model, { content: "RACE_TOOL_DONE" }), delta(payload.model, {}, "stop")]);
+		}
+		return;
+	}
+	const probe = /MARK_DISPATCH_[A-Z_]+/.exec(lastUserText)?.[0];
+	if (probe) {
+		sse(res, [delta(payload.model, { content: probe + "_OK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
 	if (lastUserText.includes("AI_CREATE_NEW_WAIT_STOP")) {
 		if (!hasToolResult) {
 			sse(res, [
@@ -282,6 +309,8 @@ const mock = createServer(async (req, res) => {
 				toolCall(payload.model, "collab_create", {
 					name: "新成员P2",
 					instruction: "TASK_HANDLED_NO_START 重启前新成员",
+					model: `mock/${MEMBER_MODEL}`,
+					thinkingLevel: "high",
 				}),
 				delta(payload.model, {}, "tool_calls"),
 			]);
@@ -442,18 +471,40 @@ const mock = createServer(async (req, res) => {
 		sse(res, [delta(payload.model, { content: "AFTER_QUESTION_OK" }), delta(payload.model, {}, "stop")]);
 		return;
 	}
-	if (hasToolResult && lastUserText.includes("AI_DISPATCH_TEST")) {
-		sse(res, [delta(payload.model, { content: "AI_DONE" }), delta(payload.model, {}, "stop")]);
-		return;
-	}
-	if (lastUserText.includes("AI_DISPATCH_TEST") && !hasToolResult) {
+	if (lastUserText.includes("AI_DISPATCH_TEST")) {
 		if (!toolNames.includes("collab_dispatch")) {
 			sse(res, [delta(payload.model, { content: "NO_TOOL_ON_DISABLED" }), delta(payload.model, {}, "stop")]);
 			return;
 		}
 		const sid = /child=([A-Za-z0-9_-]+)/.exec(lastUserText)?.[1] ?? "";
+		const call = (name, args) =>
+			sse(res, [toolCall(payload.model, name, args), delta(payload.model, {}, "tool_calls")]);
+		if (!turnToolTexts.length) return call("collab_list", {});
+		const results = turnToolTexts.map((t) => {
+			try {
+				return JSON.parse(t);
+			} catch {
+				return {};
+			}
+		});
+		const member = results[0]?.members?.find((m) => m.childSessionId === sid);
+		if (member && results.length === 1) return call("collab_list", { linkId: member.linkId });
+		if (!member || !results[1]?.ok || !Array.isArray(results[1].tasks) || results.length > 2) {
+			note(
+				JSON.stringify({
+					marker: "DISPATCH_RESULTS",
+					sid,
+					history: results[1]?.tasks,
+					dispatched: results[2]?.ok,
+					error: results.find((r) => r.error)?.error,
+				}),
+			);
+			sse(res, [delta(payload.model, { content: "AI_DONE_" + sid }), delta(payload.model, {}, "stop")]);
+			return;
+		}
 		sse(res, [
 			toolCall(payload.model, "collab_dispatch", {
+				linkId: member.linkId,
 				childSessionId: sid,
 				instruction: "AI_TASK_ONE 检查持久化",
 				title: "AI 派发任务",
@@ -507,7 +558,18 @@ writeFileSync(
 				api: "openai-completions",
 				baseUrl: `http://127.0.0.1:${MOCK_PORT}`,
 				apiKey: "mock-key",
-				models: [{ id: MODEL_ID, name: "Mock Flow", input: ["text"], contextWindow: 32000, maxTokens: 4096 }],
+				models: [
+					{ id: MODEL_ID, name: "Mock Flow", input: ["text"], contextWindow: 32000, maxTokens: 4096 },
+					{ id: MEMBER_MODEL, name: "Worker", input: ["text"], contextWindow: 32000, maxTokens: 4096, reasoning: true },
+					{
+						id: RETIRED_MODEL,
+						name: "Retired",
+						input: ["text"],
+						contextWindow: 32000,
+						maxTokens: 4096,
+						reasoning: true,
+					},
+				],
 			},
 		},
 	}),
@@ -596,7 +658,7 @@ async function stopServer(child) {
 		/* gone */
 	}
 	for (let i = 0; i < 60 && (await portUp(PORT)); i++) await sleep(100);
-	if (await portUp(PORT)) freePort(PORT);
+	if (await portUp(PORT)) throw new Error("Test server failed to release its port");
 }
 
 class Client {
@@ -884,13 +946,77 @@ try {
 	c.send({ type: "switch_session", path: front.path });
 	await c.waitState((s) => s.sessionFile === front.path, 10000);
 
-	// AI tool dispatch through collab_dispatch (plugin setting enabled).
-	c.send({ type: "plugin_settings", pluginId: "session-collab", values: { enableDispatch: true } });
-	await c.waitFor(
-		"plugins",
-		(m) => m.plugins.some((p) => p.id === "session-collab" && p.active === true && (p.agentTools?.length ?? 0) === 8),
-		10000,
+	// The same running chat must reflect each change, even when both built-in
+	// creation tools are enabled. Verify the provider payload, not just the registry.
+	c.send({ type: "set_settings", disabledAgentTools: [] });
+	const setMode = async (mode, legacy = false) => {
+		c.received = c.received.filter((m) => m.type !== "plugins");
+		c.send({
+			type: "plugin_settings",
+			pluginId: "session-collab",
+			values: legacy ? { enableDispatch: true } : { dispatchMode: mode },
+		});
+		await c.waitFor(
+			"plugins",
+			(m) =>
+				m.plugins.some(
+					(p) =>
+						p.id === "session-collab" &&
+						p.active &&
+						p.settingsValues?.dispatchMode === mode &&
+						(p.agentTools?.length ?? 0) === (mode === "native" ? 0 : 8),
+				),
+			10000,
+		);
+	};
+	const probeMode = async (suffix, native, collab, delegate = native) => {
+		const marker = "MARK_DISPATCH_" + suffix;
+		c.send({ type: "prompt", text: marker });
+		await c.waitState((s) => JSON.stringify(s.messages ?? []).includes(marker + "_OK") && !s.isStreaming, 10000);
+		const tools = readLog().find((l) => l.marker === marker)?.tools ?? [];
+		check(
+			"provider sees correct delegation tools: " + suffix,
+			tools.includes("subagent_spawn") === native &&
+				tools.includes("delegate_task") === delegate &&
+				tools.includes("collab_create") === collab &&
+				tools.includes("collab_dispatch") === collab &&
+				tools.includes("subagent_stop"),
+			JSON.stringify(tools),
+		);
+	};
+	await probeMode("DEFAULT", true, false);
+	c.send({ type: "prompt", text: "RACE_OLD_SPAWN" });
+	for (let i = 0; i < 100 && !readLog().some((l) => l.marker === "RACE_OLD_SPAWN"); i++) await sleep(50);
+	check(
+		"old model request was sent with native spawning enabled",
+		readLog().some((l) => l.marker === "RACE_OLD_SPAWN" && l.tools.includes("subagent_spawn")),
 	);
+	try {
+		await setMode("collaboration", true);
+	} finally {
+		releaseOldRequest();
+	}
+	await c.waitState((s) => JSON.stringify(s.messages ?? []).includes("RACE_TOOL_DONE") && !s.isStreaming, 12000);
+	check(
+		"late native spawn is refused after switching to members",
+		readLog().some((l) => l.marker === "RACE_TOOL_OUTCOME" && !l.spawned) &&
+			!readLog().some((l) => l.marker === "MARK_FORBIDDEN_FALLBACK"),
+	);
+	await probeMode("LEGACY_ENABLED", false, true);
+	await setMode("both");
+	await probeMode("BOTH", true, true);
+	await setMode("native");
+	await probeMode("NATIVE", true, false);
+	await setMode("collaboration");
+	await probeMode("MEMBERS", false, true);
+	c.send({ type: "set_settings", disabledPluginTools: ["collab_create", "collab_dispatch"] });
+	await probeMode("NO_FALLBACK", false, false);
+	c.send({ type: "set_settings", disabledPluginTools: [] });
+	c.send({ type: "set_settings", disabledAgentTools: ["delegate_task"] });
+	await setMode("both");
+	await probeMode("PRESERVE_OFF", true, true, false);
+	await setMode("collaboration");
+	await probeMode("BACK_TO_MEMBERS", false, true);
 
 	const taskStatus = async (client, taskId) => {
 		for (let i = 0; i < 120; i++) {
@@ -902,12 +1028,33 @@ try {
 		return null;
 	};
 	// --- Newly created member is visible via conversations before persistence (P1) ---
+	const beforeMissing = await c.snapshot(projDir);
+	const missing = await c.command({
+		kind: "create",
+		parentSessionId: parent.sessionId,
+		name: "Unavailable",
+		instruction: "TASK_UNAVAILABLE",
+		model: "mock/does-not-exist",
+		projectCwd: projDir,
+	});
+	const afterMissing = await c.snapshot(projDir);
+	check(
+		"unknown model rejected without creating a link, task or fallback request",
+		!missing.ok &&
+			missing.errorCode === "INVALID" &&
+			afterMissing.links.length === beforeMissing.links.length &&
+			afterMissing.tasks.length === beforeMissing.tasks.length &&
+			!readLog().some((l) => l.marker === "TASK_UNAVAILABLE"),
+		JSON.stringify(missing),
+	);
 	c.received = c.received.filter((m) => m.type !== "conversations");
 	const ackCreate = await c.command({
 		kind: "create",
 		parentSessionId: parent.sessionId,
 		name: "新成员小D",
 		instruction: "TASK_CREATE_SLOW 首个任务",
+		model: `mock/${RETIRED_MODEL}`,
+		thinkingLevel: "low",
 		projectCwd: projDir,
 	});
 	check(
@@ -927,6 +1074,12 @@ try {
 	);
 	const createdTask = await taskStatus(c, ackCreate.result?.taskId);
 	check("new member first task succeeded", createdTask?.status === "succeeded", JSON.stringify(createdTask));
+	const firstRequest = readLog().find((l) => l.marker === "TASK_CREATE_SLOW");
+	check(
+		"the first task uses its chosen model without parent history or foreground changes",
+		firstRequest?.model === RETIRED_MODEL && !firstRequest.hasParentMark && c.state.model?.id === MODEL_ID,
+		JSON.stringify(firstRequest),
+	);
 	if (createdConv?.id) {
 		c.send({ type: "dismiss_conversation", id: createdConv.id, force: true });
 		await sleep(120);
@@ -1748,8 +1901,26 @@ try {
 			!JSON.stringify(c.state.messages ?? "").includes("PARENT_MARK"),
 		JSON.stringify({ sid: c.state.sessionId, file: c.state.sessionFile }),
 	);
+	check("pending member inherits the dispatcher model by default", c.state.model?.id === MODEL_ID);
+	const readSettings = () => {
+		const file = join(agentDir, "settings.json");
+		const cfg = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+		return JSON.stringify([cfg.defaultThinkingLevel, cfg.modelThinkingLevels]);
+	};
+	const thinkingBefore = readSettings();
+	c.send({ type: "set_model", modelId: `mock/${MEMBER_MODEL}` });
+	await c.waitState((s) => s.model?.id === MEMBER_MODEL, 6000);
+	c.send({ type: "set_thinking", level: "low" });
+	await c.waitState((s) => s.thinkingLevel === "low", 6000);
 	c.send({ type: "switch_session", path: parent.path });
 	await c.waitState((s) => s.sessionFile === parent.path, 10000);
+	const projectState = readFileSync(join(dataDir, "client-state.json"), "utf8");
+	check(
+		"member picker changes leave parent and project/global preferences alone",
+		c.state.model?.id === MODEL_ID &&
+			!projectState.includes(`mock/${MEMBER_MODEL}`) &&
+			readSettings() === thinkingBefore,
+	);
 	const p1Redispatch = await c.command(
 		{
 			kind: "dispatch",
@@ -1772,6 +1943,19 @@ try {
 		JSON.stringify(p1RedispatchTask),
 	);
 	const p1Transcript = existsSync(p1Path) ? readFileSync(p1Path, "utf8") : "";
+	const lastLevel = (transcript) =>
+		transcript
+			.split("\n")
+			.filter(Boolean)
+			.map((line) => JSON.parse(line))
+			.filter((e) => e.type === "thinking_level_change")
+			.at(-1)?.thinkingLevel;
+	check(
+		"picker changes before the first assistant message survive reopening a pending member",
+		readLog()
+			.filter((l) => l.marker === "TASK_AFTER_PRE_STOP")
+			.at(-1)?.model === MEMBER_MODEL && lastLevel(p1Transcript) === "low",
+	);
 	check(
 		"re-dispatched member file contains only the new task input, not the failed first one",
 		p1Transcript.includes("TASK_AFTER_PRE_STOP") &&
@@ -1798,6 +1982,12 @@ try {
 		title: "第二次任务",
 	});
 	const p1SecondTask = await taskStatus(c, p1Second.result?.taskId);
+	check(
+		"later dispatch restores the persisted member model and thinking level",
+		readLog()
+			.filter((l) => l.marker === "TASK_AFTER_PRE_STOP")
+			.at(-1)?.model === MEMBER_MODEL && lastLevel(readFileSync(p1Path, "utf8")) === "low",
+	);
 	check(
 		"later task gets a distinct inputEntryId",
 		p1SecondTask?.status === "succeeded" &&
@@ -1835,20 +2025,30 @@ try {
 	await sleep(250);
 	check("restart-flow unstarted member file is not persisted yet", !!p2Path && !existsSync(p2Path), p2Path);
 
+	const beforeAI = new Set((await c.snapshot(projDir)).tasks.map((t) => t.taskId));
 	c.send({ type: "prompt", text: `AI_DISPATCH_TEST child=${member.sessionId}` });
-	await c.waitState((s) => JSON.stringify(s.messages ?? "").includes("AI_DONE") && !s.isStreaming, 30000);
+	await c.waitState(
+		(s) => JSON.stringify(s.messages ?? "").includes("AI_DONE_" + member.sessionId) && !s.isStreaming,
+		30000,
+	);
+	const aiHistory = readLog().find((l) => l.marker === "DISPATCH_RESULTS" && l.sid === member.sessionId);
+	check(
+		"AI finds previous tasks via collab_list and reuses the current link",
+		aiHistory?.dispatched === true &&
+			aiHistory.history.some((t) => t.taskId === steerTaskId) &&
+			aiHistory.history.every((t) => !t.text && !t.instruction && !t.resultEntryId),
+		JSON.stringify(aiHistory),
+	);
 	let aiTask;
 	for (let i = 0; i < 120; i++) {
 		const snap = await c.snapshot(projDir);
-		aiTask = snap.tasks.find(
-			(t) => t.title.includes("AI 派发任务") || (t.taskId !== taskId && t.title.length > 0 && t.status === "succeeded"),
-		);
+
 		const exact = snap.tasks.find(
 			(t) =>
 				t.targetSessionId === member.sessionId &&
 				t.status === "succeeded" &&
-				t.taskId !== taskId &&
-				t.taskId !== ackSlow.result?.taskId,
+				t.title === "AI 派发任务" &&
+				!beforeAI.has(t.taskId),
 		);
 		if (exact) {
 			aiTask = exact;
@@ -1909,6 +2109,10 @@ try {
 	// Restart server: relation + completed task results persist; dispatch again to the
 	// closed member still works and keeps the original history.
 	await stopServer(server);
+	const modelFile = join(agentDir, "models.json");
+	const config = JSON.parse(readFileSync(modelFile, "utf8"));
+	config.providers.mock.models = config.providers.mock.models.filter((m) => m.id !== RETIRED_MODEL);
+	writeFileSync(modelFile, JSON.stringify(config));
 	server = startServer();
 	const c2 = await connect("collab-flow-client-2");
 	await c2.waitState(() => true);
@@ -1935,6 +2139,19 @@ try {
 		"relation and completed task survive server restart",
 		snapRestart.links.some((l) => l.childSessionId === member.sessionId) &&
 			snapRestart.tasks.some((t) => t.taskId === taskId && t.status === "succeeded"),
+	);
+	const unavailable = await c2.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: createdSid,
+		instruction: "TASK_RETIRED_MODEL",
+	});
+	check(
+		"removing a saved model prevents silent fallback on re-dispatch",
+		!unavailable.ok &&
+			/模型|model/i.test(unavailable.error) &&
+			!readLog().some((l) => l.marker === "TASK_RETIRED_MODEL"),
+		JSON.stringify(unavailable),
 	);
 	const ackRestartPending = await c2.command(
 		{
@@ -1972,6 +2189,11 @@ try {
 			readFileSync(p2Path, "utf8").includes("TASK_AFTER_RESTART_NEW_PENDING") &&
 			readFileSync(p2Path, "utf8").includes("RESTART_NEW_PENDING_OK"),
 		p2Path,
+	);
+	check(
+		"collab_create model and thinking overrides survive restart before the first assistant message",
+		readLog().find((l) => l.marker === "TASK_AFTER_RESTART_NEW_PENDING")?.model === MEMBER_MODEL &&
+			lastLevel(readFileSync(p2Path, "utf8")) === "high",
 	);
 	const p2FailedAfterRestart = await c2.command({ kind: "task", taskId: p2TaskId });
 	check(
@@ -2055,7 +2277,21 @@ try {
 	cMain.send({ type: "switch_session", path: parent.path });
 	await cMain.waitState((s) => s.sessionFile === parent.path, 10000);
 	cMain.send({ type: "prompt", text: `AI_DISPATCH_TEST child=${readerSession.sessionId}` });
-	await cMain.waitState((s) => JSON.stringify(s.messages ?? "").includes("AI_DONE") && !s.isStreaming, 30000);
+	await cMain.waitState(
+		(s) => JSON.stringify(s.messages ?? "").includes("AI_DONE_" + readerSession.sessionId) && !s.isStreaming,
+		30000,
+	);
+	const restarted =
+		readLog()
+			.filter((l) => l.marker === "AI_DISPATCH_TEST")
+			.at(-1)?.tools ?? [];
+	check(
+		"members-only survives restart",
+		restarted.includes("collab_create") &&
+			!restarted.includes("subagent_spawn") &&
+			readLog().some((l) => l.marker === "DISPATCH_RESULTS" && l.sid === readerSession.sessionId && l.dispatched),
+		JSON.stringify(restarted),
+	);
 	await sleep(300);
 	const aiReqAfterRestart = readLog()
 		.reverse()

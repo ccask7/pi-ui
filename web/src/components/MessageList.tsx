@@ -263,10 +263,18 @@ export function MessageList({
 	/** 会话内搜索栏（Ctrl+F / Cmd+F）。 */
 	const [searchOpen, setSearchOpen] = useState(false);
 	/** Persisted messages + the live assistant message, without the finalize overlap. */
-	const visibleStreamingMessage = useMemo(
+	const currentStreamingMessage = useMemo(
 		() => reconcileStreamingMessage(state.messages, state.streamingMessage),
 		[state.messages, state.streamingMessage],
 	);
+	/** 自动重试会先从权威快照撤掉失败 attempt；保留最后一份流式内容作为
+	 *  重试等待期间的视觉占位（不带错误态），避免长回复瞬间塌缩成 scrollTop=0。
+	 *  新 attempt 到达或重试结算后立即回到权威消息，不影响转录与最终错误。 */
+	const lastStreamingRef = useRef<UiMessage | null>(null);
+	if (currentStreamingMessage) lastStreamingRef.current = currentStreamingMessage;
+	const visibleStreamingMessage = state.retry
+		? (currentStreamingMessage ?? lastStreamingRef.current)
+		: currentStreamingMessage;
 	// Collaboration dispatch overlay: show the task instruction from the moment
 	// dispatch is accepted until the task's own formal user message appears.
 	const collabOverlay = useMemo(() => {

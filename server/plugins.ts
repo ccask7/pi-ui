@@ -18,7 +18,7 @@
  */
 import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { existsSync, readFileSync, renameSync, rmSync, watch as fsWatch, writeFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import type {
 	ServerMessage,
@@ -360,16 +360,20 @@ export interface PluginToolBinding {
  *  "collaboration" permission family. Every call is scoped to the calling
  *  conversation's binding (the model never passes a parent id it could forge). */
 export interface PluginCollaborationHost {
-	list(binding: PluginToolBinding | undefined, toolCallId?: string): Promise<unknown>;
+	list(
+		binding: PluginToolBinding | undefined,
+		toolCallId?: string,
+		query?: { linkId?: string; beforeTaskId?: string },
+	): Promise<unknown>;
 	create(
 		binding: PluginToolBinding | undefined,
 		toolCallId: string | undefined,
-		args: { name: string; instruction: string },
+		args: { name: string; instruction: string; model?: string; thinkingLevel?: string },
 	): Promise<unknown>;
 	dispatch(
 		binding: PluginToolBinding | undefined,
 		toolCallId: string | undefined,
-		args: { childSessionId: string; instruction: string; title?: string },
+		args: { childSessionId: string; linkId?: string; instruction: string; title?: string },
 	): Promise<unknown>;
 	steer(
 		binding: PluginToolBinding | undefined,
@@ -1583,6 +1587,16 @@ function resolveSettingsValues(
 	return { values, sources };
 }
 
+export type CollabDispatchMode = "native" | "collaboration" | "both";
+
+// Read the original checkbox without rewriting the user's plugin storage on startup.
+// A current value always wins, including when an older client submits both fields.
+function migrateCollabSettings(id: string, values: Record<string, unknown>): Record<string, unknown> {
+	if (id !== "session-collab" || typeof values?.enableDispatch !== "boolean") return values;
+	const { enableDispatch, ...rest } = values;
+	return { ...rest, dispatchMode: rest.dispatchMode ?? (enableDispatch ? "collaboration" : "native") };
+}
+
 /** 从 <pluginDir>/storage.json 读 settings 存值，按 schema 并默认值。
  *  secret 字段不返回明文：有 secrets 时返回有无（布尔），调用方是浏览器；
  *  插件运行时要真值请用 runtimeSettingsValues。 */
@@ -1590,7 +1604,7 @@ function readStoredSettings(dir: string): Record<string, unknown> {
 	try {
 		const parsed = JSON.parse(readFileSync(join(dir, "storage.json"), "utf8")) as Record<string, unknown>;
 		if (parsed && typeof parsed === "object" && parsed.settings && typeof parsed.settings === "object") {
-			return parsed.settings as Record<string, unknown>;
+			return migrateCollabSettings(basename(dir), parsed.settings as Record<string, unknown>);
 		}
 	} catch {
 		/* 无存储文件 = 全默认 */
@@ -1753,6 +1767,13 @@ export class PluginManager {
 	toolBindingProvider: ((toolCallId: string) => PluginToolBinding | null) | undefined = undefined;
 	/** 由 index.ts 注入：会话协作宿主（受 permissions "collaboration" 门控）。 */
 	collaborationProvider: PluginCollaborationHost | undefined = undefined;
+	private dispatchMode: CollabDispatchMode = "native";
+	get collaborationDispatchMode(): CollabDispatchMode {
+		return this.disabled.has("session-collab") ? "native" : this.dispatchMode;
+	}
+	private setDispatchMode(value: unknown): void {
+		this.dispatchMode = value === "collaboration" || value === "both" ? value : "native";
+	}
 	/** 由 index.ts 注入：按 clientId + conversationId + messageId 精确读取消息。 */
 	conversationMessageProvider:
 		((conversationId: string, messageId: string, clientId?: string) => PluginConversationMessage | null) | undefined =
@@ -1959,8 +1980,15 @@ export class PluginManager {
 					"plugins.settings.no.declarative",
 				),
 			};
-		const { error, clean } = saveSettingsValues(dir, schema, values, lang, new PluginSecrets(this.dataDir, dir));
+		const { error, clean } = saveSettingsValues(
+			dir,
+			schema,
+			migrateCollabSettings(pluginId, values),
+			lang,
+			new PluginSecrets(this.dataDir, dir),
+		);
 		if (error) return { error };
+		if (pluginId === "session-collab") this.setDispatchMode(clean.dispatchMode);
 		// 通知插件（异常隔离）
 		for (const h of this.loaded.get(pluginId)?.settingsHandlers ?? []) {
 			try {
@@ -2844,6 +2872,8 @@ export class PluginManager {
 		const l = lang?.() ?? "en";
 		const found = await this.scan(lang);
 		const byId = new Map(found.map((f) => [f.id, f]));
+		if (!this.loaded.has("session-collab"))
+			this.setDispatchMode(byId.get("session-collab")?.settingsValues?.dispatchMode);
 		const scannedIds = new Set(byId.keys());
 		// P2-8：依赖拓扑排序激活（被依赖者先行；决定启动时机的是依赖，不是目录顺序）。
 		// 边只连本次扫描里存在的对端；缺失的对端由 activate 点名拒绝。环上节点直接拒。
@@ -3056,7 +3086,11 @@ export class PluginManager {
 				// overlay 先读先洗，警告进诊断（英文短句，随清单下发）；secret 永不来自 overlay。
 				const settingsSchemaForScan = parseSettingsSchema(m.settings);
 				const overlayFileForScan = readSettingsOverlayFile(this.dataDir, name);
-				const overlayForScan = cleanOverlaySettings(settingsSchemaForScan, overlayFileForScan.raw, "en");
+				const overlayForScan = cleanOverlaySettings(
+					settingsSchemaForScan,
+					migrateCollabSettings(name, overlayFileForScan.raw),
+					"en",
+				);
 				for (const w of [...overlayFileForScan.warnings, ...overlayForScan.warnings]) uiDiags.push(`override: ${w}`);
 				const resolvedSettingsForScan = resolveSettingsValues(
 					settingsSchemaForScan,
@@ -3988,12 +4022,12 @@ export class PluginManager {
 				return effects.add(`agentTool:${String(tool?.name ?? "?")}`, off);
 			},
 			collaboration: {
-				list: (binding, toolCallId) => {
+				list: (binding, toolCallId, query) => {
 					if (!can("collaboration"))
 						return Promise.resolve({ ok: false, errorCode: "FORBIDDEN", error: '插件未声明能力 "collaboration"' });
 					if (!self.collaborationProvider)
 						return Promise.resolve({ ok: false, errorCode: "DISABLED", error: "宿主未接入会话协作" });
-					return Promise.resolve(self.collaborationProvider.list(binding, toolCallId)).catch((err) => ({
+					return Promise.resolve(self.collaborationProvider.list(binding, toolCallId, query)).catch((err) => ({
 						ok: false,
 						errorCode: "STORAGE_ERROR",
 						error: (err as Error).message,
@@ -4008,6 +4042,8 @@ export class PluginManager {
 						self.collaborationProvider.create(binding, toolCallId, {
 							name: String((args as { name?: unknown })?.name ?? ""),
 							instruction: String((args as { instruction?: unknown })?.instruction ?? ""),
+							model: args?.model,
+							thinkingLevel: args?.thinkingLevel,
 						}),
 					).catch((err) => ({ ok: false, errorCode: "STORAGE_ERROR", error: (err as Error).message }));
 				},
@@ -4019,6 +4055,7 @@ export class PluginManager {
 					return Promise.resolve(
 						self.collaborationProvider.dispatch(binding, toolCallId, {
 							childSessionId: String((args as { childSessionId?: unknown })?.childSessionId ?? ""),
+							...(typeof args?.linkId === "string" ? { linkId: args.linkId } : {}),
 							instruction: String((args as { instruction?: unknown })?.instruction ?? ""),
 							...(typeof (args as { title?: unknown })?.title === "string"
 								? { title: String((args as { title: string }).title) }
@@ -4307,7 +4344,7 @@ export class PluginManager {
 				// P2-9：运行时视角同样走三层合并（警告已在 scan 落诊断，这里静默用值）。
 				const schema = info.settingsSchema ?? [];
 				const overlayFile = readSettingsOverlayFile(self.dataDir, info.id);
-				const overlay = cleanOverlaySettings(schema, overlayFile.raw, "en");
+				const overlay = cleanOverlaySettings(schema, migrateCollabSettings(info.id, overlayFile.raw), "en");
 				return runtimeSettingsValues(dir, schema, secrets, overlay.values);
 			},
 			onSettingsChanged: (h) => {

@@ -1434,7 +1434,8 @@ body.rp-resizing .rp-sash.dragging::after {
 	padding: 7px 9px;
 }
 /* 点击历史会话立即给出目标反馈（已确认 active 状态等快照成功后再切换）。 */
-.session-item.pending {
+.chat-tabs .chat-tab.pending,
+.lp-tree-session-row .session-item.pending {
 	background: color-mix(in srgb, var(--accent) 12%, transparent);
 	color: var(--text);
 	box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 35%, transparent);
@@ -2190,7 +2191,7 @@ button.session-item.elsewhere-item.confirm {
 	.lp-tree-project .lp-tree-children {
 		margin-left: 12px;
 	}
-	.session-meta:not(:has(.lp-status)):not(:has(.lp-status-icon)):not(:has(.collab-status-icon)) {
+	.session-meta:not(:has(.lp-status, .lp-status-icon, .collab-status-icon, .session-pending-spinner)) {
 		display: none;
 	}
 	.session-meta {
@@ -15542,87 +15543,256 @@ body {
 }
 
 /* ---- 会话协作（session-collab） ---- */
-.lp-collab-group {
+.coop-tab-row {
 	display: flex;
-	flex-direction: column;
+	flex: none;
+	align-items: stretch;
+	min-width: 0;
 }
-.lp-collab-root {
-	position: relative;
-	display: flex;
-	flex-direction: column;
+.view-pane:has(> .panel-rail-right) .coop-tab-row:has(.coop-launch) {
+	padding-right: 40px;
 }
-.lp-collab-root > .lp-row {
-	padding-left: 18px;
+.view-pane:has(> .panel-rail-left) .coop-tab-row {
+	padding-left: 40px;
 }
-.lp-collab-toggle {
-	position: absolute;
-	left: 2px;
-	top: 7px;
-	z-index: 2;
-	width: 16px;
-	height: 18px;
+.coop-tab-row .chat-tabs {
+	min-width: 0;
+	flex: 1;
+}
+.coop-launch,
+.coop-panel button {
 	display: inline-flex;
 	align-items: center;
 	justify-content: center;
-	padding: 0;
-	border: none;
+	gap: 5px;
+	border: 0;
 	background: transparent;
 	color: var(--text-dim);
+	font: inherit;
 	cursor: pointer;
 }
-.lp-collab-toggle:hover {
-	color: var(--text);
+.coop-launch {
+	padding: 0 11px;
+	font-size: 12px;
+	border-bottom: 1px solid var(--border-soft);
+	border-left: 1px solid var(--border-soft);
+	flex: none;
+	min-height: 32px;
 }
-.lp-collab-root:has(.lp-collab-count) > .lp-row {
-	padding-left: 28px;
+.coop-launch span {
+	border-radius: 10px;
+	padding: 1px 6px;
+	background: var(--bg-elev2);
+	font-size: 11px;
+	font-variant-numeric: tabular-nums;
+}
+.coop-launch.selected,
+.coop-launch:hover,
+.coop-launch span.active,
+.coop-panel button:hover:not(:disabled) {
+	background: var(--accent-soft);
+	color: var(--accent);
+}
+.coop-launch.pending span,
+.lp-collab-count.pending {
+	color: var(--amber);
+	background: color-mix(in srgb, var(--amber) 14%, transparent);
+}
+.panel.coop-panel {
+	width: clamp(272px, 24vw, 396px);
+	border: none;
+	border-left: 1px solid var(--border);
+	font-size: 12px;
+	color: var(--text);
+	overflow: hidden;
+}
+.coop-panel > header,
+.coop-line,
+.coop-status,
+.coop-actions {
+	display: flex;
+	gap: 6px;
+	align-items: center;
+}
+.coop-panel > header {
+	padding: 10px 12px;
+	border-bottom: 1px solid var(--border-soft);
+	font-size: 13px;
+}
+.coop-panel > header > button {
+	margin-left: auto;
+}
+.coop-panel button {
+	border-radius: 5px;
+	padding: 5px 7px;
+}
+.coop-panel button:disabled {
+	opacity: 0.54;
+	cursor: default;
+}
+.coop-panel svg,
+.coop-launch svg {
+	width: 15px;
+	height: 15px;
+	flex: none;
+}
+.coop-scroll {
+	min-height: 0;
+	flex: 1;
+	overflow: auto;
+	scrollbar-width: thin;
+	padding: 12px;
+}
+.coop-card {
+	border: 1px solid var(--border-soft);
+	border-radius: 10px;
+	padding: 10px;
+	margin-bottom: 10px;
+	background: var(--bg-elev);
+	overflow-wrap: anywhere;
+}
+.coop-card.pending {
+	border-color: var(--amber);
+}
+.coop-panel .coop-line {
+	justify-content: space-between;
+}
+.coop-panel .coop-name {
+	color: var(--text);
+	font-size: 13px;
+	font-weight: 600;
+	text-align: left;
+	padding: 3px;
+	min-width: 0;
+}
+.coop-name svg {
+	color: var(--text-dim);
+	width: 13px;
+}
+.coop-status {
+	white-space: nowrap;
+	color: var(--text-dim);
+	font-size: 11px;
+	flex: none;
+}
+.coop-status > svg:not(.collab-status-icon) {
+	color: var(--green);
+}
+.coop-panel .coop-summary {
+	margin: 5px 0;
+	text-align: left;
+	padding: 4px;
+	justify-content: flex-start;
+	line-height: 1.5;
+}
+.coop-actions {
+	flex-wrap: wrap;
+	margin-top: 6px;
+	gap: 3px;
+}
+.coop-panel .accent,
+.coop-panel .primary {
+	color: var(--accent);
+	background: var(--accent-soft);
+}
+.coop-panel .coop-create {
+	color: var(--text);
+	border: 1px solid var(--border);
+	padding: 9px;
+	margin: 10px 12px;
+	border-radius: 8px;
+}
+.coop-form input,
+.coop-form textarea,
+.coop-card select {
+	display: block;
+	background: var(--bg);
+	color: var(--text);
+	font: inherit;
+	line-height: 1.6;
+	border-radius: 6px;
+	padding: 6px;
+	border: 1px solid var(--border);
+	margin-top: 8px;
+	width: 100%;
+	box-sizing: border-box;
+}
+.coop-card select {
+	text-overflow: ellipsis;
+}
+.coop-form textarea {
+	resize: vertical;
+	min-height: 75px;
+}
+.coop-form {
+	border-color: var(--accent);
+}
+.coop-model-options {
+	display: grid;
+	grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
+	gap: 8px;
+	margin-top: 8px;
+	color: var(--text-dim);
+}
+.coop-model-options select {
+	margin-top: 3px;
+}
+.coop-warning {
+	padding: 8px;
+	color: var(--red);
+	overflow-wrap: anywhere;
+}
+.coop-detail {
+	color: var(--text-dim);
+	padding: 6px 4px;
+}
+.coop-detail pre {
+	color: var(--text);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	font: inherit;
+	line-height: 1.65;
+	max-height: 40vh;
+	overflow: auto;
+	margin: 6px 0 12px;
+}
+.coop-empty {
+	line-height: 1.8;
+	color: var(--text-dim);
+	padding: 12px;
+}
+.coop-chips {
+	font-size: 12px;
+	color: var(--text-dim);
+	align-items: center;
+}
+.coop-chips .attach-chip {
+	max-width: 100%;
+	overflow-wrap: anywhere;
+	color: var(--accent);
+	background: var(--accent-soft);
+}
+.lp-collab-root {
+	position: relative;
+}
+.lp-collab-root > .lp-row {
+	padding-left: 23px;
 }
 .lp-collab-count {
 	position: absolute;
-	left: 11px;
-	top: 2px;
-	min-width: 13px;
-	height: 13px;
-	padding: 0 3px;
+	left: 4px;
+	top: 50%;
+	transform: translateY(-50%);
+	min-width: 14px;
+	height: 14px;
 	display: inline-grid;
 	place-items: center;
-	border: 1px solid var(--border);
-	border-radius: 7px;
-	background: var(--bg-elev2);
-	color: var(--text-dim);
-	font-size: 9.5px;
-	line-height: 1;
-	font-variant-numeric: tabular-nums;
-	pointer-events: none;
-}
-.lp-collab-running-count {
-	display: none;
-}
-.lp-collab-member {
-	padding-left: 22px;
-}
-.lp-collab-member .session-item {
-	font-size: 12px;
-}
-.lp-collab-task-status {
-	font-size: 11px;
-	color: var(--text-dim);
-	white-space: nowrap;
-}
-.lp-collab-task-status.running,
-.lp-collab-task-status.starting {
+	background: var(--accent-soft);
 	color: var(--accent);
-}
-.lp-collab-task-status.failed,
-.lp-collab-task-status.interrupted {
-	color: var(--red);
-}
-.lp-collab-task-status.succeeded {
-	color: var(--green);
-}
-.lp-collab-task-status.pending-approval,
-.lp-collab-task-status.pending-question,
-.lp-collab-task-status.pending-retry {
-	color: var(--amber);
+	border-radius: 8px;
+	pointer-events: none;
+	font-size: 10px;
+	z-index: 1;
 }
 .lp-collab-banner,
 .lp-collab-error {

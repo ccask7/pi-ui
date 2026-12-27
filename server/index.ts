@@ -1247,6 +1247,7 @@ const collabService =
 		? service.initCollaboration({
 				dataDir: DATA_DIR,
 				isEnabled: () => !pluginMgr.disabledIds().includes("session-collab"),
+				dispatchMode: () => pluginMgr.collaborationDispatchMode,
 			})
 		: undefined;
 function broadcastCollabMessage(msg: ServerMessage): void {
@@ -1326,6 +1327,8 @@ async function handleCollabCommand(
 					name: command.name,
 					instruction: command.instruction ?? "",
 					title: command.name,
+					model: command.model,
+					thinkingLevel: command.thinkingLevel,
 					requestKey: `ui:${requestId}`,
 					actor,
 				});
@@ -1358,6 +1361,7 @@ async function handleCollabCommand(
 					cwd,
 					parentSessionId: command.parentSessionId,
 					childSessionId: command.childSessionId,
+					linkId: command.linkId,
 					instruction: command.instruction,
 					...(command.title ? { title: command.title } : {}),
 					requestKey: `ui:${requestId}`,
@@ -1379,6 +1383,29 @@ async function handleCollabCommand(
 			case "task": {
 				const r = await collab.taskDetail({ cwd, taskId: command.taskId, actor });
 				ack(r);
+				return;
+			}
+			case "progress": {
+				const r = await collab.status({ cwd, taskId: command.taskId, actor });
+				if (r.ok && r.task && service instanceof AgentService) {
+					r.text = service.collabProgress(cwd, r.task.targetSessionId, r.task.taskId);
+				}
+				ack(r);
+				return;
+			}
+			case "send_results": {
+				const client = service instanceof AgentService ? service.get(clientId) : undefined;
+				const target = () => client?.collabPromptTarget(cwd, command.conversationId, command.parentSessionId);
+				const origin = target();
+				const stale = () =>
+					ack({ ok: false, errorCode: "INVALID", error: "主会话已切换，请重新发送 / Parent session changed" });
+				if (!client || !origin || !Object.is(client, cs)) return stale();
+				const r = await collab.prepareResultPrompt(cwd, command.parentSessionId, command.taskIds, command.text);
+				if (!r.ok || !r.text) return ack(r);
+				if (service.get(clientId) !== client || target() !== origin) return stale();
+				// prompt captures its target synchronously. Never wait for model completion in the composer.
+				void cs.prompt(r.text, command.attachments, command.queue);
+				ack({ ok: true });
 				return;
 			}
 			case "result": {
@@ -1756,7 +1783,8 @@ pluginMgr.toolBindingProvider = (toolCallId) =>
  *  the calling runtime's binding (never a model-supplied parent id). */
 pluginMgr.collaborationProvider = (() => {
 	const ctxOf = (binding: PluginToolBinding | undefined, toolCallId?: string) => {
-		if (!collabService) return { fail: { ok: false, errorCode: "DISABLED", error: "会话协作不可用" } as CollabResult };
+		if (!collabService || pluginMgr.collaborationDispatchMode === "native")
+			return { fail: { ok: false, errorCode: "DISABLED", error: "AI 协作派遣未启用" } as CollabResult };
 		if (!binding || !binding.conversationId || !binding.sessionId || !binding.cwd) {
 			return { fail: { ok: false, errorCode: "FORBIDDEN", error: "缺少调用者身份" } as CollabResult };
 		}
@@ -1778,11 +1806,16 @@ pluginMgr.collaborationProvider = (() => {
 		return { collab: collabService, cwd: binding.cwd, actor, requestKey, parentSessionId: binding.sessionId };
 	};
 	return {
-		list: async (binding) => {
+		list: async (binding, _toolCallId, query) => {
 			const c = ctxOf(binding);
 			if ("fail" in c && c.fail) return c.fail;
 			const x = c as Exclude<typeof c, { fail: CollabResult }>;
-			return await x.collab.list({ cwd: x.cwd, parentSessionId: x.parentSessionId, actor: x.actor });
+			const input = { cwd: x.cwd, parentSessionId: x.parentSessionId, actor: x.actor };
+			if (query?.linkId !== undefined)
+				return x.collab.history({ ...input, linkId: query.linkId, beforeTaskId: query.beforeTaskId });
+			if (query?.beforeTaskId !== undefined)
+				return { ok: false, errorCode: "INVALID", error: "查询历史需要成员关系 ID" };
+			return await x.collab.list(input);
 		},
 		create: async (binding, toolCallId, args) => {
 			const c = ctxOf(binding, toolCallId);
@@ -1794,6 +1827,8 @@ pluginMgr.collaborationProvider = (() => {
 				name: args.name,
 				instruction: args.instruction,
 				title: args.name,
+				model: args.model,
+				thinkingLevel: args.thinkingLevel,
 				requestKey: x.requestKey,
 				actor: x.actor,
 			});
@@ -1802,8 +1837,10 @@ pluginMgr.collaborationProvider = (() => {
 			const c = ctxOf(binding, toolCallId);
 			if ("fail" in c && c.fail) return c.fail;
 			const x = c as Exclude<typeof c, { fail: CollabResult }>;
+			if (!args.linkId) return { ok: false, errorCode: "INVALID", error: "请先用 collab_list 取得当前成员的 linkId" };
 			return await x.collab.dispatch({
 				cwd: x.cwd,
+				linkId: args.linkId,
 				parentSessionId: x.parentSessionId,
 				childSessionId: args.childSessionId,
 				instruction: args.instruction,

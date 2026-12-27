@@ -11,7 +11,7 @@ function message(id: string, role: string): UiMessage {
 	return { id, role, content: [{ type: "text", text: id }] };
 }
 
-function mountList() {
+function mountList(extraProps: Record<string, unknown> = {}) {
 	vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
 	vi.stubGlobal("fetch", async () => {
 		throw new Error("offline");
@@ -47,7 +47,8 @@ function mountList() {
 						liveOutputs,
 						toolStatuses,
 						toolsWrap: false,
-					}),
+						...extraProps,
+					} as never),
 				),
 			),
 		);
@@ -168,6 +169,40 @@ it("新正文只将同轮较早的正文转成阶段回复", () => {
 	expect(box.querySelectorAll(".msg-stage")).toHaveLength(1);
 	render(turns, { ...live, content: [{ type: "thinking", thinking: "..." }] });
 	expect(box.querySelector(".msg-stage")).toBeNull();
+});
+
+it("收纳栏与同轮正文之间不生成重复的更多按钮", () => {
+	const actions = [
+		{ id: "host:msg-edit-reask", label: "编辑重问", slot: "message.actions", source: "host", kind: "action" },
+		{ id: "host:msg-fork", label: "派生", slot: "message.actions", source: "host", kind: "action" },
+		{ id: "host:msg-rollback", label: "回滚", slot: "message.actions", source: "host", kind: "action" },
+	];
+	const { box, render } = mountList({ uiMessageActions: actions });
+	const user = message("u1", "user");
+	const process: UiMessage = {
+		id: "a-process",
+		role: "assistant",
+		timestamp: 1000,
+		content: [
+			{ type: "thinking", thinking: "检查中" },
+			{ type: "toolCall", id: "t1", name: "read", argumentsText: "{}" },
+		],
+	};
+	const final: UiMessage = {
+		id: "a-final",
+		role: "assistant",
+		timestamp: 2000,
+		content: [{ type: "text", text: "已经修复完成" }],
+	};
+	render([user, process, final]);
+	expect(box.querySelector('.msg-assistant[data-msg-id="a-process"] .activity-group')).not.toBeNull();
+	expect(box.querySelector('.msg-assistant[data-msg-id="a-process"] .msg-actions')).toBeNull();
+	expect(box.querySelector('.msg-assistant[data-msg-id="a-final"] .msg-actions')).not.toBeNull();
+	expect(box.querySelectorAll(".msg-assistant .msg-more")).toHaveLength(1);
+
+	// 只有过程、没有最终正文时仍需保留操作条（分支/回滚入口不能丢）。
+	render([user, process]);
+	expect(box.querySelector('.msg-assistant[data-msg-id="a-process"] .msg-more')).not.toBeNull();
 });
 
 it("空首帧保留等待提示，纯思考和工具调用只显示一组工作记录", () => {

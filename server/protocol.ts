@@ -445,7 +445,16 @@ export interface CollabProjectSnapshot {
 
 export type CollabCommand =
 	| { kind: "snapshot"; projectCwd: string }
-	| { kind: "create"; parentSessionId: string; name: string; instruction?: string; projectCwd?: string }
+	| {
+			kind: "create";
+			parentSessionId: string;
+			name: string;
+			instruction?: string;
+			projectCwd?: string;
+			/** One-time overrides. Omitted values follow the dispatcher at creation. */
+			model?: string;
+			thinkingLevel?: string;
+	  }
 	| {
 			kind: "attach";
 			parentSessionId: string;
@@ -458,6 +467,8 @@ export type CollabCommand =
 			kind: "dispatch";
 			parentSessionId: string;
 			childSessionId: string;
+			/** Current membership. Older UI clients may omit this. */
+			linkId?: string;
 			instruction: string;
 			title?: string;
 			projectCwd?: string;
@@ -465,7 +476,18 @@ export type CollabCommand =
 	| { kind: "steer"; taskId: string; instruction: string; projectCwd?: string }
 	| { kind: "stop"; taskId: string; projectCwd?: string }
 	| { kind: "task"; taskId: string; projectCwd?: string }
-	| { kind: "result"; taskId: string; projectCwd?: string };
+	| { kind: "result"; taskId: string; projectCwd?: string }
+	| { kind: "progress"; taskId: string; projectCwd: string }
+	| {
+			kind: "send_results";
+			projectCwd: string;
+			parentSessionId: string;
+			conversationId: string;
+			taskIds: string[];
+			text: string;
+			queue?: boolean;
+			attachments?: PromptAttachment[];
+	  };
 
 export type CollabErrorCode =
 	| "DISABLED"
@@ -2098,6 +2120,8 @@ export interface ProviderKeyInfo {
  *  (issue #140: the chat you are looking at must not be missing from the list;
  *  a blank new chat stays out). cwd lets the client group by project. */
 export interface ConversationSummary {
+	/** 新会话尚未进入历史列表时的排序时间。null 表示已有历史，旧服务端不传。 */
+	pendingHistorySince?: number | null;
 	/** 当前运行时的结束状态，不传失败原文。打开对话即清除未读标记。 */
 	sessionActivity?: "unread" | "failed";
 	id: string;
@@ -2565,7 +2589,7 @@ export type ServerMessage =
 	| { type: "scm_changed" }
 	/** Sent every ~2s so clients can detect half-open connections and display host metrics. */
 	| { type: "heartbeat"; hostMetrics?: UiHostMetrics }
-	| { type: "sessions"; sessions: SessionSummary[] }
+	| { type: "sessions"; path?: string; sessions: SessionSummary[] }
 	| { type: "project_sessions"; path: string; sessions: SessionSummary[] }
 	| { type: "archived_sessions"; sessions: SessionSummary[] }
 	| { type: "pinned_sessions"; sessions: SessionSummary[] }

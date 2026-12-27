@@ -8,6 +8,39 @@
 每个版本的内容按"实际合入该版本发布的提交"归档（以 `package.json` 的 version 变更提交为准），
 而不是按提交日期聚类——连续快速发布的 patch 版本以此为准最准确。
 
+## [0.0.23] — 2026-12-27
+
+### Added
+
+- 会话协作面板：主会话顶部「协作」入口在右侧展开当前项目成员面板，支持新建协作会话（可选成员模型与思考强度）、复用/关联成员、查看任务历史与运行进展、继续任务、补充或停止任务、查看异常原因；可将多份任务结果带入主会话输入框，确认后一次性发送（每次最多 8 份，单份沿用 8000 字符截断，发送前重新校验任务归属与目标会话，任一失效则拒绝整组并保留草稿）。
+- `@` 成员直接派发：输入框 `@` 候选包含直属协作成员，可直接派发文字任务（支持多位成员分别发送，不可与文件或结果引用混发；部分失败仅保留失败目标）。
+- `session-collab` 插件 AI 派遣方式改为 `native`（原生子代理）/ `collaboration`（协作成员）/ `both`（两者均可用），兼容旧 `enableDispatch` 配置迁移；新建成员支持可选 `model` 与 `thinkingLevel`。
+- 协议 v35：新增协作 `progress` / `send_results` 命令、任务历史分页（`linkId` / `beforeTaskId`），续派绑定 `linkId` 与 `childSessionId`，新建接口接收可选成员模型设置。
+- 协议 v36：`sessions` 下发所属项目路径 `path`，左栏、顶部标签与协作候选按项目关联历史、置顶和运行实例；新建运行实例在首次落盘前通过 `pendingHistorySince` 提供稳定活动时间。
+
+### Changed
+
+- 左栏会话导航重构：按规范化项目与 SDK 会话 ID 统一关联历史、置顶、运行实例与协作成员，成员收进协作面板，主会话旁显示运行数或待处理标记；未收到历史与空历史区分显示，切换等待请求按路径/实例 ID 兼容并保留已确认选中状态。
+- 输入框高度按当前会话可用空间动态限制，修复拉高或恢复 720px 后把消息区压成 0 的问题；草稿与等待状态按会话隔离，停止当前会话仅取消本会话待处理问卷与审批。
+- 自动重试等待期间保留最后一份流式内容，避免权威快照撤掉失败 attempt 时长回复塌陷并跳回顶部；纯过程消息挂载收纳栏后不再重复渲染消息操作条。
+- 协作增量按连接已接收的项目修订号排序，不依赖前端提交时序；协作设置切换后按现有工具设置恢复工具注册，旧调用失效。
+- 会话协作插件版本升至 0.4.0，面板、输入框和左栏交互改为宿主渲染；Vite 构建配置改用 Vite 8 `codeSplitting` 分包写法。
+
+### Fixed
+
+- 修复协作请求在连接中断或会话切换期间发送失败后一直等待的问题，失败统一返回错误并清理待处理项。
+- 修复旧协作关系在成员解除后仍可续派或读取旧任务、历史任务查询缺少关系校验、AI 协作派遣在 `native` 模式下仍暴露工具等问题。
+- 修复左栏仅置顶成员/无路径成员打开、选中成员手动折叠被状态刷新覆盖、置顶与项目区重复展示及新成员未落盘时的导航问题。
+- 修复协作任务详情未按打开的 `taskId` 订阅、终态未展示结果/失败原因及多会话消息分页与流式消息衔接问题。
+
+### i18n
+
+- 前端新增 50 条协作面板、派遣模式、成员模型、任务状态与引用文案（`zh`/`en` 同步；8 个扩展语言包缺 key 时自动回退英文）；服务端新增 2 条协作派遣限制提示。
+
+### Tests
+
+- 新增 `tests/collaboration-panel-test.mjs`、`tests/composer-resize-test.mjs`、`tests/left-panel-navigation-test.mjs`、`tests/unit/cancel-pending-interactions.test.ts`、`tests/unit/composer-layout.test.ts`、`tests/unit/left-panel-acceptance.test.ts`、`tests/unit/session-list.test.ts`；扩展 `tests/collaboration-flow-test.mjs`、`tests/unit/collaboration-service.test.ts`、`tests/unit/collaboration-ui-status.test.ts`、`tests/unit/left-panel-actions.test.ts`、`tests/unit/message-list.test.ts`、`tests/message-pagination-test.mjs`、`tests/subagent-thinking-test.mjs`、`tests/unit/plugin-settings.test.ts` 与插件协作单测。
+
 ## [0.0.22] — 2026-12-25
 
 ### Added
