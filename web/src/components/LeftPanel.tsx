@@ -26,6 +26,7 @@ import type {
 	SessionSummary,
 } from "../types";
 import { normalizeCollabCwd, type CollabAckMsg } from "../collab-client";
+import { canSteerTask, isActiveTask } from "../collab-workspace";
 import { resolveSessionStatus } from "../collab-status";
 import { CollabStatusIcon } from "./CollabStatusIcon";
 import {
@@ -604,9 +605,10 @@ export const LeftPanel = memo(function LeftPanel({
 							.filter((x) => x.linkId === memberLink.linkId)
 							.sort((a, b) => b.createdAt - a.createdAt)[0];
 						if (latest) entries.push(mk("host:collab-task", t("collabViewTask"), 70));
-						const taskActive = !!latest && (latest.status === "running" || latest.status === "starting");
+						const taskActive = isActiveTask(latest);
 						if (taskActive) {
-							if (collabPluginActive) entries.push(mk("host:collab-steer", t("collabSteer"), 71));
+							if (collabPluginActive && canSteerTask(latest))
+								entries.push(mk("host:collab-steer", t("collabSteer"), 71));
 							entries.push(mk("host:collab-stop", t("collabStop"), 72));
 						}
 						// Detach only when no task is active (matches server-side BUSY rule).
@@ -712,7 +714,7 @@ export const LeftPanel = memo(function LeftPanel({
 					})();
 					return;
 				}
-				if (entry.id === "host:collab-steer" && latest) {
+				if (entry.id === "host:collab-steer" && latest && canSteerTask(latest)) {
 					setCollabInstruction("");
 					setCollabDialog({ kind: "steer", projectCwd, taskId: latest.taskId, title: latest.title });
 					return;

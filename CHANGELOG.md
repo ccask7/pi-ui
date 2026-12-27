@@ -14,8 +14,10 @@
 
 - 会话协作面板：主会话顶部「协作」入口在右侧展开当前项目成员面板，支持新建协作会话（可选成员模型与思考强度）、复用/关联成员、查看任务历史与运行进展、继续任务、补充或停止任务、查看异常原因；可将多份任务结果带入主会话输入框，确认后一次性发送（每次最多 8 份，单份沿用 8000 字符截断，发送前重新校验任务归属与目标会话，任一失效则拒绝整组并保留草稿）。
 - `@` 成员直接派发：输入框 `@` 候选包含直属协作成员，可直接派发文字任务（支持多位成员分别发送，不可与文件或结果引用混发；部分失败仅保留失败目标）。
+- `@` 直接派发支持「引用上一条回复」：从候选选择成员后可勾选引用主会话上一条已完成的 AI 回复（悬停预览，派发时由宿主按固定条目 ID 从当前分支取出完整正文，保留 Markdown/代码块，不含思考、工具调用与图片）；插件设置新增 `quoteLastReply` 控制默认勾选，引用失效时拒绝派发并保留草稿。
 - `session-collab` 插件 AI 派遣方式改为 `native`（原生子代理）/ `collaboration`（协作成员）/ `both`（两者均可用），兼容旧 `enableDispatch` 配置迁移；新建成员支持可选 `model` 与 `thinkingLevel`。
 - 协议 v35：新增协作 `progress` / `send_results` 命令、任务历史分页（`linkId` / `beforeTaskId`），续派绑定 `linkId` 与 `childSessionId`，新建接口接收可选成员模型设置。
+- 协议 v37：界面直接派发可携带 `reply` 引用标识，由宿主校验当前客户端、项目、主会话与前台实例后还原完整助手回复；`collab_wait` 支持 `timeoutMs: 0` 立即返回当前状态。
 - 协议 v36：`sessions` 下发所属项目路径 `path`，左栏、顶部标签与协作候选按项目关联历史、置顶和运行实例；新建运行实例在首次落盘前通过 `pendingHistorySince` 提供稳定活动时间。
 
 ### Changed
@@ -24,7 +26,7 @@
 - 输入框高度按当前会话可用空间动态限制，修复拉高或恢复 720px 后把消息区压成 0 的问题；草稿与等待状态按会话隔离，停止当前会话仅取消本会话待处理问卷与审批。
 - 自动重试等待期间保留最后一份流式内容，避免权威快照撤掉失败 attempt 时长回复塌陷并跳回顶部；纯过程消息挂载收纳栏后不再重复渲染消息操作条。
 - 协作增量按连接已接收的项目修订号排序，不依赖前端提交时序；协作设置切换后按现有工具设置恢复工具注册，旧调用失效。
-- 会话协作插件版本升至 0.4.0，面板、输入框和左栏交互改为宿主渲染；Vite 构建配置改用 Vite 8 `codeSplitting` 分包写法。
+- 会话协作插件版本升至 0.5.0，新增「默认引用上一条回复」插件设置，面板、输入框和左栏交互改为宿主渲染；Vite 构建配置改用 Vite 8 `codeSplitting` 分包写法。
 
 ### Fixed
 
@@ -32,14 +34,15 @@
 - 修复旧协作关系在成员解除后仍可续派或读取旧任务、历史任务查询缺少关系校验、AI 协作派遣在 `native` 模式下仍暴露工具等问题。
 - 修复左栏仅置顶成员/无路径成员打开、选中成员手动折叠被状态刷新覆盖、置顶与项目区重复展示及新成员未落盘时的导航问题。
 - 修复协作任务详情未按打开的 `taskId` 订阅、终态未展示结果/失败原因及多会话消息分页与流式消息衔接问题。
+- 修复协作任务在 `starting` 阶段允许补充指令、`collab_wait` 在 `timeoutMs: 0` 时仍等待并显示等待图标的问题；原生子代理创建时按任务首行设置标题，协作成员实例释放后立即刷新会话列表，避免顶部标签残留并支持从协作面板重新打开已释放成员。
 
 ### i18n
 
-- 前端新增 50 条协作面板、派遣模式、成员模型、任务状态与引用文案（`zh`/`en` 同步；8 个扩展语言包缺 key 时自动回退英文）；服务端新增 2 条协作派遣限制提示。
+- 前端新增 52 条协作面板、派遣模式、成员模型、任务状态、引用回复与引用失效文案（`zh`/`en` 同步；8 个扩展语言包缺 key 时自动回退英文）；服务端新增 2 条协作派遣限制提示。
 
 ### Tests
 
-- 新增 `tests/collaboration-panel-test.mjs`、`tests/composer-resize-test.mjs`、`tests/left-panel-navigation-test.mjs`、`tests/unit/cancel-pending-interactions.test.ts`、`tests/unit/composer-layout.test.ts`、`tests/unit/left-panel-acceptance.test.ts`、`tests/unit/session-list.test.ts`；扩展 `tests/collaboration-flow-test.mjs`、`tests/unit/collaboration-service.test.ts`、`tests/unit/collaboration-ui-status.test.ts`、`tests/unit/left-panel-actions.test.ts`、`tests/unit/message-list.test.ts`、`tests/message-pagination-test.mjs`、`tests/subagent-thinking-test.mjs`、`tests/unit/plugin-settings.test.ts` 与插件协作单测。
+- 新增 `tests/collaboration-panel-test.mjs`、`tests/composer-resize-test.mjs`、`tests/left-panel-navigation-test.mjs`、`tests/unit/cancel-pending-interactions.test.ts`、`tests/unit/composer-layout.test.ts`、`tests/unit/left-panel-acceptance.test.ts`、`tests/unit/session-list.test.ts`；扩展 `tests/collaboration-flow-test.mjs`、`tests/unit/collaboration-service.test.ts`、`tests/unit/collaboration-ui-status.test.ts`、`tests/unit/left-panel-actions.test.ts`、`tests/unit/message-list.test.ts`、`tests/message-pagination-test.mjs`、`tests/subagent-thinking-test.mjs`、`tests/unit/plugin-settings.test.ts` 与插件协作单测；补充引用上一条回复、启动中补充拒绝、零超时等待、成员释放后重开及原生子代理标题等回归。
 
 ## [0.0.22] — 2026-12-25
 

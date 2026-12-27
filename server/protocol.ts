@@ -470,6 +470,8 @@ export type CollabCommand =
 			/** Current membership. Older UI clients may omit this. */
 			linkId?: string;
 			instruction: string;
+			/** Pinned main-chat assistant entry for a direct @ assignment. Resolved by the host. */
+			reply?: { conversationId: string; entryId: string };
 			title?: string;
 			projectCwd?: string;
 	  }

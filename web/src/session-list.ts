@@ -46,9 +46,10 @@ export function switchPending(
 	);
 }
 
-/** 反向切换时，原实例可能已被释放。按文件打开可复用现有实例，也可重新打开。 */
+/** 反向切换或协作任务收尾时，原实例可能已被释放。已落盘的会话可按文件复用或重新打开。 */
 export function switchTarget(conv?: ConversationSummary, path?: string, sessionId?: string, returning = false) {
-	if (conv && !(returning && path && !conv.isSubagent && !conv.isEphemeral)) {
+	const byFile = returning || (conv?.lastRunKind === "collab" && conv.pendingHistorySince == null);
+	if (conv && !(byFile && path && !conv.isSubagent && !conv.isEphemeral)) {
 		return { type: "switch_conversation" as const, id: conv.id };
 	}
 	if (path) return { type: "switch_session" as const, path };

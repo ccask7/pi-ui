@@ -8,6 +8,7 @@
  * never trusts caller-supplied parent/child ids without checking the relation.
  */
 import { randomUUID } from "node:crypto";
+import { pick } from "../i18n.js";
 import type {
 	CollabAckPayload,
 	CollabErrorCode,
@@ -1182,7 +1183,13 @@ export class CollaborationService {
 		}
 	}
 
-	async steer(input: { cwd: string; taskId: string; instruction: string; actor: CollabActor }): Promise<CollabResult> {
+	async steer(input: {
+		cwd: string;
+		taskId: string;
+		instruction: string;
+		actor: CollabActor;
+		lang?: string;
+	}): Promise<CollabResult> {
 		const gated = await this.ensureEnabled();
 		if (gated) return gated;
 		const instruction = String(input.instruction ?? "").trim();
@@ -1191,7 +1198,14 @@ export class CollaborationService {
 		const task = st.tasks.find((t) => t.taskId === input.taskId);
 		const denied = this.authorizeTask(st, task, input.actor);
 		if (denied) return denied;
-		if (task!.status !== "running" && task!.status !== "starting") {
+		if (task!.status === "starting") {
+			return fail(
+				"BUSY",
+				pick(input.lang ?? "zh", "任务启动后才能补充指令", "Wait for the task to start before adding instructions."),
+				{ taskId: task!.taskId, status: task!.status },
+			);
+		}
+		if (task!.status !== "running") {
 			return fail("INVALID", "任务已结束，不能补充指令", { taskId: task!.taskId, status: task!.status });
 		}
 		const binding = this.bindingForTask(task!.taskId);
@@ -1518,7 +1532,9 @@ export class CollaborationService {
 		};
 		const first = collect();
 		if (first.done) return { ok: true, tasks: first.tasks };
-		const timeoutMs = Math.max(0, Math.min(Number(input.timeoutMs ?? 60_000) || 60_000, 10 * 60_000));
+		const requested = input.timeoutMs ?? 60_000;
+		const timeoutMs = Number.isFinite(requested) ? Math.max(0, Math.min(requested, 600_000)) : 60_000;
+		if (timeoutMs === 0 && !input.signal?.aborted) return { ok: true, tasks: first.tasks, timedOut: true };
 		const result = await new Promise<{ done: boolean; timedOut?: boolean; aborted?: boolean }>((resolve) => {
 			let settled = false;
 			let timer: ReturnType<typeof setTimeout> | null = null;

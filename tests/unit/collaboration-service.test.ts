@@ -187,6 +187,25 @@ function setup() {
 const user = { kind: "user" as const, clientId: "c1" };
 
 describe("collaboration service", () => {
+	it("zero timeout returns the current status without waiting for or canceling a task", async () => {
+		const t = setup();
+		try {
+			const target = { cwd: t.cwd, parentSessionId: "sess-A", childSessionId: "sess-B", actor: user };
+			await t.service.attach(target);
+			const { taskId } = await t.service.dispatch({ ...target, instruction: "检查", requestKey: "poll" });
+			const query = { cwd: t.cwd, taskIds: [taskId!], timeoutMs: 0, actor: user };
+			const abort = new AbortController();
+			const poll = t.service.wait({ ...query, signal: abort.signal });
+			// A nonblocking read has already settled, even if the caller cancels immediately.
+			abort.abort();
+			expect(await poll).toEqual({ ok: true, timedOut: true, tasks: [{ taskId, status: "running" }] });
+			await t.host.__complete("sess-B", "完成");
+			expect(await t.service.wait(query)).toEqual({ ok: true, tasks: [{ taskId, status: "succeeded" }] });
+		} finally {
+			t.cleanup();
+		}
+	});
+
 	it("scopes history pages and redispatch to the exact current membership", async () => {
 		const t = setup();
 		try {
@@ -696,6 +715,12 @@ describe("collaboration service", () => {
 				if (!taskId) await new Promise((r) => setTimeout(r, 5));
 			}
 			expect(taskId).toBeTruthy();
+			expect(await t.service.steer({ cwd: t.cwd, taskId, instruction: "不能提前补充", actor: actorA })).toMatchObject({
+				ok: false,
+				errorCode: "BUSY",
+				taskId,
+				status: "starting",
+			});
 			const stopped = await t.service.stop({ cwd: t.cwd, taskId, actor: actorA });
 			expect(stopped.ok).toBe(true);
 			expect(stopped.status).toBe("stopped");

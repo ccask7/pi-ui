@@ -199,6 +199,8 @@ let releaseOldRequest;
 const oldRequestGate = new Promise((resolve) => {
 	releaseOldRequest = resolve;
 });
+const nativeTitle = "TASK_TITLE_CHILD Review change";
+const nativeGate = Promise.withResolvers();
 const mock = createServer(async (req, res) => {
 	const url = new URL(req.url ?? "/", `http://127.0.0.1:${MOCK_PORT}`);
 	if (url.pathname.endsWith("/models")) {
@@ -247,6 +249,23 @@ const mock = createServer(async (req, res) => {
 		}),
 	);
 
+	if (lastUserText.includes("NATIVE_TITLE_PROBE")) {
+		if (turnToolTexts.length < 2) {
+			const call = hasToolResult
+				? toolCall(payload.model, "subagent_list", {})
+				: toolCall(payload.model, "subagent_spawn", { prompt: nativeTitle + "\nAdditional context" });
+			sse(res, [call, delta(payload.model, {}, "tool_calls")]);
+		} else {
+			note(JSON.stringify({ marker: "NATIVE_TITLE_LIST", text: turnToolTexts.at(-1) }));
+			sse(res, [delta(payload.model, { content: "NATIVE_TITLE_DONE" }), delta(payload.model, {}, "stop")]);
+		}
+		return;
+	}
+	if (lastUserText.includes(nativeTitle)) {
+		await nativeGate.promise;
+		sse(res, [delta(payload.model, { content: "CHILD_DONE" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
 	if (lastUserText.includes("RACE_OLD_SPAWN")) {
 		if (!hasToolResult) {
 			await oldRequestGate;
@@ -855,6 +874,18 @@ try {
 	);
 
 	// Background dispatch to an UNOPENED member while the foreground stays on C.
+	const trackMemberTab = () => {
+		c.received = c.received.filter((m) => m.type !== "conversations");
+		return async (label) => {
+			// The tab must be withdrawn by release, before the 800ms history refresh.
+			const frames = () => c.received.filter((m) => m.type === "conversations");
+			const hasMember = (m) => m.conversations.some((x) => x.sessionId === member.sessionId);
+			for (let i = 0; i < 20 && frames().length && hasMember(frames().at(-1)); i++) await sleep(20);
+			const lists = frames();
+			check(label, lists.some(hasMember) && !hasMember(lists.at(-1)), JSON.stringify(lists.map(hasMember)));
+		};
+	};
+	const checkCompletedTab = trackMemberTab();
 	c.updates = [];
 	const t0 = Date.now();
 	const ackDispatch = await c.command({
@@ -887,6 +918,7 @@ try {
 		await sleep(150);
 	}
 	check("background task succeeded without opening the member", bgTask?.status === "succeeded", JSON.stringify(bgTask));
+	await checkCompletedTab("normal completion removes the released background tab immediately");
 	check(
 		"collab updates carry canonical project identity",
 		c.updates.every((u) => u.projectCwd === canonicalCwd(projDir)),
@@ -985,6 +1017,22 @@ try {
 		);
 	};
 	await probeMode("DEFAULT", true, false);
+	c.send({ type: "prompt", text: "NATIVE_TITLE_PROBE" });
+	try {
+		await c.waitState((s) => JSON.stringify(s.messages).includes("NATIVE_TITLE_DONE") && !s.isStreaming, 12000);
+		const native = c.received
+			.filter((m) => m.type === "conversations")
+			.flatMap((m) => m.conversations.filter((x) => x.isSubagent));
+		check(
+			"the native subagent tab uses the prompt's first line from the first broadcast",
+			native.some((x) => x.isStreaming) && native.every((x) => x.title === nativeTitle),
+			JSON.stringify(native.map((x) => x.title)),
+		);
+		const listed = readLog().find((l) => l.marker === "NATIVE_TITLE_LIST")?.text;
+		check("subagent_list returns the same title before completion", listed?.includes(nativeTitle), listed);
+	} finally {
+		nativeGate.resolve();
+	}
 	c.send({ type: "prompt", text: "RACE_OLD_SPAWN" });
 	for (let i = 0; i < 100 && !readLog().some((l) => l.marker === "RACE_OLD_SPAWN"); i++) await sleep(50);
 	check(
@@ -1578,6 +1626,7 @@ try {
 	check("follow-up task succeeded", afterQTask?.status === "succeeded", JSON.stringify(afterQTask));
 
 	// --- Lifecycle: starting until real run_start, handled input, pre-start stop, input binding ---
+	const checkHandledTab = trackMemberTab();
 	const ackHandled = await c.command({
 		kind: "dispatch",
 		parentSessionId: parent.sessionId,
@@ -1599,7 +1648,7 @@ try {
 		handledTask?.status === "failed" && (handledTask?.errorCode === "NOT_STARTED" || !!handledTask?.errorMessage),
 		JSON.stringify(handledTask),
 	);
-	await sleep(250);
+	await checkHandledTab("intercepted input leaves no released member tab");
 	check("handled input never called the model", !readLog().some((l) => l.marker === "TASK_HANDLED_NO_START"));
 	const handledDetail = await c.command({ kind: "task", taskId: handledTaskId });
 	check(
@@ -1608,6 +1657,7 @@ try {
 		JSON.stringify(handledDetail),
 	);
 
+	const checkStoppedTab = trackMemberTab();
 	const ackSlowHook = await c.command({
 		kind: "dispatch",
 		parentSessionId: parent.sessionId,
@@ -1633,6 +1683,12 @@ try {
 			preDetail.result?.task?.status === "starting",
 		JSON.stringify(preDetail),
 	);
+	const earlySteer = await c.command({ kind: "steer", taskId: slowHookId, instruction: "STEER_TOO_EARLY" });
+	check(
+		"steering a starting task returns its status without sending a message",
+		!earlySteer.ok && earlySteer.errorCode === "BUSY" && earlySteer.result?.status === "starting",
+		JSON.stringify(earlySteer),
+	);
 	const stopPreStart = Date.now();
 	const stopPreAck = await c
 		.command({ kind: "stop", taskId: slowHookId }, 5000)
@@ -1655,6 +1711,7 @@ try {
 		stoppedPreTask?.status === "stopped",
 		JSON.stringify(stoppedPreTask),
 	);
+	await checkStoppedTab("stopping before startup removes the released member tab");
 	const ackAfterPreStop = await c.command({
 		kind: "dispatch",
 		parentSessionId: parent.sessionId,
@@ -1718,6 +1775,35 @@ try {
 
 	c.send({ type: "switch_session", path: parent.path });
 	await c.waitState((s) => s.sessionFile === parent.path, 10000);
+
+	const quoteSnapshot = await c.snapshot(projDir);
+	const quoteLink = quoteSnapshot.links.find((l) => l.childSessionId === member.sessionId);
+	const parentReply = c.state.messages.find((m) => m.role === "assistant");
+	const parentInput = c.state.messages.find((m) => m.role === "user");
+	check(
+		"restored main chat has stable IDs for reply selection",
+		!!(quoteLink && parentReply?.entryId && parentInput?.entryId),
+	);
+	for (const [reason, conversationId, entryId] of [
+		["wrong conversation", "other-conv", parentReply.entryId],
+		["missing entry", c.state.conversationId, "expired"],
+		["user message", c.state.conversationId, parentInput.entryId],
+	]) {
+		const refused = await c.command({
+			kind: "dispatch",
+			projectCwd: projDir,
+			linkId: quoteLink.linkId,
+			parentSessionId: parent.sessionId,
+			childSessionId: member.sessionId,
+			instruction: "QUOTE_MUST_NOT_FALL_BACK",
+			reply: { conversationId, entryId },
+		});
+		check("direct quote refuses " + reason, !refused.ok && refused.errorCode === "INVALID", JSON.stringify(refused));
+	}
+	check(
+		"an invalid quote never creates an unquoted task",
+		(await c.snapshot(projDir)).tasks.length === quoteSnapshot.tasks.length,
+	);
 
 	// --- P0: AI-created (never persisted) member stopped before start keeps its own identity ---
 	const findNewTaskByTitle = async (title, wantTerminal = false) => {

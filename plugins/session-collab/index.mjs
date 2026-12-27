@@ -110,7 +110,7 @@ const TOOLS = [
 		name: "collab_steer",
 		label: "补充协作指令",
 		description:
-			"Append an instruction to a task that is STILL RUNNING (taskId). Does not create a new task and does not affect other members.",
+			"Append an instruction to a task with status running (taskId). Wait until starting changes to running. Does not create a new task or affect other members.",
 		promptSnippet: "collab_steer — add instructions to a running collaboration task",
 		parameters: {
 			type: "object",
@@ -172,7 +172,10 @@ const TOOLS = [
 			type: "object",
 			properties: {
 				taskIds: { type: "array", items: { type: "string" }, description: "Task ids to wait for" },
-				timeoutMs: { type: "number", description: "Timeout in milliseconds (default 60000, max 600000)" },
+				timeoutMs: {
+					type: "number",
+					description: "Timeout in milliseconds (0 returns immediately, default 60000, max 600000)",
+				},
 			},
 			required: ["taskIds"],
 			additionalProperties: false,

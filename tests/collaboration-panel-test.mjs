@@ -19,6 +19,9 @@ const base = mkdtempSync(join(tmpdir(), "ccui-panel-"));
 const [cwd, data, agent] = ["project", "data", "agent"].map((dir) => join(base, dir));
 for (const dir of [cwd, data, agent]) mkdirSync(dir);
 const requests = [];
+const plan = ["PLAN_ALPHA", "步骤一".repeat(2800), "```ts\nconst exact = 42;\n```", "END_PLAN"].join("\n\n");
+const comparison = Promise.withResolvers();
+const busyMember = Promise.withResolvers();
 let release;
 const gate = new Promise((resolve) => {
 	release = resolve;
@@ -36,9 +39,9 @@ const mock = createServer(async (req, res) => {
 			.filter((m) => m.role === "user")
 			.map((m) => JSON.stringify(m.content))
 			.reverse()
-			.find((m) => /PARENT_|CHECK_A|CHECK_B|REPEAT|MULTI/.test(m)) ?? "";
+			.find((m) => /PARENT_|CHECK_A|CHECK_B|REPEAT|MULTI|执行/.test(m)) ?? "";
 	requests.push({ last, model, history: JSON.stringify(messages) });
-	const reply = last.includes("CHECK_A")
+	let reply = last.includes("CHECK_A")
 		? "RESULT_ALPHA"
 		: last.includes("CHECK_B")
 			? "RESULT_BETA"
@@ -46,6 +49,12 @@ const mock = createServer(async (req, res) => {
 				? "RESULT_AGAIN"
 				: "PARENT_REPLY";
 	if (reply === "RESULT_ALPHA") await gate;
+	if (last.includes("REPEAT_WAIT")) await busyMember.promise;
+	if (last.includes("PARENT_CONTINUE")) reply = plan;
+	if (last.includes("PARENT_COMPARE")) {
+		await comparison.promise;
+		reply = "UPDATED_PLAN";
+	}
 	res.writeHead(200, { "content-type": "text/event-stream" });
 	for (const [delta, finish_reason] of [
 		[{ content: reply }, null],
@@ -86,6 +95,16 @@ writeFileSync(
 	}),
 );
 writeFileSync(join(agent, "settings.json"), JSON.stringify({ defaultProvider: "mock", defaultModel: model }));
+mkdirSync(join(agent, "extensions"));
+writeFileSync(
+	join(agent, "extensions", "delay-input.ts"),
+	`export default function (pi: any) {
+		pi.on("input", async (event: any) => {
+			if (event.text === "CHECK_PRESTART") await new Promise(resolve => setTimeout(resolve, 5000));
+			return { action: "continue" };
+		});
+	}`,
+);
 const collabDir = join(data, "plugins", "session-collab");
 mkdirSync(collabDir, { recursive: true });
 const storage = join(collabDir, "storage.json");
@@ -130,6 +149,11 @@ try {
 		await input.fill(text);
 		await input.press("Enter");
 	};
+	const mention = async (name) => {
+		await input.fill("@" + name);
+		await page.locator(".slash-item").filter({ hasText: name }).first().click();
+	};
+	const quote = page.getByRole("checkbox", { name: "引用上一条回复", exact: true });
 	await page.locator(".coop-launch").waitFor();
 	// Migration and settings must work in the actual UI. The rest of this flow
 	// runs in native mode, including manual dispatch and @ reuse.
@@ -140,9 +164,13 @@ try {
 	await field.waitFor();
 	assert.equal(await field.inputValue(), "collaboration");
 	assert.deepEqual(await field.locator("option").allTextContents(), ["原生子代理", "协作成员", "两者均可用"]);
+	const defaultQuote = page.locator('.plugin-settings-field[data-key="quoteLastReply"] input');
+	assert(!(await defaultQuote.isChecked()));
+	await defaultQuote.check();
 	await field.selectOption("native");
 	await page.locator(".plugin-settings-form").filter({ has: field }).locator(".plugin-settings-save").click();
 	await until(() => JSON.parse(readFileSync(storage, "utf8")).settings.dispatchMode === "native");
+	assert.equal(JSON.parse(readFileSync(storage, "utf8")).settings.quoteLastReply, true);
 	await page.reload();
 	await page.locator(".coop-launch").waitFor();
 	await send("PARENT_START");
@@ -168,6 +196,9 @@ try {
 	};
 	await add("Critic", "CHECK_A", true);
 	await until(() => requests.some((r) => r.last.includes("CHECK_A")));
+	await cards.first().getByRole("button", { name: "补充指令" }).waitFor();
+	const criticTab = page.locator(".chat-tab-title").filter({ hasText: /^Critic$/ });
+	await criticTab.waitFor();
 	assert.equal(requests.at(-1).model, worker);
 	assert(!requests.at(-1).history.includes("PARENT_START"));
 	await cards.first().locator(".coop-summary").click();
@@ -176,20 +207,34 @@ try {
 	await until(() => requests.some((r) => r.last.includes("PARENT_CONTINUE")));
 	assert.equal(requests.at(-1).model, model);
 	assert(!requests.at(-1).history.includes("CHECK_A"));
+	await page.getByText("END_PLAN", { exact: true }).first().waitFor();
+	await mention("Critic");
+	assert(await quote.isChecked(), "plugin preference survives reload");
+	await send("REPEAT_BUSY");
+	await page
+		.getByText(/该成员已有进行中的协作任务/)
+		.first()
+		.waitFor();
+	assert.equal(await input.inputValue(), "REPEAT_BUSY");
+	assert(await quote.isChecked(), "busy rejection keeps the pinned reply");
+	await page.locator(".coop-chips .attach-remove").click();
+	await input.fill("");
 	release();
 	await cards.first().locator(".accent").waitFor();
+	await criticTab.waitFor({ state: "detached" });
 	await add("Experiment", "CHECK_B");
 	await until(() => requests.some((r) => r.last.includes("CHECK_B")));
 	assert.equal(requests.at(-1).model, model);
 	await page.locator(".coop-actions .accent").nth(1).waitFor();
 	assert.equal(requests.length, 4, "background completion must not wake the parent");
 	assert(!(await page.locator(".lp-tree-session-row").allTextContents()).some((t) => t.includes("Critic")));
-	await input.fill("@Crit");
-	await page.locator(".slash-item").filter({ hasText: "Critic" }).first().click();
+	await mention("Critic");
 	await page.locator(".coop-chips .attach-chip").waitFor();
+	await quote.uncheck();
 	await send("REPEAT");
 	await until(() => requests.some((r) => r.last.includes("REPEAT")));
 	assert(requests.at(-1).history.includes("RESULT_ALPHA"), "same member retains its history");
+	assert(!requests.at(-1).last.includes("PLAN_ALPHA"), "manual opt-out sends only the typed assignment");
 	assert.equal(requests.at(-1).model, worker);
 	await page.locator(".coop-actions .accent").nth(1).waitFor();
 	const critic = cards.filter({ hasText: "Critic" });
@@ -199,6 +244,7 @@ try {
 	await critic.locator(".accent").click();
 	await cards.filter({ hasText: "Experiment" }).locator(".accent").click();
 	assert.equal(await page.locator(".coop-chips .attach-chip").count(), 2);
+	assert.equal(await quote.count(), 0, "result imports do not offer direct reply quoting");
 	assert.equal(await input.inputValue(), "PARENT_COMPARE");
 	assert.equal(requests.length, 5, "adding references must not trigger any model");
 	await critic.locator(".coop-name").click();
@@ -214,22 +260,72 @@ try {
 	assert(final.includes("RESULT_ALPHA") && final.includes("RESULT_BETA") && !final.includes("RESULT_AGAIN"));
 	await page.locator(".coop-chips").waitFor({ state: "hidden" });
 	assert.equal(requests.length, 6);
-	for (const name of ["Critic", "Experiment"]) {
-		await input.fill("@" + name);
-		await page.locator(".slash-item").filter({ hasText: name }).first().click();
-	}
+	await mention("Critic");
+	assert(await quote.isChecked(), "override applies to one assignment only");
+	assert.match(await page.locator(".coop-quote").getAttribute("title"), /^PLAN_ALPHA/);
+	comparison.resolve();
+	await page.getByText("UPDATED_PLAN", { exact: true }).first().waitFor();
+	await mention("Experiment");
+	assert.match(await page.locator(".coop-quote").getAttribute("title"), /^PLAN_ALPHA/);
 	assert.equal(await page.locator(".coop-chips .attach-chip").count(), 2);
 	await send("MULTI");
 	await until(() => requests.filter((r) => r.last.includes("MULTI")).length === 2);
 	const multi = requests.filter((r) => r.last.includes("MULTI"));
 	assert(multi.some((r) => r.history.includes("RESULT_AGAIN")) && multi.some((r) => r.history.includes("RESULT_BETA")));
 	assert(multi.every((r) => !r.history.includes("PARENT_COMPARE")));
+	assert(
+		multi.every((r) => r.last.includes(JSON.stringify(plan).slice(1, -1)) && !r.last.includes("UPDATED_PLAN")),
+		"both members get the exact pinned plan including Markdown and text beyond 8,000 characters",
+	);
 	await page.locator(".coop-chips").waitFor({ state: "hidden" });
 	await page.locator(".coop-actions .accent").nth(1).waitFor();
 	assert.equal(requests.length, 8);
+	await mention("Critic");
+	assert.match(await page.locator(".coop-quote").getAttribute("title"), /^UPDATED_PLAN/);
+	await quote.uncheck();
+	await send("REPEAT_WAIT");
+	await until(() => requests.some((r) => r.last.includes("REPEAT_WAIT")));
+	await page.locator(".coop-chips").waitFor({ state: "hidden" });
+	await mention("Critic");
+	await quote.uncheck();
+	await mention("Experiment");
+	assert(!(await quote.isChecked()), "adding a second member respects a manual opt-out");
+	await quote.check();
+	await send("执行");
+	await until(() => requests.some((r) => r.last.includes("执行")));
+	await page.locator(".coop-chips .attach-chip").nth(1).waitFor({ state: "detached" });
+	assert.match(await page.locator(".coop-chips .attach-chip").innerText(), /Critic/);
+	assert.equal(await input.inputValue(), "执行");
+	assert(await quote.isChecked(), "partial failure keeps the same reply for the remaining member");
+	busyMember.resolve();
+	await page.locator(".coop-actions .accent").nth(1).waitFor();
+	await input.press("Enter");
+	await until(() => requests.filter((r) => r.last.includes("执行")).length === 2);
+	await page.locator(".coop-chips").waitFor({ state: "hidden" });
+	const retried = requests.filter((r) => r.last.includes("执行"));
+	assert.deepEqual(
+		retried.map((r) => r.model),
+		[model, worker],
+	);
+	assert(retried.every((r) => r.last.includes("UPDATED_PLAN") && !r.last.includes("PLAN_ALPHA")));
+	assert.equal(requests.length, 11, "no extra call to summarize the reply or re-send to a successful target");
+	await add("Delayed", "CHECK_PRESTART");
+	const delayed = cards.filter({ hasText: "Delayed" });
+	const delayedTab = page.locator(".chat-tab-title").filter({ hasText: /^Delayed$/ });
+	await delayedTab.waitFor();
+	await delayed.locator(".coop-status").filter({ hasText: "启动中" }).waitFor();
+	assert.equal(await delayed.getByRole("button", { name: /补充指令|继续任务/ }).count(), 0);
+	await delayed.getByRole("button", { name: "停止当前任务" }).click();
+	await delayed.locator(".coop-status").filter({ hasText: "已停止" }).waitFor();
+	await delayedTab.waitFor({ state: "detached" });
+	await delayed.getByRole("button", { name: "继续任务" }).waitFor();
+	await delayed.locator(".coop-name").click();
+	await page.locator(".coop-panel").waitFor({ state: "hidden" });
+	await delayedTab.waitFor();
+	assert.equal(requests.length, 11, "opening a stopped member does not run its canceled assignment");
 	assert.deepEqual(errors, []);
 	console.log(
-		"PASS: legacy settings, mode selector, nonblocking dispatch, reuse via @, exact earlier result, multiple references and explicit submit",
+		"PASS: plugin defaults, busy retry, @ reuse, opt-out, pinned Markdown, multi-member dispatch, result imports, startup actions, tab cleanup and reopen",
 	);
 } catch (error) {
 	console.error(requests.map((r) => r.last.slice(0, 130)));
@@ -237,6 +333,8 @@ try {
 	throw error;
 } finally {
 	release();
+	comparison.resolve();
+	busyMember.resolve();
 	await browser?.close();
 	server.kill();
 	mock.close();

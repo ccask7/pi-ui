@@ -55,14 +55,17 @@ describe("会话协作派遣方式", () => {
 		const manifest = JSON.parse(readFileSync(join(process.cwd(), "plugins", id, "manifest.json"), "utf8"));
 		const host = await makePlugin(id, { settings: manifest.settings });
 		expect(mgr.collaborationDispatchMode).toBe(expected);
-		expect(host.getSettings()).toEqual({ dispatchMode: expected });
-		expect((await mgr.list()).find((p) => p.id === id)?.settingsValues).toEqual({ dispatchMode: expected });
+		const migrated = { dispatchMode: expected, quoteLastReply: false };
+		expect(host.getSettings()).toEqual(migrated);
+		expect((await mgr.list()).find((p) => p.id === id)?.settingsValues).toEqual(migrated);
 		expect(readFileSync(file, "utf8")).toBe(old);
 		expect(mgr.savePluginSettings(id, { dispatchMode: "invalid" }).error).toBeTruthy();
 		expect(mgr.collaborationDispatchMode).toBe(expected);
-		expect(mgr.savePluginSettings(id, { dispatchMode: "both" })).toEqual({});
+		const saved = { dispatchMode: "both", quoteLastReply: true };
+		expect(mgr.savePluginSettings(id, saved)).toEqual({});
 		expect(mgr.collaborationDispatchMode).toBe("both");
-		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ settings: { dispatchMode: "both" }, other: 42 });
+		expect((await mgr.list()).find((p) => p.id === id)?.settingsValues).toEqual(saved);
+		expect(JSON.parse(readFileSync(file, "utf8"))).toEqual({ settings: saved, other: 42 });
 	});
 });
 

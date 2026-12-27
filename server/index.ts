@@ -63,6 +63,7 @@ import { globalLspPool } from "./lsp-tool.js";
 import { buildPiWebTokenCookie, decodeCookieToken, isTlsRequest } from "./auth-cookie.js";
 import type { CollabCommand } from "./protocol.js";
 import { toAckPayload, type CollabActor, type CollabResult } from "./collaboration/service.js";
+import { pick } from "./i18n.js";
 import type { PluginToolBinding } from "./plugins.js";
 import type {
 	BgServer,
@@ -1357,12 +1358,39 @@ async function handleCollabCommand(
 				return;
 			}
 			case "dispatch": {
+				let instruction = command.instruction;
+				if (command.reply !== undefined) {
+					const client = service instanceof AgentService ? service.get(clientId) : undefined;
+					const source =
+						client &&
+						Object.is(client, cs) &&
+						command.reply &&
+						command.linkId &&
+						client.collabReplyText(cwd, command.reply.conversationId, command.parentSessionId, command.reply.entryId);
+					if (!source || typeof instruction !== "string" || !instruction.trim()) {
+						return ack({
+							ok: false,
+							errorCode: "INVALID",
+							error: pick(
+								cs.getLang(),
+								"无法引用该回复，请核对任务并重新勾选。",
+								"Check the task and select the reply again.",
+							),
+						});
+					}
+					const heading = pick(
+						cs.getLang(),
+						"以下是用户引用的主会话回复。请按上方任务要求处理，如有冲突，以上方要求为准。",
+						"The user quoted this reply from the main chat. Follow the task above if anything conflicts.",
+					);
+					instruction = [instruction.trim(), "---", heading, source].join("\n\n");
+				}
 				const r = await collab.dispatch({
 					cwd,
 					parentSessionId: command.parentSessionId,
 					childSessionId: command.childSessionId,
 					linkId: command.linkId,
-					instruction: command.instruction,
+					instruction,
 					...(command.title ? { title: command.title } : {}),
 					requestKey: `ui:${requestId}`,
 					actor,
@@ -1371,7 +1399,13 @@ async function handleCollabCommand(
 				return;
 			}
 			case "steer": {
-				const r = await collab.steer({ cwd, taskId: command.taskId, instruction: command.instruction, actor });
+				const r = await collab.steer({
+					cwd,
+					taskId: command.taskId,
+					instruction: command.instruction,
+					actor,
+					lang: cs.getLang(),
+				});
 				ack(r);
 				return;
 			}
@@ -1872,6 +1906,7 @@ pluginMgr.collaborationProvider = (() => {
 			if ("fail" in c && c.fail) return c.fail;
 			const x = c as Exclude<typeof c, { fail: CollabResult }>;
 			const mark = (waiting: boolean): void => {
+				if (args.timeoutMs === 0) return;
 				if (service instanceof AgentService) {
 					service.setCollabWaitingForPlugins(binding?.conversationId, binding?.clientId, waiting);
 				}

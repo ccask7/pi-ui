@@ -6,9 +6,10 @@ import { resolveSessionStatus } from "../../web/src/collab-status.js";
 import { CollabStatusIcon } from "../../web/src/components/CollabStatusIcon.js";
 import { MessageList } from "../../web/src/components/MessageList.js";
 import { LeftPanel } from "../../web/src/components/LeftPanel.js";
-import { memberList } from "../../web/src/collab-workspace.js";
+import { lastCompletedReply, memberList } from "../../web/src/collab-workspace.js";
 import { CollaborationPanel } from "../../web/src/components/CollaborationPanel.js";
-import { resetContextMenu } from "../../web/src/context-menu-state.js";
+import { getContextMenu, resetContextMenu } from "../../web/src/context-menu-state.js";
+import { buildUiSlots } from "../../web/src/ui-slots.js";
 import { ChatTabBar } from "../../web/src/components/ChatTabBar.js";
 import { LanguageProvider } from "../../web/src/i18n.js";
 import { resetAppGlobals, setAppGlobals } from "../../web/src/app-globals.js";
@@ -26,6 +27,34 @@ function task(over: Partial<CollabTaskSummary> = {}): CollabTaskSummary {
 		...over,
 	};
 }
+
+describe("direct @ reply preview", () => {
+	const answer: UiMessage = {
+		id: "a-1",
+		entryId: "plan",
+		role: "assistant",
+		stopReason: "stop",
+		content: [
+			{ type: "thinking", thinking: "private" },
+			{ type: "text", text: "方案正文" },
+		],
+	};
+	it("pins completed assistant text only, ignoring tool rounds and pending messages", () => {
+		const other: UiMessage[] = [
+			{ ...answer, role: "user" },
+			{ ...answer, role: "toolResult" },
+			{ ...answer, content: [{ type: "thinking", thinking: "hidden" }] },
+			{ ...answer, content: [...answer.content, { type: "toolCall", id: "t", name: "read" }] },
+			...["toolUse", "length", "error", "aborted"].map((stopReason) => ({ ...answer, stopReason })),
+		];
+		expect(lastCompletedReply(other)).toBeUndefined();
+		expect(lastCompletedReply([answer, ...other])).toEqual({ entryId: "plan", preview: "方案正文" });
+	});
+	it("never quotes a different entry if the latest reply has no stable ID", () => {
+		expect(lastCompletedReply([answer, { ...answer, entryId: undefined }])).toBeUndefined();
+		expect(lastCompletedReply([])).toBeUndefined();
+	});
+});
 
 describe("collab unified status resolver", () => {
 	it("prioritizes question > waiting > executing > failure and clears finished rounds", () => {
@@ -588,6 +617,34 @@ describe("LeftPanel collaboration tree/status", () => {
 		});
 	});
 
+	it("keeps stop available but only offers steering after startup in the member context menu", () => {
+		const link = { linkId: "l1", parentSessionId: "p1", childSessionId: "c1", createdAt: 1 };
+		const collab = (status: CollabTaskSummary["status"]) => ({
+			"/test": { revision: 1, links: [link], tasks: [task({ status })] },
+		});
+		const m = mountLeft({
+			collabPluginActive: true,
+			collabRequest: vi.fn(),
+			uiContextSession: buildUiSlots([], { locale: "zh", t: (key) => key })["contextmenu.session"],
+			projectSessions: {
+				"/test": [{ path: "/test/c.jsonl", sessionId: "c1", firstMessage: "成员", modified: 20, messageCount: 1 }],
+			},
+			collab: collab("starting"),
+		});
+		root = m.root;
+		const actions = () => {
+			const row = m.box.querySelector(".lp-tree-session-row")!;
+			act(() => row.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })));
+			return getContextMenu()!.entries.map((item) => item.id);
+		};
+		const starting = actions();
+		expect(starting).toContain("host:collab-stop");
+		expect(starting).not.toContain("host:collab-steer");
+		expect(starting).not.toContain("host:collab-detach");
+		m.render({ collab: collab("running") });
+		expect(actions()).toContain("host:collab-steer");
+	});
+
 	it("selecting a member retains the return link across status changes", () => {
 		const parent = {
 			path: "/test/p.jsonl",
@@ -674,12 +731,19 @@ describe("LeftPanel collaboration tree/status", () => {
 					),
 				);
 			});
+		await render([task({ status: "starting" })]);
+		const actions = () => box.querySelector(".coop-actions")!.textContent;
+		expect(actions()).toMatch(/停止当前任务|Stop current task/);
+		expect(actions()).not.toMatch(/补充指令|继续任务|Add instruction|Continue/);
 		await render([task()]);
+		expect(actions()).toMatch(/补充指令|Add instruction/);
 		await act(async () => box.querySelector<HTMLButtonElement>(".coop-summary")!.click());
 		expect(box.textContent).toContain("动态指令");
 		expect(request.mock.calls.map(([cmd]) => cmd.kind)).not.toContain("result");
 		const done = task({ status: "succeeded" });
 		await render([done]);
+		expect(actions()).toMatch(/继续任务|Continue/);
+		expect(actions()).not.toMatch(/补充指令|停止当前任务|Add instruction|Stop current task/);
 		expect(box.textContent).toContain("结果-t1");
 		expect(add).not.toHaveBeenCalled();
 		await render([done, task({ taskId: "t2", createdAt: 2000, title: "新任务" })]);

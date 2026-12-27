@@ -1,5 +1,11 @@
 import { expect, it } from "vitest";
-import { buildSessionList, projectHistory, sessionPreview, switchPending } from "../../web/src/session-list.js";
+import {
+	buildSessionList,
+	projectHistory,
+	sessionPreview,
+	switchPending,
+	switchTarget,
+} from "../../web/src/session-list.js";
 import { chatReducer, initialChatState } from "../../web/src/use-chat.js";
 
 const file = "D:/Sessions/a.jsonl";
@@ -58,6 +64,14 @@ it("matches a path-only summary and scopes duplicate SDK IDs to their own projec
 	expect(result.projects.get("d:/q")?.[0]?.path).toBe(copy.path);
 	expect(result.projects.get("d:/q")?.[0]?.conv).toBeUndefined();
 	expect(switchPending(conv, file, row.sessionId, null, "d:\\sessions\\A.jsonl")).toBe(true);
+});
+
+it("opens a saved collaboration tab by file even if its runtime was just released", () => {
+	const member = { ...conv, lastRunKind: "collab" as const, pendingHistorySince: null };
+	expect(switchTarget(member, file, row.sessionId)).toEqual({ type: "switch_session", path: file });
+	for (const live of [conv, { ...member, pendingHistorySince: 10 }, { ...member, isSubagent: true }]) {
+		expect(switchTarget(live, file, row.sessionId)).toEqual({ type: "switch_conversation", id: conv.id });
+	}
 });
 
 it("applies the five-row limit once across all projects and preserves the selected pin", () => {

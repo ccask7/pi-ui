@@ -316,13 +316,17 @@ pointer-events:none、2.2s 淡出），避免用户以为页面自己在动。�
 
 离线回归见 `tests/unit/token-session.test.ts` 和 `tests/unit/token-policy.test.ts`，前者使用临时项目与模拟响应执行真实 SDK 会话。
 
-## 会话协作（session-collab，协议 v35）
+## 会话协作（session-collab，协议 v37）
 
 插件的 `dispatchMode` 支持 `native`、`collaboration` 和 `both`。宿主兼容旧 `enableDispatch`，在工具同步和实际调用时检查普通主会话的派遣方式。仅协作模式暂停 `subagent_spawn` 与 `delegate_task`，保留旧代理管理能力。切换模式后按原有工具设置和当前会话预设恢复。插件工具的注册代次变更后，旧调用失效。面板及 `@` 仍以用户身份派发。
 
-AI 续派使用成员当前的 `linkId` 和 `childSessionId`，同一写入操作内校验两者。新版面板和 `@` 也携带 `linkId`，协议兼容旧客户端。按成员查历史只返回分页任务摘要，游标使用同一关系中的任务 ID。补充、停止和读取结果按指定任务处理。
+AI 续派使用成员当前的 `linkId` 和 `childSessionId`，同一写入操作内校验两者。新版面板和 `@` 也携带 `linkId`。按成员查历史只返回分页任务摘要，游标使用同一关系中的任务 ID。补充、停止和读取结果按指定任务处理。
+
+`@` 直接派发在首次选择成员时读取插件全局设置 `quoteLastReply`（默认关闭）。勾选后，派发草稿按项目和主会话暂存条目 ID 及短预览。发送时仅传引用标识 `reply` 和本次任务指令，宿主用 `ClientSession.collabReplyText` 从已核对身份的主会话当前分支提取完整助手正文。引用失效则拒绝投递。
 
 原生子代理和协作成员共用 `ClientSession.makeBackgroundConversation`、`registerBackgroundConversation` 和 `applyRuntimeSelection`，负责运行时创建、事件订阅、重试与压缩设置，以及先切模型再设置思考强度。各自的会话存储、工具权限、任务归属和释放流程独立处理。两者都不自动复制派遣者的聊天历史。
+
+原生子代理在注册前用 `subagentTitle(prompt)` 从任务首行设置标题，首个标签和 `subagent_list` 使用同一标题。协作成员沿用自己的会话名称。`collabReleaseIdle` 移除后台实例后立即推送 `conversations`，覆盖输入被接管、启动中停止等没有 `agent_end` 的情况。协作面板通过历史路径或 SDK 会话 ID 打开成员，服务端可复用现有实例，也可在释放后恢复同一会话。
 
 仅创建成员时接收 `model`、`thinkingLevel`，缺省值从派遣会话按 ID 获取。首次落盘前，`pendingMembers` 保存实际生效的模型与强度，落盘后按 SDK 会话分支恢复。成员的普通模型和强度切换不写项目模型或全局思考偏好。SDK 恢复原模型失败时，后台派遣先检查分支中的模型记录，防止任务意外使用其他模型。
 

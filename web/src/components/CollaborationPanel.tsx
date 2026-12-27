@@ -4,6 +4,7 @@ import { useT } from "../i18n";
 import type { CollabCommand, CollabTaskSummary, ModelInfo } from "../types";
 import { THINKING_VALUES } from "../thinking-levels";
 import {
+	canSteerTask,
 	isActiveTask,
 	needsReply,
 	type CollabRequest,
@@ -304,7 +305,7 @@ export function CollaborationPanel({
 							{selected ? t("collabAdded") : t("collabBring")}
 						</button>
 					)}
-					{w.enabled && (
+					{w.enabled && (!active || canSteerTask(latest)) && (
 						<button
 							disabled={block}
 							onClick={() =>

@@ -20,7 +20,7 @@ import type {
 	UiMessage,
 	UiState,
 } from "../types";
-import type { CollabComposer } from "../collab-workspace";
+import { lastCompletedReply, type CollabComposer } from "../collab-workspace";
 import { useT, useI18n } from "../i18n";
 import { composerTextareaCap } from "../composer-layout";
 import { appSend, useAppField } from "../app-globals";
@@ -251,6 +251,11 @@ export const ChatInput = memo(function ChatInput({
 	const [text, setText] = useState("");
 	const choices = collaboration?.choices ?? [];
 	const direct = choices[0]?.kind === "member";
+	const pinnedReply = collaboration?.reply;
+	const replyOption = useMemo(
+		() => (direct ? (pinnedReply ?? lastCompletedReply(messages)) : undefined),
+		[direct, pinnedReply, messages],
+	);
 	const [pendingScope, setPendingScope] = useState<string | null>(null);
 	const submitting = useRef(new Set<string>());
 	/** 手动拉出的保底高度：null = 没拖过（纯自适应，上限 220）；数字 = 保底（持久化）。
@@ -1165,6 +1170,7 @@ export const ChatInput = memo(function ChatInput({
 								linkId: m!.link.linkId,
 								projectCwd,
 								instruction: trimmed,
+								...(pinnedReply ? { reply: { conversationId, entryId: pinnedReply.entryId } } : {}),
 							}),
 						),
 					);
@@ -1692,6 +1698,20 @@ export const ChatInput = memo(function ChatInput({
 							</button>
 						</span>
 					))}
+					{direct && collaboration && (
+						<label className="coop-quote" title={replyOption?.preview ?? t("collabNoReply")}>
+							<input
+								type="checkbox"
+								checked={!!pinnedReply}
+								disabled={waiting || !replyOption}
+								onChange={(e) => {
+									collaboration.setReply(e.currentTarget.checked ? replyOption : undefined);
+									taRef.current?.focus();
+								}}
+							/>
+							{t("collabQuoteReply")}
+						</label>
+					)}
 				</div>
 			)}
 			{attachments.length > 0 && (

@@ -81,7 +81,6 @@ import { EMPTY_TOOLS } from "./live-output";
 import { appUrl } from "./base-url";
 import type { ClientMessage, CollabTaskSummary, CommandDef, PromptAttachment, UiMessage } from "./types";
 import { normalizeCollabCwd } from "./collab-client";
-import { switchTarget } from "./session-list";
 import { useT, useI18n } from "./i18n";
 import { QUICK_PHRASE_DEFAULTS } from "./quick-phrases";
 import { FiAlertCircle, FiAlertTriangle, FiInfo, FiSidebar, FiX } from "react-icons/fi";
@@ -1186,15 +1185,11 @@ export function App() {
 	const dismissedQuestionIdsRef = useRef<Set<string>>(new Set());
 	const activeConvId = chat.activeConversationId || chat.state?.conversationId || "";
 	const coop = useCollabWorkspace(chat, collabRequest, pushNotice, newTaskOpen || !!workspacePage);
-	const navigateMember = (id: string) => {
-		const conv = coop.live.find((c) => c.sessionId === id);
-		const target = switchTarget(
-			conv,
-			coop.history.find((s) => s.sessionId === id)?.path,
-			id,
-			conv?.id === activeConvId && !!(chat.pendingConversationId || chat.pendingSessionPath),
-		);
-		if (target) panelSend(target);
+	const navigateMember = (sessionId: string) => {
+		// A member may finish and release its runtime between render and click.
+		// Both routes reuse a live session and can reopen it after release.
+		const path = coop.history.find((s) => s.sessionId === sessionId)?.path;
+		panelSend({ type: "switch_session", path: path || "", sessionId });
 	};
 
 	useEffect(() => {

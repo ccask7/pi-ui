@@ -186,6 +186,7 @@ import { normalizeToolInfo, type RawToolDefinition } from "./tool-info.js";
 import {
 	collectSubagentDescendantIds,
 	makeSubagentTools,
+	subagentTitle,
 	withSubagentOwner,
 	type SubagentSnapshot,
 	type SubagentState,
@@ -2657,6 +2658,7 @@ export class ClientSession {
 		conv.parentId = parentId ?? this.activeId ?? undefined;
 		conv.subagentType = type;
 		conv.subagentPrompt = prompt;
+		conv.title = subagentTitle(prompt) || conv.title;
 		// 插件工具门与模板扩展白名单对齐：白名单非空时插件/MCP 工具（无 SDK
 		// extensionKey 身份）不进该会话。工厂期 customTools 不注册 + 下面的
 		// syncPluginTools 不回补，模板热改不影响已运行的子代理（与 prompt/技能一致）。
@@ -13526,6 +13528,19 @@ export class ClientSession {
 			: null;
 	}
 
+	/** Resolve the pinned reply in the parent's current branch only. Never fall
+	 * back to a newer reply or use the (potentially truncated) browser preview. */
+	collabReplyText(cwd: string, conversationId: string, sessionId: string, entryId: string): string | null {
+		const origin = this.collabPromptTarget(cwd, conversationId, sessionId);
+		if (!origin || !entryId) return null;
+		const entry = origin.sessionManager.buildContextEntries().find((e) => e.id === entryId);
+		if (entry?.type !== "message" || entry.message.role !== "assistant") return null;
+		const msg = entry.message;
+		if (msg.stopReason !== "stop" || msg.content.some((b) => b.type === "toolCall")) return null;
+		const text = extractAssistantTextFromContent(msg.content);
+		return text.trim() ? text : null;
+	}
+
 	/** Text-only peek at a running task. Never serialize images, reasoning or tool arguments. */
 	collabProgress(cwd: string, sessionId: string, taskId: string): string {
 		for (const conv of this.convs.values()) {
@@ -14123,6 +14138,9 @@ export class ClientSession {
 			// ignore terminal probe failure
 		}
 		this.removeConversation(convId);
+		// A canceled or intercepted delivery has no agent_end to refresh the
+		// list. Retire the runtime ID as soon as it stops being switchable.
+		this.emitConversations();
 	}
 
 	/** Discard a just-created empty member conversation (no transcript, no run). */
