@@ -20,7 +20,7 @@ import type {
 	UiMessage,
 	UiState,
 } from "../types";
-import { lastCompletedReply, type CollabComposer } from "../collab-workspace";
+import type { CollabComposer } from "../collab-workspace";
 import { useT, useI18n } from "../i18n";
 import { composerTextareaCap } from "../composer-layout";
 import { appSend, useAppField } from "../app-globals";
@@ -36,7 +36,15 @@ import { isRasterImage } from "../image-paste";
 import { recordModelUsage } from "../model-usage";
 import { loadPromptHistory, pushPromptHistory } from "../prompt-history";
 import { filterSlashCommands } from "../slash-filter";
-import { mapFileHits, mapPageHits, matchAtToken, normalizeAtHits, type AtHit } from "../at-mention";
+import {
+	mapFileHits,
+	mapPageHits,
+	matchAtToken,
+	memberPattern,
+	memberToken,
+	normalizeAtHits,
+	type AtHit,
+} from "../at-mention";
 import { getLastBrowserControlPages, pokeBrowserControl } from "../browser-control";
 import { getPluginComposerProvider, listPluginComposerProviders } from "../plugin-host";
 import { groupByAlign } from "../ui-slots";
@@ -250,12 +258,7 @@ export const ChatInput = memo(function ChatInput({
 		locale !== "zh" && c.argumentHintEn ? c.argumentHintEn : (c.argumentHint ?? "");
 	const [text, setText] = useState("");
 	const choices = collaboration?.choices ?? [];
-	const direct = choices[0]?.kind === "member";
-	const pinnedReply = collaboration?.reply;
-	const replyOption = useMemo(
-		() => (direct ? (pinnedReply ?? lastCompletedReply(messages)) : undefined),
-		[direct, pinnedReply, messages],
-	);
+	const mentioning = choices[0]?.kind === "member";
 	const [pendingScope, setPendingScope] = useState<string | null>(null);
 	const submitting = useRef(new Set<string>());
 	/** 手动拉出的保底高度：null = 没拖过（纯自适应，上限 220）；数字 = 保底（持久化）。
@@ -520,7 +523,14 @@ export const ChatInput = memo(function ChatInput({
 		}
 	};
 
+	const syncMentions = (value: string) => {
+		if (!mentioning) return;
+		const removed = choices.filter((c) => !memberPattern("@" + c.name).test(value));
+		if (removed.length) collaboration?.remove(removed.map((c) => c.id));
+	};
+
 	const handleTextChange = (value: string, cursor: number | null) => {
+		syncMentions(value);
 		// 用户手动编辑则退出历史导航（下次 Up 从最新开始）
 		historyIndexRef.current = -1;
 		setText(value);
@@ -640,7 +650,7 @@ export const ChatInput = memo(function ChatInput({
 			.filter((m) => m.name.toLowerCase().includes(query.toLowerCase()))
 			.map((m) => ({
 				providerId: "host:collab",
-				providerLabel: t("collabDirect"),
+				providerLabel: t("collabMention"),
 				title: m.name,
 				memberLinkId: m.link.linkId,
 				hint: (m.tasks[0]?.title ?? "") + " · " + m.link.childSessionId.slice(0, 8),
@@ -784,7 +794,7 @@ export const ChatInput = memo(function ChatInput({
 				onNotice("warning", t("collabExpired"));
 				return;
 			}
-			if (choices.length && !direct) {
+			if (choices.length && !mentioning) {
 				onNotice("warning", t("collabMixed"));
 				return;
 			}
@@ -792,14 +802,17 @@ export const ChatInput = memo(function ChatInput({
 				onNotice("warning", t("collabLimit"));
 				return;
 			}
-			collaboration.add({ id: member.link.linkId, name: member.name, kind: "member" });
-			const next = text.slice(0, at) + text.slice(cursor);
+			const existing = choices.find((c) => c.id === member.link.linkId);
+			const token = existing ? "@" + existing.name : memberToken(member, collaboration.members);
+			if (!existing) collaboration.add({ id: member.link.linkId, name: token.slice(1), kind: "member" });
+			const insert = token + " ";
+			const next = text.slice(0, at) + insert + text.slice(cursor);
 			menuTextRef.current = next;
 			setText(next);
 			noteComposerEdit(next);
 			requestAnimationFrame(() => {
 				ta?.focus();
-				ta?.setSelectionRange(at, at);
+				ta?.setSelectionRange(at + insert.length, at + insert.length);
 			});
 			return;
 		}
@@ -1148,57 +1161,45 @@ export const ChatInput = memo(function ChatInput({
 		if (collaboration && choices.length) {
 			if (!draftSessionKey || !conversationId || !sessionId || newTaskDraft || submitting.current.has(draftSessionKey))
 				return;
-			if (direct && attachments.length) {
-				onNotice("warning", t("collabTextOnly"));
-				return;
-			}
 			submitting.current.add(draftSessionKey);
 			setPendingScope(draftSessionKey);
 			try {
-				if (direct) {
-					const targets = choices.map((c) => collaboration.members.find((m) => m.link.linkId === c.id));
-					if (targets.some((m) => !m)) {
-						onNotice("warning", t("collabExpired"));
-						return;
-					}
-					const replies = await Promise.all(
-						targets.map((m) =>
-							collaboration.request({
-								kind: "dispatch",
-								parentSessionId: sessionId,
-								childSessionId: m!.link.childSessionId,
-								linkId: m!.link.linkId,
-								projectCwd,
-								instruction: trimmed,
-								...(pinnedReply ? { reply: { conversationId, entryId: pinnedReply.entryId } } : {}),
-							}),
-						),
-					);
-					collaboration.remove(choices.filter((_, i) => replies[i].ok).map((c) => c.id));
-					const failed = replies.findIndex((r) => !r.ok);
-					if (failed >= 0) {
-						onNotice("error", choices[failed].name + " · " + (replies[failed].error || t("collabRequestFailed")));
-						return;
-					}
-					if (!collaboration.panelOpen) onNotice("info", t("collabSent", { n: choices.length }));
-					if (draftLocalKey) persistComposerDraft(sessionId, draftLocalKey, "", Date.now());
-				} else {
-					const reply = await collaboration.request({
-						kind: "send_results",
-						parentSessionId: sessionId,
-						conversationId,
-						projectCwd,
-						taskIds: choices.map((c) => c.id),
-						text: trimmed,
-						queue,
-						attachments: buildPromptAttachments(),
-					});
-					if (!reply.ok) {
-						onNotice("error", reply.error || t("collabRequestFailed"));
-						return;
-					}
-					collaboration.remove(choices.map((c) => c.id));
+				const common = {
+					parentSessionId: sessionId,
+					conversationId,
+					projectCwd,
+					text: trimmed,
+					attachments: buildPromptAttachments(),
+				};
+				if (
+					mentioning &&
+					!choices.reduce((body, c) => body.replace(memberPattern("@" + c.name), ""), trimmed).trim() &&
+					!hasRawAttach
+				) {
+					onNotice("warning", t("collabMentionHint"));
+					return;
 				}
+				const targets = choices.flatMap((c) => {
+					const link = collaboration.members.find((m) => m.link.linkId === c.id)?.link;
+					const token = "@" + c.name;
+					return link && memberPattern(token).test(trimmed)
+						? [{ linkId: link.linkId, childSessionId: link.childSessionId, token }]
+						: [];
+				});
+				if (mentioning && targets.length !== choices.length) {
+					onNotice("warning", t("collabExpired"));
+					return;
+				}
+				const reply = await collaboration.request(
+					mentioning
+						? { ...common, kind: "mention", members: targets }
+						: { ...common, kind: "send_results", taskIds: choices.map((c) => c.id), queue },
+				);
+				if (!reply.ok) {
+					onNotice("error", reply.error || t("collabRequestFailed"));
+					return;
+				}
+				collaboration.remove(choices.map((c) => c.id));
 				// A late acknowledgement may not clear another session's draft.
 				if (draftScopeRef.current !== draftSessionKey) return;
 				accepted = true;
@@ -1240,7 +1241,7 @@ export const ChatInput = memo(function ChatInput({
 			onSent();
 			// 提交成功 → 把本次使用的模型使用次数 +1（模型下拉按次数排序）。
 			const m = modelState?.model;
-			if (m && !direct) recordModelUsage(`${m.provider}/${m.id}`);
+			if (m) recordModelUsage(`${m.provider}/${m.id}`);
 			taRef.current?.focus();
 		} else {
 			// 发送瞬间连接断开（appSend 返回 false）：文本保留，给出可见提示，
@@ -1329,6 +1330,15 @@ export const ChatInput = memo(function ChatInput({
 			if (ta && ta.selectionStart === ta.selectionEnd && ta.selectionStart > 0) {
 				const pos = ta.selectionStart;
 				const before = text.slice(0, pos);
+				const mention =
+					mentioning && choices.find((c) => before.endsWith("@" + c.name + " ") || before.endsWith("@" + c.name));
+				if (mention) {
+					e.preventDefault();
+					const start = before.lastIndexOf("@" + mention.name);
+					handleTextChange(text.slice(0, start) + text.slice(pos), start);
+					requestAnimationFrame(() => ta.setSelectionRange(start, start));
+					return;
+				}
 				const chipHit = attachments.find(
 					(a) => a.name && (before.endsWith("@" + a.name + " ") || before.endsWith("@" + a.name)),
 				);
@@ -1349,6 +1359,7 @@ export const ChatInput = memo(function ChatInput({
 					e.preventDefault();
 					const nextText = text.slice(0, tokenStart) + text.slice(pos);
 					menuTextRef.current = nextText;
+					syncMentions(nextText);
 					setText(nextText);
 					requestAnimationFrame(() => {
 						if (taRef.current) {
@@ -1526,7 +1537,7 @@ export const ChatInput = memo(function ChatInput({
 		<div className="inputbox-actions">
 			{/* 用量环：自订阅 usage-stats / stream-rate store，不影响本组件的 memo */}
 			<UsageIndicator />
-			{streaming && !direct ? (
+			{streaming && !mentioning ? (
 				canSubmit ? (
 					<div className="split-send">
 						<button
@@ -1682,36 +1693,30 @@ export const ChatInput = memo(function ChatInput({
 		>
 			{choices.length > 0 && (
 				<div className="attach-row coop-chips">
-					<span>{direct ? t("collabDirect") : t("collabReferences")}</span>
+					<span>{mentioning ? t("collabMention") : t("collabReferences")}</span>
 					{choices.map((c) => (
 						<span className="attach-chip" key={c.id} title={c.name + " · " + c.id.slice(0, 8)}>
-							{direct ? "@" : ""}
+							{mentioning ? "@" : ""}
 							{c.name}
 							<button
 								type="button"
 								className="attach-remove"
 								disabled={waiting}
 								title={t("removeAttachment")}
-								onClick={() => collaboration?.remove([c.id])}
+								onClick={() => {
+									if (mentioning) {
+										const next = text.replace(memberPattern("@" + c.name), "");
+										setText(next);
+										menuTextRef.current = next;
+										noteComposerEdit(next);
+									}
+									collaboration?.remove([c.id]);
+								}}
 							>
 								×
 							</button>
 						</span>
 					))}
-					{direct && collaboration && (
-						<label className="coop-quote" title={replyOption?.preview ?? t("collabNoReply")}>
-							<input
-								type="checkbox"
-								checked={!!pinnedReply}
-								disabled={waiting || !replyOption}
-								onChange={(e) => {
-									collaboration.setReply(e.currentTarget.checked ? replyOption : undefined);
-									taRef.current?.focus();
-								}}
-							/>
-							{t("collabQuoteReply")}
-						</label>
-					)}
 				</div>
 			)}
 			{attachments.length > 0 && (
@@ -1969,8 +1974,8 @@ export const ChatInput = memo(function ChatInput({
 					rows={1}
 					placeholder={
 						connected
-							? direct
-								? t("collabInstructionLabel")
+							? mentioning
+								? t("collabMentionHint")
 								: streaming
 									? t("placeholderStreaming")
 									: t("placeholderIdle")

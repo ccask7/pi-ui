@@ -2,14 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ChatState } from "./use-chat";
 import { normalizeCollabCwd, type CollabAckMsg } from "./collab-client";
 import { projectHistory } from "./session-list";
-import type {
-	CollabCommand,
-	CollabLink,
-	CollabTaskSummary,
-	ConversationSummary,
-	SessionSummary,
-	UiMessage,
-} from "./types";
+import type { CollabCommand, CollabLink, CollabTaskSummary, ConversationSummary, SessionSummary } from "./types";
 import { cleanSessionTitle } from "./session-title";
 import { useT } from "./i18n";
 import { focusComposer } from "./composer-bridge";
@@ -27,35 +20,13 @@ export interface Choice {
 	name: string;
 	kind: "result" | "member";
 }
-interface ReplyRef {
-	entryId: string;
-	preview: string;
-}
 interface CollabDraft {
 	choices: Choice[];
-	reply?: ReplyRef;
 }
-
-/** Only settled replies are candidates. Keep a small preview, never a copy of the transcript. */
-export function lastCompletedReply(messages: UiMessage[] = []): ReplyRef | undefined {
-	for (let i = messages.length - 1; i >= 0; i--) {
-		const m = messages[i];
-		if (m.role !== "assistant" || m.stopReason !== "stop" || m.content.some((b) => b.type === "toolCall")) continue;
-		for (const block of m.content) {
-			if (block.type !== "text" || typeof block.text !== "string" || !block.text.trim()) continue;
-			// Do not substitute an older reply while the visible one lacks an entry ID.
-			if (!m.entryId) return;
-			const text = block.text.trim();
-			return { entryId: m.entryId, preview: text.length > 320 ? text.slice(0, 320) + "…" : text };
-		}
-	}
-}
-
 export interface CollabComposer extends CollabDraft {
 	members: Member[];
 	panelOpen: boolean;
 	request: CollabRequest;
-	setReply: (reply?: ReplyRef) => void;
 	add: (item: Choice) => void;
 	remove: (ids: string[]) => void;
 }
@@ -111,8 +82,6 @@ export function useCollabWorkspace(chat: ChatState, request: CollabRequest, noti
 	const parentLink = state?.links.find((l) => l.childSessionId === sid);
 	const plugin = chat.plugins.find((p) => p.id === "session-collab" && p.active === true);
 	const enabled = !!plugin;
-	const quoteByDefault = plugin?.settingsValues?.quoteLastReply === true;
-	const messages = chat.state?.messages;
 	const temporary =
 		chat.state?.isEphemeral || chat.conversations.find((c) => c.id === chat.activeConversationId)?.isSubagent;
 	const scope = JSON.stringify([key, sid]);
@@ -130,17 +99,6 @@ export function useCollabWorkspace(chat: ChatState, request: CollabRequest, noti
 	const available = !!sid && !temporary && !hidden && (enabled || members.length > 0 || !!parentLink);
 	const open = available && !parentLink && openFor === scope;
 	const choices = drafts[scope]?.choices ?? EMPTY;
-	const reply = drafts[scope]?.reply;
-	const setReply = useCallback(
-		(value?: ReplyRef) => {
-			setDrafts((prev) => {
-				const draft = prev[scope];
-				if (draft?.choices[0]?.kind !== "member") return prev;
-				return { ...prev, [scope]: { ...draft, reply: value } };
-			});
-		},
-		[scope],
-	);
 	const add = useCallback(
 		(item: Choice) => {
 			if (choices.length && choices[0].kind !== item.kind) {
@@ -156,13 +114,11 @@ export function useCollabWorkspace(chat: ChatState, request: CollabRequest, noti
 				const group = draft?.choices ?? EMPTY;
 				if (group.some((c) => c.id === item.id) || group.length >= 8 || (group.length && group[0].kind !== item.kind))
 					return prev;
-				// Apply the plugin preference just once, even if the user then unchecks it.
-				const pinned = !draft && item.kind === "member" && quoteByDefault ? lastCompletedReply(messages) : draft?.reply;
-				return { ...prev, [scope]: { choices: [...group, item], reply: pinned } };
+				return { ...prev, [scope]: { choices: [...group, item] } };
 			});
 			focusComposer();
 		},
-		[scope, choices, notice, t, quoteByDefault, messages],
+		[scope, choices, notice, t],
 	);
 	const remove = useCallback(
 		(ids: string[]) => {
@@ -186,13 +142,11 @@ export function useCollabWorkspace(chat: ChatState, request: CollabRequest, noti
 						panelOpen: open,
 						request,
 						choices,
-						reply,
-						setReply,
 						add,
 						remove,
 					}
 				: undefined,
-		[hidden, sid, parentLink, choices, reply, setReply, enabled, members, request, add, remove, open],
+		[hidden, sid, parentLink, choices, enabled, members, request, add, remove, open],
 	);
 
 	// Report transitions only. A restored snapshot is history, not a new completion.
@@ -206,8 +160,8 @@ export function useCollabWorkspace(chat: ChatState, request: CollabRequest, noti
 			for (const task of st.tasks) {
 				const prev = before.get(task.taskId);
 				if (!isActiveTask(prev)) continue;
-				// An open panel shows these changes in place. Do not cover the chat with duplicate notices.
-				if (open && key === project && task.parentSessionId === sid && task.status === "succeeded") continue;
+				// Successful tasks appear in the parent transcript. Avoid a duplicate toast.
+				if (key === project && task.parentSessionId === sid && task.status === "succeeded") continue;
 				if (needsReply(task) && !needsReply(prev))
 					notice(
 						"warning",
@@ -229,7 +183,7 @@ export function useCollabWorkspace(chat: ChatState, request: CollabRequest, noti
 				);
 			}
 		}
-	}, [chat.collab, notice, t, open, key, sid]);
+	}, [chat.collab, notice, t, key, sid]);
 	return {
 		available,
 		enabled,

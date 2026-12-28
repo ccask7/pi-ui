@@ -470,8 +470,6 @@ export type CollabCommand =
 			/** Current membership. Older UI clients may omit this. */
 			linkId?: string;
 			instruction: string;
-			/** Pinned main-chat assistant entry for a direct @ assignment. Resolved by the host. */
-			reply?: { conversationId: string; entryId: string };
 			title?: string;
 			projectCwd?: string;
 	  }
@@ -480,6 +478,15 @@ export type CollabCommand =
 	| { kind: "task"; taskId: string; projectCwd?: string }
 	| { kind: "result"; taskId: string; projectCwd?: string }
 	| { kind: "progress"; taskId: string; projectCwd: string }
+	| {
+			kind: "mention";
+			projectCwd: string;
+			parentSessionId: string;
+			conversationId: string;
+			members: { linkId: string; childSessionId: string; token?: string }[];
+			text: string;
+			attachments?: PromptAttachment[];
+	  }
 	| {
 			kind: "send_results";
 			projectCwd: string;

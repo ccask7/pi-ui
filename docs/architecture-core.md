@@ -316,13 +316,15 @@ pointer-events:none、2.2s 淡出），避免用户以为页面自己在动。�
 
 离线回归见 `tests/unit/token-session.test.ts` 和 `tests/unit/token-policy.test.ts`，前者使用临时项目与模拟响应执行真实 SDK 会话。
 
-## 会话协作（session-collab，协议 v37）
+## 会话协作（session-collab，协议 v38）
 
-插件的 `dispatchMode` 支持 `native`、`collaboration` 和 `both`。宿主兼容旧 `enableDispatch`，在工具同步和实际调用时检查普通主会话的派遣方式。仅协作模式暂停 `subagent_spawn` 与 `delegate_task`，保留旧代理管理能力。切换模式后按原有工具设置和当前会话预设恢复。插件工具的注册代次变更后，旧调用失效。面板及 `@` 仍以用户身份派发。
+插件的 `dispatchMode` 支持 `native`、`collaboration` 和 `both`。宿主兼容旧 `enableDispatch`，在工具同步和实际调用时检查普通主会话的派遣方式。普通消息选择协作模式时暂停 `subagent_spawn` 与 `delegate_task`，保留旧代理管理能力。切换模式后按原有工具设置和当前会话预设恢复。插件工具的注册代次变更后，旧调用失效。面板「继续任务」以用户身份直接派发。
 
 AI 续派使用成员当前的 `linkId` 和 `childSessionId`，同一写入操作内校验两者。新版面板和 `@` 也携带 `linkId`。按成员查历史只返回分页任务摘要，游标使用同一关系中的任务 ID。补充、停止和读取结果按指定任务处理。
 
-`@` 直接派发在首次选择成员时读取插件全局设置 `quoteLastReply`（默认关闭）。勾选后，派发草稿按项目和主会话暂存条目 ID 及短预览。发送时仅传引用标识 `reply` 和本次任务指令，宿主用 `ClientSession.collabReplyText` 从已核对身份的主会话当前分支提取完整助手正文。引用失效则拒绝投递。
+从 `@` 候选选择成员后，界面发一次 `mention`。宿主核对前台实例、项目、主会话和每组关系 ID 与成员会话 ID，在操作绑定的会话上设置本轮 `collabMentions`。主模型收到名称、稳定 ID、最近任务状态和调度指引，按需调用协作工具。所有派遣模式都暂时隐藏原生代理工具、`collab_create` 与 `collab_wait`，继续尊重插件开关、工具开关和预设。服务层用宿主提供的 `selectedLinks` 限制查询与操作。本轮结束后恢复常规工具；同一次 SDK 运行内的下一条排队/插队用户请求也按新请求边界清除 `collabMentions` 并恢复常规工具。
+
+新任务包含 `autoReport` 标记。任务结束、主会话激活、重连、主模型空闲及下一次 prompt 前会检查尚无回执的终态任务；SDK 从队列取出排队/插队用户消息时也会先把已完成的汇报排在该消息之前。只给原项目、原主会话、关系仍有效的任务写入 SDK `collab-report` 消息。结果按 `resultEntryId` 读取，截断上限 8000 字符，以引用数据展示，不触发模型。写入前复核会话实例、写入权与任务归属，忙碌或过期的窗口不写入。以主会话持久记录中的任务 ID 去重，压缩或回滚不会重放历史汇报。普通协作快照不携带结果正文。
 
 原生子代理和协作成员共用 `ClientSession.makeBackgroundConversation`、`registerBackgroundConversation` 和 `applyRuntimeSelection`，负责运行时创建、事件订阅、重试与压缩设置，以及先切模型再设置思考强度。各自的会话存储、工具权限、任务归属和释放流程独立处理。两者都不自动复制派遣者的聊天历史。
 
@@ -353,5 +355,5 @@ AI 续派使用成员当前的 `linkId` 和 `childSessionId`，同一写入操�
 - **旧工具隔离与权限交集**：`withSubagentOwner` 把调用方会话传给 `getSubagent/listSubagents/steerSubagent/stopSubagent/handoffSubagent`，`ClientSession.collabAccessDenied` + `collabMemberAccessDenied` 拒绝无关主会话访问其他主会话的成员（含其私聊内容/旧任务），用户直接打开会话不受影响；派发前由 `resolveDispatchPolicy` 取发起者权限/预设，打开或复用成员时按更严格者取交集（`collabApplyPolicy`），任务收口恢复原配置，无法确定时拒绝派发。
 - **插件清单一致性**：`PluginManager.decoratePluginList` 统一 attach / list / pushToAll 的 `active` 与 `agentTools` 字段；`pluginsDisabledReader/Writer` 已转交到每个 ClientSession。
 - **前端展示**　`web/src/collab-workspace.ts` 以项目和 SDK 主会话 ID 组织成员、待发引用与通知。`CollaborationPanel` 通过顶部入口在右侧展开，按任务 ID 查看历史、预览最近文字、继续派发和处理异常。左栏在父级旁显示运行数或待处理标记，关联成员不再常驻历史树。成员正文的派发卡片仍按 `UiMessage.entryId === task.inputEntryId` 替换。连续的 WebSocket 增量按当前连接已接收的项目修订号排序，不依赖 React 提交时序。
-- **显式发送**　从 `@` 候选选择的成员使用现有 `dispatch` 直接派发。点「带入主会话」时只保存任务 ID 和标签。点击发送时由 `send_results` 在读取每项结果前后检查归属，复核原会话和实例，整组交给一次正常 prompt。任何一项不可用则拒绝整组。完成通知不触发模型，无默认的自动验收。运行中的任务仅在详情展开时请求 `progress`，以项目、成员和任务 ID 定位。
+- **显式发送**　点「带入主会话」时只保存任务 ID 和标签。点击发送时由 `send_results` 在读取每项结果前后检查归属，复核原会话和实例，整组交给一次正常 prompt。任何一项不可用则拒绝整组。完成通知不触发模型，无默认的自动验收。运行中的任务仅在详情展开时请求 `progress`，以项目、成员和任务 ID 定位。
 - **测试**：`tests/unit/collaboration-store.test.ts`、`tests/unit/collaboration-service.test.ts`、`tests/unit/collaboration-guard.test.ts`、`tests/unit/collaboration-ui-status.test.ts`、`tests/collaboration-test.mjs`（协议/启停/重启）、`tests/collaboration-flow-test.mjs`（真实宿主 + 真实 SDK 会话文件 + 本地 mock 模型：后台派发、打开运行中成员、AI 工具派发、停用移除工具、重启后再派发、启动前暂停/停止、扩展接管输入未启动、输入条目绑定等）、`plugins/session-collab/test/collab.test.mjs`。

@@ -15772,25 +15772,32 @@ body {
 	color: var(--accent);
 	background: var(--accent-soft);
 }
-.coop-quote {
-	display: inline-flex;
-	align-items: center;
-	gap: 5px;
-	margin-inline-start: auto;
+.coop-report {
+	border-left: 2px solid var(--accent);
+	background: var(--accent-soft);
+	padding: 8px 12px;
+	border-radius: 4px;
+	overflow-wrap: anywhere;
+	font-size: 13px;
+}
+.coop-report summary {
 	cursor: pointer;
+}
+.coop-report summary span {
+	display: block;
+	overflow: hidden;
+	text-overflow: ellipsis;
 	white-space: nowrap;
+	color: var(--muted);
 }
-.coop-quote input {
-	margin: 0;
-	accent-color: var(--accent);
-	cursor: inherit;
+.coop-report[open] summary span {
+	display: none;
 }
-.coop-quote:has(input:checked) {
-	color: var(--accent);
+.coop-report[open] summary {
+	margin-bottom: 8px;
 }
-.coop-quote:has(input:disabled) {
-	cursor: default;
-	opacity: 0.65;
+.coop-report > div {
+	white-space: pre-wrap;
 }
 .lp-collab-root {
 	position: relative;

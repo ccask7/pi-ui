@@ -177,3 +177,19 @@ export function matchAtToken(text: string, cursor: number): AtToken | null {
 	if (/[\s@]/.test(query)) return null;
 	return { start: at, query };
 }
+
+/** Link/session ids identify a member. The inline label anchors it to its clause. */
+export function memberToken(
+	member: { name: string; link: { childSessionId: string } },
+	members: readonly { name: string }[],
+) {
+	const label = (name: string) => name.trim().replace(/\s+/g, " ").slice(0, 160);
+	const name = label(member.name);
+	const duplicate = members.filter((m) => label(m.name) === name).length > 1;
+	return "@" + name + (duplicate ? "#" + member.link.childSessionId.slice(0, 8) : "");
+}
+
+export function memberPattern(token: string) {
+	const escaped = token.replace(/[.*+?^{}$()|[\]\\]/g, "\\$&");
+	return new RegExp("(?<![\\w./-])" + escaped + "(?![\\w#-])", "g");
+}

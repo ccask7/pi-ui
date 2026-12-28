@@ -47,14 +47,12 @@ ELECTRON_BUILDER_BINARIES_MIRROR="https://npmmirror.com/mirrors/electron-builder
 
 - 端口：随机空闲口，不抢 `8787`，可与网页版并存。`PI_WEB_PORT` 显式指定时优先，
   但**已占用就退回随机口**（从 ccui 自己的终端里跑 `desktop:dev` 会继承它的 `PI_WEB_PORT`）。
-- 图标：复用网页版的 `web/public/icons/icon-1024.png`，electron-builder 自己转 `.ico`，
-  换图标只改这一处（网页版 PWA 图标同步变）。整套资产由仓库根的
-  `node make-icons.mjs <源图>` 生成：自动判断像素画 / 插画两种模式（前者按格子抹噪点 +
-  大尺寸最近邻，后者高质量缩放；纯色底可泛洪抠掉 —— `--bg none` 出透明底、
-  `--bg #rrggbb` 铺指定底色、缺省 `--bg keep` 保留源图底），
-  再导出圆角方形 11 个尺寸 + maskable 3 个安全区尺寸 + favicon-32/64 + 多尺寸 `icon.ico`。
-  顶栏品牌块用的是同一张 `icons/icon-64.png?v=<build id>`（`?v=` 不能删：SW 对 `/icons/`
-  是 cache-first，不换 URL 换图标后会一直发旧缓存）。
+- 图标：electron-builder 将 `web/public/icons/icon-1024.png` 转成 Windows 程序图标。
+  在仓库根运行 `node make-icons.mjs <源图> --bg none --trim 1 --radius 0` 可按当前 A 版参数
+  生成 11 种尺寸的透明图标、3 种 maskable 图标、两张 favicon 和多尺寸 `web/public/icon.ico`。
+  透明底插画沿用原有透明度，逐级缩小。纯色底插画可用 `--bg none` 去底，像素画可用 `--pixel`。
+  替换图标时更新 `web/public/sw.js` 的 `STATIC_CACHE` 和 `web/index.html` 的图标版本号。
+  顶栏的 `icons/icon-64.png?v=<build id>` 保留构建版本号，避免命中旧缓存。
 - 数据：`PI_WEB_DATA_DIR` 默认 `<userData>/data`（Windows 上 `%APPDATA%/ccui/data`），
   和 `~/.pi-web` 隔离。
 - 启动工作区（cwd）按优先级：`PI_WEB_CWD` 显式指定 → 恢复上次项目（读

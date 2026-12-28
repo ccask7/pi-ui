@@ -1,7 +1,7 @@
 // Session collaboration — server protocol smoke test (no model calls).
 //
 // Verifies: bundled plugin seeding (session-collab), plugin activation and
-// AI-dispatch default-off (no collab_* tools injected), collab_snapshot push on
+// native default with host-gated @ tools, collab_snapshot push on
 // attach, typed collab_command → collab_ack round-trip, relation validation via
 // the real WebSocket path, and persistence across a server restart.
 //
@@ -123,12 +123,15 @@ try {
 		!!collabPlugin && collabPlugin.active === true,
 		JSON.stringify(collabPlugin),
 	);
-	check("AI dispatch tools not registered by default (setting off)", !(collabPlugin?.agentTools?.length > 0));
+	check(
+		"native mode has host definitions for explicit @ mentions",
+		collabPlugin?.settingsValues?.dispatchMode === "native" && collabPlugin.agentTools?.length === 8,
+	);
 
 	// Saving plugin settings must keep the same plugin-list shape (active stays true).
 	c.send({ type: "plugin_settings", pluginId: "session-collab", values: { enableDispatch: true } });
 	const pluginsAfterSave = await c.waitFor("plugins", 8000, (m) =>
-		m.plugins.some((p) => p.id === "session-collab" && (p.agentTools?.length ?? 0) > 0),
+		m.plugins.some((p) => p.id === "session-collab" && p.settingsValues?.dispatchMode === "collaboration"),
 	);
 	const afterPlugin = pluginsAfterSave.plugins.find((p) => p.id === "session-collab");
 	check("plugin list after settings save keeps active=true", afterPlugin?.active === true, JSON.stringify(afterPlugin));

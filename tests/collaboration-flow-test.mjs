@@ -21,12 +21,13 @@ import {
 	readdirSync,
 	readFileSync,
 	realpathSync,
+	renameSync,
 	rmSync,
 	statSync,
 	writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import WebSocket from "ws";
@@ -201,6 +202,11 @@ const oldRequestGate = new Promise((resolve) => {
 });
 const nativeTitle = "TASK_TITLE_CHILD Review change";
 const nativeGate = Promise.withResolvers();
+const reviewGate = Promise.withResolvers();
+const activeGate = Promise.withResolvers();
+const observed = [];
+const progressGate = Promise.withResolvers();
+let liveTask;
 const mock = createServer(async (req, res) => {
 	const url = new URL(req.url ?? "/", `http://127.0.0.1:${MOCK_PORT}`);
 	if (url.pathname.endsWith("/models")) {
@@ -226,6 +232,54 @@ const mock = createServer(async (req, res) => {
 	const userTexts = messages.filter((m) => m.role === "user").map((m) => JSON.stringify(m.content ?? ""));
 	const lastUserText =
 		[...userTexts].reverse().find((t) => !t.includes("System reminder")) ?? userTexts[userTexts.length - 1] ?? "";
+	if (lastUserText.includes("REVIEW_")) {
+		const mark = /REVIEW_[A-Z]+/.exec(lastUserText)?.[0];
+		const log = {
+			mark,
+			mentionGuide: allText.includes("Explicit @ request"),
+			collab: toolNames.includes("collab_dispatch"),
+			spawn: toolNames.includes("subagent_spawn"),
+			memberReport: allText.includes("MEMBER_RETURN_001"),
+			last: lastUserText.slice(0, 75),
+		};
+		observed.push(log);
+
+		if (mark === "REVIEW_PROGRESS") {
+			res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+			res.write("data: " + JSON.stringify(delta(payload.model, { content: "CURRENT_WORK_EXCERPT" })) + "\n\n");
+			await progressGate.promise;
+			res.write("data: " + JSON.stringify(delta(payload.model, {}, "stop")) + "\n\n");
+			res.end("data: [DONE]\n\n");
+			return;
+		}
+		if (mark === "REVIEW_STATUS") {
+			if (!hasToolResult) {
+				sse(res, [
+					toolCall(payload.model, "collab_status", { taskId: liveTask }),
+					delta(payload.model, {}, "tool_calls"),
+				]);
+				return;
+			}
+			log.progress = messages.some(
+				(m) => m.role === "tool" && JSON.stringify(m.content).includes("CURRENT_WORK_EXCERPT"),
+			);
+		}
+		if (mark === "REVIEW_BUSY") {
+			res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+			res.write("data: " + JSON.stringify(delta(payload.model, { content: "DRAFT_REPLY_PART" })) + "\n\n");
+			await reviewGate.promise;
+			res.write("data: " + JSON.stringify(delta(payload.model, { content: "_FINISHED" })) + "\n\n");
+			res.write("data: " + JSON.stringify(delta(payload.model, {}, "stop")) + "\n\n");
+			res.end("data: [DONE]\n\n");
+			return;
+		}
+		if (mark === "REVIEW_ACTIVE") await activeGate.promise;
+		sse(res, [
+			delta(payload.model, { content: mark === "REVIEW_MEMBER" ? "MEMBER_RETURN_001" : mark + "_REPLIED" }),
+			delta(payload.model, {}, "stop"),
+		]);
+		return;
+	}
 	const turnToolTexts = messages
 		.slice(lastUserIdx + 1)
 		.filter((m) => m.role === "tool")
@@ -798,6 +852,150 @@ async function cleanupExtraClient(client) {
 	}
 }
 
+async function testReportDelivery(c, createSession) {
+	c.send({ type: "set_settings", disabledAgentTools: [] });
+	const parent = await createSession("REPORT_PARENT ", "GEN_OK");
+	const member = await createSession("REPORT_MEMBER ", "GEN_OK");
+	const front = await createSession("REPORT_FRONT ", "GEN_OK");
+	await c.command({ kind: "attach", parentSessionId: parent.sessionId, childSessionId: member.sessionId });
+	const snap0 = await c.snapshot(projDir);
+	const until = async (fn, desc) => {
+		for (let i = 0; i < 250; i++) {
+			if (await fn()) return;
+			await sleep(40);
+		}
+		throw Error("timeout " + desc);
+	};
+	const go = async (x, tgt) => {
+		x.send({ type: "switch_session", path: tgt.path });
+		await x.waitState((s) => s.sessionFile === tgt.path && !s.isStreaming, 15000);
+	};
+	const selected = snap0.links.find((m) => m.childSessionId === member.sessionId);
+	const mention = (x, text) =>
+		x.command({
+			kind: "mention",
+			parentSessionId: parent.sessionId,
+			conversationId: x.state.conversationId,
+			projectCwd: projDir,
+			members: [selected],
+			text,
+		});
+	const prompt = (x, text, queue = false) => x.send({ type: "prompt", text, queue });
+	const reported = (x, id) =>
+		x.state.messages.filter((m) => m.customType === "collab-report" && m.details?.taskId === id).length;
+	const dispatch = async (x, instruction) =>
+		(
+			await x.command({
+				kind: "dispatch",
+				parentSessionId: parent.sessionId,
+				childSessionId: member.sessionId,
+				linkId: selected.linkId,
+				instruction,
+			})
+		).result.taskId;
+	await go(c, parent);
+
+	check("mention acknowledged before model completes", (await mention(c, "REVIEW_BUSY")).ok);
+	await until(() => observed.some((r) => r.mark === "REVIEW_BUSY"), "first request");
+	const id = await dispatch(c, "REVIEW_MEMBER");
+	await until(
+		async () => (await c.snapshot(projDir)).tasks.some((t) => t.taskId === id && t.status === "succeeded"),
+		"member done",
+	);
+	check("no report during streaming", reported(c, id) === 0 && !readFileSync(parent.path, "utf8").includes(id));
+	prompt(c, "REVIEW_NEXT", true);
+	await until(() => c.state.queue?.followUp?.length, "queued follow-up");
+	reviewGate.resolve();
+	await until(() => observed.some((r) => r.mark === "REVIEW_NEXT"), "queued request");
+	await until(() => reported(c, id) === 1 && !c.state.isStreaming, "report delivery");
+	const first = observed.find((r) => r.mark === "REVIEW_BUSY");
+	const next = observed.find((r) => r.mark === "REVIEW_NEXT");
+	check(
+		"mention scoped to first request",
+		first.mentionGuide && first.collab && !first.spawn && !next.mentionGuide && !next.collab && next.spawn,
+		JSON.stringify(observed),
+	);
+	check(
+		"queued request sees report before its own message",
+		next.memberReport &&
+			c.state.messages.findIndex((m) => m.details?.taskId === id) <
+				c.state.messages.findIndex((m) => JSON.stringify(m).includes("REVIEW_NEXT")),
+		JSON.stringify(next),
+	);
+	liveTask = await dispatch(c, "REVIEW_PROGRESS");
+	await until(
+		async () =>
+			(await c.command({ kind: "progress", taskId: liveTask })).result?.text?.includes("CURRENT_WORK_EXCERPT"),
+		"member partial text",
+	);
+	await mention(c, "REVIEW_STATUS");
+	await until(() => observed.some((r) => r.mark === "REVIEW_STATUS" && r.progress !== undefined), "status tool");
+	check(
+		"status tool returns live text with selection still active",
+		observed.some((r) => r.progress && r.mentionGuide && r.collab && !r.spawn),
+		JSON.stringify(observed.slice(-2)),
+	);
+	progressGate.resolve();
+	await until(() => reported(c, liveTask) === 1 && !c.state.isStreaming, "progress completion");
+	const d = await connect("review-second-window");
+	await go(d, parent);
+	prompt(c, "REVIEW_ACTIVE");
+	await until(() => observed.some((r) => r.mark === "REVIEW_ACTIVE"), "active c");
+	const blocked = await mention(d, "REVIEW_BLOCKED");
+	const blockedImport = await d.command({
+		kind: "send_results",
+		parentSessionId: parent.sessionId,
+		conversationId: d.state.conversationId,
+		projectCwd: projDir,
+		taskIds: [id],
+		text: "REVIEW_IMPORT",
+	});
+	check(
+		"other writer rejects mention and result import",
+		!blocked.ok && !blockedImport.ok && !observed.some((r) => ["REVIEW_BLOCKED", "REVIEW_IMPORT"].includes(r.mark)),
+		JSON.stringify([blocked, blockedImport]),
+	);
+	activeGate.resolve();
+	await c.waitState((s) => !s.isStreaming && JSON.stringify(s.messages).includes("REVIEW_ACTIVE_REPLIED"));
+	const id2 = await dispatch(c, "REVIEW_SECOND");
+	await until(() => reported(c, id2) > 0 && reported(d, id2) > 0, "report visible in both windows");
+	check(
+		"two windows, one persisted report",
+		reported(c, id2) === 1 &&
+			reported(d, id2) === 1 &&
+			readFileSync(parent.path, "utf8")
+				.trim()
+				.split("\n")
+				.filter((l) => l.includes("collab-report") && l.includes(id2)).length === 1,
+	);
+	await go(d, front);
+	d.ws.close();
+	await go(c, front);
+	const id3 = await dispatch(c, "REVIEW_RECOVER");
+	await until(
+		async () => (await c.snapshot(projDir)).tasks.some((t) => t.taskId === id3 && t.status === "succeeded"),
+		"member completed before read failure",
+	);
+	const file = realpathSync(member.path);
+	if (!file.startsWith(realpathSync(agentDir) + sep) || !file.endsWith(".jsonl") || existsSync(file + ".unavailable"))
+		throw Error("invalid fixture");
+	renameSync(file, file + ".unavailable");
+	try {
+		await go(c, parent);
+		await sleep(300);
+		check("missing result stays pending", !reported(c, id3) && !readFileSync(parent.path, "utf8").includes(id3));
+	} finally {
+		renameSync(file + ".unavailable", file);
+	}
+	prompt(c, "REVIEW_FINAL");
+	await c.waitState((s) => !s.isStreaming && JSON.stringify(s.messages).includes("REVIEW_FINAL_REPLIED"));
+	check(
+		"restored member result delivered once",
+		reported(c, id3) === 1 &&
+			JSON.stringify(c.state.messages.find((m) => m.details?.taskId === id3)).includes("REVIEW_RECOVER_REPLIED"),
+	);
+}
+
 let server;
 try {
 	server = startServer();
@@ -820,6 +1018,7 @@ try {
 		const s = msg.sessions.find((x) => (x.firstMessage ?? "").includes(marker));
 		return { path: s.path, sessionId: s.sessionId };
 	};
+	await testReportDelivery(c, createSession);
 	const parent = await createSession("PARENT_MARK ", "PARENT_ORIGINAL_REPLY");
 	const member = await createSession("MEMBER_MARK ", "MEMBER_ORIGINAL_REPLY");
 	const front = await createSession("FRONT_MARK ", "GEN_OK");
@@ -996,7 +1195,7 @@ try {
 						p.id === "session-collab" &&
 						p.active &&
 						p.settingsValues?.dispatchMode === mode &&
-						(p.agentTools?.length ?? 0) === (mode === "native" ? 0 : 8),
+						(p.agentTools?.length ?? 0) === 8,
 				),
 			10000,
 		);
@@ -1776,34 +1975,66 @@ try {
 	c.send({ type: "switch_session", path: parent.path });
 	await c.waitState((s) => s.sessionFile === parent.path, 10000);
 
-	const quoteSnapshot = await c.snapshot(projDir);
-	const quoteLink = quoteSnapshot.links.find((l) => l.childSessionId === member.sessionId);
-	const parentReply = c.state.messages.find((m) => m.role === "assistant");
-	const parentInput = c.state.messages.find((m) => m.role === "user");
-	check(
-		"restored main chat has stable IDs for reply selection",
-		!!(quoteLink && parentReply?.entryId && parentInput?.entryId),
-	);
-	for (const [reason, conversationId, entryId] of [
-		["wrong conversation", "other-conv", parentReply.entryId],
-		["missing entry", c.state.conversationId, "expired"],
-		["user message", c.state.conversationId, parentInput.entryId],
+	const mentionSnapshot = await c.snapshot(projDir);
+	const chosen = mentionSnapshot.links.find((l) => l.childSessionId === member.sessionId);
+	const parentConv = c.state.conversationId;
+	for (const [reason, conversationId, members] of [
+		["wrong conversation", "other-conv", [chosen]],
+		["expired link", parentConv, [{ ...chosen, linkId: "expired" }]],
+		["wrong member", parentConv, [{ ...chosen, childSessionId: front.sessionId }]],
+		["duplicate", parentConv, [chosen, chosen]],
+		["partial stale group", parentConv, [chosen, { ...chosen, linkId: "expired" }]],
 	]) {
 		const refused = await c.command({
-			kind: "dispatch",
+			kind: "mention",
 			projectCwd: projDir,
-			linkId: quoteLink.linkId,
 			parentSessionId: parent.sessionId,
-			childSessionId: member.sessionId,
-			instruction: "QUOTE_MUST_NOT_FALL_BACK",
-			reply: { conversationId, entryId },
+			conversationId,
+			members,
+			text: "MENTION_MUST_NOT_REACH_MODEL",
 		});
-		check("direct quote refuses " + reason, !refused.ok && refused.errorCode === "INVALID", JSON.stringify(refused));
+		check(
+			"mention refuses " + reason,
+			!refused.ok && ["INVALID", "RELATION_CONFLICT"].includes(refused.errorCode),
+			JSON.stringify(refused),
+		);
 	}
 	check(
-		"an invalid quote never creates an unquoted task",
-		(await c.snapshot(projDir)).tasks.length === quoteSnapshot.tasks.length,
+		"invalid mention does not create a task",
+		(await c.snapshot(projDir)).tasks.length === mentionSnapshot.tasks.length,
 	);
+	const firstReport = (s) =>
+		s.messages.filter((m) => m.customType === "collab-report" && m.details?.taskId === ackSlow.result.taskId);
+	await c.waitState((s) => firstReport(s).length === 1, 15000);
+	check("inactive parent recovers a task report by ID", JSON.stringify(firstReport(c.state)).includes("SLOW_RESULT"));
+	await setMode("native");
+	const beforeMention = readLog().length;
+	const mentionAck = await c.command({
+		kind: "mention",
+		projectCwd: projDir,
+		parentSessionId: parent.sessionId,
+		conversationId: parentConv,
+		members: [chosen],
+		text: "AI_DISPATCH_TEST child=" + member.sessionId,
+	});
+	check("native mode accepts explicit mention", mentionAck.ok, JSON.stringify(mentionAck));
+	await c.waitState((s) => JSON.stringify(s.messages).includes("AI_DONE_" + member.sessionId) && !s.isStreaming, 30000);
+	const mentionLog = readLog().slice(beforeMention);
+	const mentionTools = mentionLog.find((l) => l.marker === "AI_DISPATCH_TEST")?.tools ?? [];
+	check(
+		"mention exposes only existing-member tools",
+		mentionTools.includes("collab_dispatch") &&
+			!mentionTools.some(
+				(t) => t.startsWith("subagent_") || ["collab_wait", "collab_create", "delegate_task"].includes(t),
+			),
+		JSON.stringify(mentionTools),
+	);
+	check(
+		"host selected member dispatched via main model",
+		mentionLog.some((l) => l.marker === "DISPATCH_RESULTS" && l.dispatched),
+	);
+	await probeMode("AFTER_MENTION", true, false, false);
+	await setMode("collaboration");
 
 	// --- P0: AI-created (never persisted) member stopped before start keeps its own identity ---
 	const findNewTaskByTitle = async (title, wantTerminal = false) => {
@@ -2366,6 +2597,49 @@ try {
 	await cMain.waitState(
 		(s) => JSON.stringify(s.messages ?? "").includes("AI_DONE_" + readerSession.sessionId) && !s.isStreaming,
 		30000,
+	);
+	// A long parent transcript can be compacted by the SDK. Count durable
+	// entries on the current branch and expect only uncompressed cards in UI.
+	const diskEntries = readFileSync(parent.path, "utf8")
+		.trim()
+		.split("\n")
+		.map((line) => JSON.parse(line))
+		.slice(1);
+	const byEntryId = new Map(diskEntries.map((entry) => [entry.id, entry]));
+	const currentBranch = [];
+	for (
+		let entry = diskEntries.at(-1);
+		entry && currentBranch.length < diskEntries.length;
+		entry = byEntryId.get(entry.parentId)
+	)
+		currentBranch.push(entry);
+	const seenOnDisk = diskEntries.filter(
+		(m) => m.customType === "collab-report" && m.details?.taskId === ackSlow.result.taskId,
+	);
+	const compacted = currentBranch.find((entry) => entry.type === "compaction");
+	const summarized =
+		compacted &&
+		currentBranch.indexOf(seenOnDisk[0]) > currentBranch.findIndex((entry) => entry.id === compacted.firstKeptEntryId);
+	const persistence = {
+		visible: firstReport(cMain.state).length,
+		diskCount: seenOnDisk.length,
+		branchIndex: currentBranch.indexOf(seenOnDisk[0]),
+		kept: compacted && currentBranch.findIndex((entry) => entry.id === compacted.firstKeptEntryId),
+		summary: !!compacted,
+		branchEntries: currentBranch.length,
+		diskEntries: diskEntries.length,
+	};
+	check(
+		"restart preserves exactly one report on the active branch, including summarized history",
+		seenOnDisk.length === 1 &&
+			currentBranch.includes(seenOnDisk[0]) &&
+			firstReport(cMain.state).length === (summarized ? 0 : 1),
+		JSON.stringify(persistence),
+	);
+	check(
+		"a task finished while the parent was closed reaches it exactly once",
+		cMain.state.messages.filter((m) => m.customType === "collab-report" && m.details?.taskId === restartTaskId)
+			.length === 1,
 	);
 	const restarted =
 		readLog()

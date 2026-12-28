@@ -40,6 +40,9 @@ export interface StoredTask {
 	runIds: string[];
 	inputEntryId?: string;
 	resultEntryId?: string;
+	/** Only tasks created with reporting enabled are eligible. Never replay legacy history. */
+	autoReport?: boolean;
+	memberName?: string;
 	errorCode?: string;
 	errorMessage?: string;
 	createdAt: number;

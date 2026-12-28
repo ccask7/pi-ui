@@ -777,5 +777,5 @@ const res = await host.openSession({ roots: ["/repo/a", "/repo/b"], prompt: "先
 - 新增权限族 `collaboration`（manifest `permissions` 必须显式声明；`plugin-manifest-validate.ts` / `PluginPermissionFamily` / `plugin-sdk/index.d.ts` 同口径）。未声明时 `host.collaboration.*` 一律返回 `{ ok: false, errorCode: "FORBIDDEN" }`。
 - `host.collaboration` 接口：`list / create / dispatch / steer / status / result / wait / stop`，参数为 `(binding, toolCallId, args, signal?)`；`binding` 由宿主在插件工具执行时注入（`conversationId / sessionId / clientId / runId / cwd / temporary / subagent`），模型参数中不接收父级 ID。宿主据 binding 构造 actor 并在服务层再次校验直属关系；临时会话与子代理调用被拒绝。
 - `requestKey` 由宿主生成：`agent:<parentSessionId>:<runId>:<toolCallId>`，保证模型工具回调重试只创建一次。
-- 插件 `plugins/session-collab/` 默认 `enableDispatch: false`：不注册任何 AI 工具；开启后注册 8 个 `collab_*` 工具（`collab_list/create/dispatch/steer/status/result/wait/stop`），`onSettingsChanged` 或停用时全部注销并重注册（不重复）。内置插件清单：`scripts/build-plugins.mjs` 与 `server/plugin-seed.ts#BUNDLED_PLUGIN_IDS` 已含 `session-collab`。
+- 插件 `plugins/session-collab/` 向宿主注册 8 个工具定义。会话工具可见性与实际调用权限由宿主按会话、预设和当轮请求控制。普通消息默认只使用原生派遣，显式 `@` 允许主模型管理选中的协作成员并排除创建和等待。切换设置会使旧定义失效，停用插件会注销全部定义。内置插件清单：`scripts/build-plugins.mjs` 与 `server/plugin-seed.ts#BUNDLED_PLUGIN_IDS` 已含 `session-collab`。
 - 宿主 UI（左栏树/右键/对话框）由 `web/src/components/LeftPanel.tsx` + `web/src/use-chat.ts` + `web/src/collab-client.ts` 直接实现，不新增常驻页面或 DOM 注入。

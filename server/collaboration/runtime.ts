@@ -22,6 +22,7 @@ export interface CollabRuntimeEvent {
 	outcome?: "succeeded" | "failed" | "stopped";
 	text?: string;
 	resultEntryId?: string | null;
+	memberName?: string;
 	inputEntryId?: string | null;
 	errorCode?: string;
 	errorMessage?: string;
@@ -54,6 +55,7 @@ export interface CollabRuntimeHost {
 	/** Light persisted sessions of one project (id/title/modified only). */
 	listProjectSessions(
 		cwd: string,
+		opts?: { fresh?: boolean },
 	): Promise<Array<{ sessionId: string; path: string; cwd: string; title: string; modified: number }>>;
 	/** Ensure an open background conversation for an existing member session.
 	 *  Must reuse any existing instance (any client), reserve a slot before any

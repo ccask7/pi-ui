@@ -826,6 +826,34 @@ export const Message = memo(function Message({
 		);
 	};
 
+	if (message.role === "custom" && message.customType === "collab-report") {
+		const info = message.details as { name?: string; title?: string; taskId?: string; status?: string } | undefined;
+		const status =
+			info?.status === "succeeded"
+				? t("collabTaskSucceeded")
+				: info?.status === "stopped"
+					? t("collabTaskStopped")
+					: info?.status === "interrupted"
+						? t("collabTaskInterrupted")
+						: t("collabTaskFailed");
+		const body = message.content[1];
+		const text = body?.type === "text" && typeof body.text === "string" ? body.text.replace(/^> /gm, "").trim() : "";
+		return (
+			<div ref={cardRef} className="msg msg-custom" data-role="custom" data-msg-id={message.id}>
+				<details className="coop-report" data-task-id={info?.taskId} open={searchActive || undefined}>
+					<summary>
+						<strong>
+							{t("collabReport")} · {info?.name} · {status}
+						</strong>
+						<span>{text.slice(0, 120) || info?.title}</span>
+					</summary>
+					{info?.title && info.title !== info.name && <strong>{info.title}</strong>}
+					<div>{text}</div>
+				</details>
+			</div>
+		);
+	}
+
 	// Goal-review verdict cards (server customType "goal-review") and wizard
 	// progress cards ("goal-wizard") get a distinct frame so they read as goal
 	// feedback rather than a plain plugin message.

@@ -1358,39 +1358,18 @@ async function handleCollabCommand(
 				return;
 			}
 			case "dispatch": {
-				let instruction = command.instruction;
-				if (command.reply !== undefined) {
-					const client = service instanceof AgentService ? service.get(clientId) : undefined;
-					const source =
-						client &&
-						Object.is(client, cs) &&
-						command.reply &&
-						command.linkId &&
-						client.collabReplyText(cwd, command.reply.conversationId, command.parentSessionId, command.reply.entryId);
-					if (!source || typeof instruction !== "string" || !instruction.trim()) {
-						return ack({
-							ok: false,
-							errorCode: "INVALID",
-							error: pick(
-								cs.getLang(),
-								"无法引用该回复，请核对任务并重新勾选。",
-								"Check the task and select the reply again.",
-							),
-						});
-					}
-					const heading = pick(
-						cs.getLang(),
-						"以下是用户引用的主会话回复。请按上方任务要求处理，如有冲突，以上方要求为准。",
-						"The user quoted this reply from the main chat. Follow the task above if anything conflicts.",
-					);
-					instruction = [instruction.trim(), "---", heading, source].join("\n\n");
-				}
+				if ("reply" in command)
+					return ack({
+						ok: false,
+						errorCode: "INVALID",
+						error: pick(cs.getLang(), "请刷新页面后重新指定成员。", "Reload and select the member again."),
+					});
 				const r = await collab.dispatch({
 					cwd,
 					parentSessionId: command.parentSessionId,
 					childSessionId: command.childSessionId,
 					linkId: command.linkId,
-					instruction,
+					instruction: command.instruction,
 					...(command.title ? { title: command.title } : {}),
 					requestKey: `ui:${requestId}`,
 					actor,
@@ -1421,12 +1400,13 @@ async function handleCollabCommand(
 			}
 			case "progress": {
 				const r = await collab.status({ cwd, taskId: command.taskId, actor });
-				if (r.ok && r.task && service instanceof AgentService) {
+				if (r.ok && r.task?.status === "running" && service instanceof AgentService) {
 					r.text = service.collabProgress(cwd, r.task.targetSessionId, r.task.taskId);
 				}
 				ack(r);
 				return;
 			}
+			case "mention":
 			case "send_results": {
 				const client = service instanceof AgentService ? service.get(clientId) : undefined;
 				const target = () => client?.collabPromptTarget(cwd, command.conversationId, command.parentSessionId);
@@ -1434,12 +1414,60 @@ async function handleCollabCommand(
 				const stale = () =>
 					ack({ ok: false, errorCode: "INVALID", error: "主会话已切换，请重新发送 / Parent session changed" });
 				if (!client || !origin || !Object.is(client, cs)) return stale();
+				if (command.kind === "mention") {
+					const { members, text, parentSessionId } = command;
+					if (
+						!Array.isArray(members) ||
+						!members.length ||
+						members.length > 8 ||
+						members.some((m) => !m || typeof m.linkId !== "string" || typeof m.childSessionId !== "string") ||
+						new Set(members.map((m) => m.linkId)).size !== members.length ||
+						typeof text !== "string" ||
+						!text.trim()
+					)
+						return ack({
+							ok: false,
+							errorCode: "INVALID",
+							error: pick(cs.getLang(), "请选择成员并输入要求。", "Select members and enter a request."),
+						});
+					const list = await collab.list({ cwd, parentSessionId, actor });
+					if (service.get(clientId) !== client || target() !== origin) return stale();
+					const selected = members.flatMap(
+						(m) =>
+							list.members?.filter((row) => row.linkId === m.linkId && row.childSessionId === m.childSessionId) ?? [],
+					);
+					if (selected.length !== members.length)
+						return ack({
+							ok: false,
+							errorCode: "RELATION_CONFLICT",
+							error: pick(cs.getLang(), "成员已变更，请重新选择。", "Membership changed. Select the member again."),
+						});
+					const inline = selected.map((row, i) => {
+						const token = members[i]?.token;
+						return {
+							...row,
+							token:
+								typeof token === "string" && /^@[^\r\n]{1,256}$/.test(token) && text.includes(token)
+									? token
+									: undefined,
+						};
+					});
+					if (
+						inline.some((m, i) => members[i]?.token !== m.token) ||
+						new Set(inline.filter((m) => m.token).map((m) => m.token)).size !== inline.filter((m) => m.token).length
+					)
+						return ack({
+							ok: false,
+							errorCode: "INVALID",
+							error: pick(cs.getLang(), "请重新选择 @ 成员。", "Select the mentioned members again."),
+						});
+					return ack(await client.promptWithMentions(inline, text.trim(), command.attachments));
+				}
 				const r = await collab.prepareResultPrompt(cwd, command.parentSessionId, command.taskIds, command.text);
 				if (!r.ok || !r.text) return ack(r);
 				if (service.get(clientId) !== client || target() !== origin) return stale();
 				// prompt captures its target synchronously. Never wait for model completion in the composer.
-				void cs.prompt(r.text, command.attachments, command.queue);
-				ack({ ok: true });
+				ack(await client.promptWithReceipt(r.text, command.attachments, command.queue));
 				return;
 			}
 			case "result": {
@@ -1817,7 +1845,15 @@ pluginMgr.toolBindingProvider = (toolCallId) =>
  *  the calling runtime's binding (never a model-supplied parent id). */
 pluginMgr.collaborationProvider = (() => {
 	const ctxOf = (binding: PluginToolBinding | undefined, toolCallId?: string) => {
-		if (!collabService || pluginMgr.collaborationDispatchMode === "native")
+		const selectedLinks =
+			binding?.clientId && service instanceof AgentService
+				? service.get(binding.clientId)?.mentionLinks(binding)
+				: undefined;
+		if (
+			!collabService ||
+			pluginMgr.disabledIds().includes("session-collab") ||
+			(!selectedLinks && pluginMgr.collaborationDispatchMode === "native")
+		)
 			return { fail: { ok: false, errorCode: "DISABLED", error: "AI 协作派遣未启用" } as CollabResult };
 		if (!binding || !binding.conversationId || !binding.sessionId || !binding.cwd) {
 			return { fail: { ok: false, errorCode: "FORBIDDEN", error: "缺少调用者身份" } as CollabResult };
@@ -1831,6 +1867,7 @@ pluginMgr.collaborationProvider = (() => {
 		const actor: CollabActor = {
 			kind: "agent",
 			parentSessionId: binding.sessionId,
+			selectedLinks,
 			...(binding.clientId ? { clientId: binding.clientId } : {}),
 			conversationId: binding.conversationId,
 			...(binding.runId ? { runId: binding.runId } : {}),
@@ -1893,7 +1930,11 @@ pluginMgr.collaborationProvider = (() => {
 			const c = ctxOf(binding, toolCallId);
 			if ("fail" in c && c.fail) return c.fail;
 			const x = c as Exclude<typeof c, { fail: CollabResult }>;
-			return await x.collab.status({ cwd: x.cwd, taskId: args.taskId, actor: x.actor });
+			const result = await x.collab.status({ cwd: x.cwd, taskId: args.taskId, actor: x.actor });
+			if (result.ok && result.task?.status === "running" && service instanceof AgentService) {
+				result.text = service.collabProgress(x.cwd, result.task.targetSessionId, result.task.taskId);
+			}
+			return result;
 		},
 		result: async (binding, toolCallId, args) => {
 			const c = ctxOf(binding, toolCallId);
@@ -1905,6 +1946,8 @@ pluginMgr.collaborationProvider = (() => {
 			const c = ctxOf(binding, toolCallId);
 			if ("fail" in c && c.fail) return c.fail;
 			const x = c as Exclude<typeof c, { fail: CollabResult }>;
+			if (x.actor.kind === "agent" && x.actor.selectedLinks)
+				return { ok: false, errorCode: "FORBIDDEN", error: "@ 不等待后台任务 / No blocking waits for mentions" };
 			const mark = (waiting: boolean): void => {
 				if (args.timeoutMs === 0) return;
 				if (service instanceof AgentService) {

@@ -6,7 +6,7 @@ import { resolveSessionStatus } from "../../web/src/collab-status.js";
 import { CollabStatusIcon } from "../../web/src/components/CollabStatusIcon.js";
 import { MessageList } from "../../web/src/components/MessageList.js";
 import { LeftPanel } from "../../web/src/components/LeftPanel.js";
-import { lastCompletedReply, memberList } from "../../web/src/collab-workspace.js";
+import { memberList } from "../../web/src/collab-workspace.js";
 import { CollaborationPanel } from "../../web/src/components/CollaborationPanel.js";
 import { getContextMenu, resetContextMenu } from "../../web/src/context-menu-state.js";
 import { buildUiSlots } from "../../web/src/ui-slots.js";
@@ -27,34 +27,6 @@ function task(over: Partial<CollabTaskSummary> = {}): CollabTaskSummary {
 		...over,
 	};
 }
-
-describe("direct @ reply preview", () => {
-	const answer: UiMessage = {
-		id: "a-1",
-		entryId: "plan",
-		role: "assistant",
-		stopReason: "stop",
-		content: [
-			{ type: "thinking", thinking: "private" },
-			{ type: "text", text: "方案正文" },
-		],
-	};
-	it("pins completed assistant text only, ignoring tool rounds and pending messages", () => {
-		const other: UiMessage[] = [
-			{ ...answer, role: "user" },
-			{ ...answer, role: "toolResult" },
-			{ ...answer, content: [{ type: "thinking", thinking: "hidden" }] },
-			{ ...answer, content: [...answer.content, { type: "toolCall", id: "t", name: "read" }] },
-			...["toolUse", "length", "error", "aborted"].map((stopReason) => ({ ...answer, stopReason })),
-		];
-		expect(lastCompletedReply(other)).toBeUndefined();
-		expect(lastCompletedReply([answer, ...other])).toEqual({ entryId: "plan", preview: "方案正文" });
-	});
-	it("never quotes a different entry if the latest reply has no stable ID", () => {
-		expect(lastCompletedReply([answer, { ...answer, entryId: undefined }])).toBeUndefined();
-		expect(lastCompletedReply([])).toBeUndefined();
-	});
-});
 
 describe("collab unified status resolver", () => {
 	it("prioritizes question > waiting > executing > failure and clears finished rounds", () => {
@@ -141,6 +113,29 @@ describe("MessageList collaboration dispatch overlay", () => {
 		root = null;
 		document.body.innerHTML = "";
 		vi.unstubAllGlobals();
+	});
+
+	it("shows quoted report data in a collapsed card without treating it as markup or exposing routing IDs", () => {
+		const m = mountMessageList({ taskId: "t", title: "任务", status: "succeeded", createdAt: 1 });
+		root = m.root;
+		m.render([
+			{
+				id: "r",
+				role: "custom",
+				customType: "collab-report",
+				details: { taskId: "run", name: "开发", status: "succeeded", title: "校验" },
+				content: [
+					{ type: "text", text: "internal task id" },
+					{ type: "text", text: "> OK\n> <script>danger</script>" },
+				],
+			},
+		]);
+		const card = m.box.querySelector("details.coop-report");
+		expect(card?.hasAttribute("open")).toBe(false);
+		expect(card?.textContent).toContain("开发");
+		expect(card?.textContent).toContain("OK");
+		expect(card?.textContent).not.toContain("internal task id");
+		expect(card?.querySelector("script")).toBeNull();
 	});
 
 	it("shows the instruction card instead of empty template until formal input arrives", () => {

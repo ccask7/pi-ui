@@ -187,6 +187,59 @@ function setup() {
 const user = { kind: "user" as const, clientId: "c1" };
 
 describe("collaboration service", () => {
+	it("confines @ operations to selected links, including task IDs and same-named siblings", async () => {
+		const t = setup();
+		try {
+			const { cwd, service, host } = t;
+			const parentSessionId = "sess-A";
+			const first = { cwd, parentSessionId, childSessionId: "sess-B" };
+			const second = { cwd, parentSessionId, childSessionId: "sess-C" };
+			host.__sessions.forEach((s) => (s.title = "Dev"));
+			const selected = (await service.attach({ ...first, actor: user })).linkId!;
+			const sibling = (await service.attach({ ...second, actor: user })).linkId!;
+			const actor = { kind: "agent" as const, parentSessionId, selectedLinks: [selected] };
+			const list = await service.list({ cwd, parentSessionId, actor });
+			expect(list.members?.map((m) => m.linkId)).toEqual([selected]);
+			expect(service.history({ cwd, parentSessionId, linkId: sibling, actor }).ok).toBe(false);
+			expect(
+				(
+					await service.createMember({
+						cwd,
+						parentSessionId,
+						actor,
+						name: "other",
+						instruction: "bad",
+						requestKey: "new",
+					})
+				).ok,
+			).toBe(false);
+			expect(
+				(await service.dispatch({ ...second, actor, linkId: sibling, instruction: "wrong", requestKey: "sibling" })).ok,
+			).toBe(false);
+			const taskId = (
+				await service.dispatch({ ...second, actor: user, instruction: "private", requestKey: "independent" })
+			).taskId!;
+			const ref = { cwd, taskId, actor };
+			expect((await service.steer({ ...ref, instruction: "change" })).errorCode).toBe("FORBIDDEN");
+			expect((await service.stop(ref)).errorCode).toBe("FORBIDDEN");
+			expect((await service.status(ref)).errorCode).toBe("FORBIDDEN");
+			expect(service.reportTasks(cwd, parentSessionId)).toHaveLength(0);
+			await host.__complete("sess-C", "private");
+			expect((await service.result(ref)).errorCode).toBe("FORBIDDEN");
+			expect(service.reportTasks(cwd, parentSessionId).map((task) => task.taskId)).toEqual([taskId]);
+			expect(service.reportTasks(cwd, "sess-D")).toHaveLength(0);
+			await service.detach({ cwd, linkId: sibling, actor: user });
+			expect(service.reportTasks(cwd, parentSessionId)).toHaveLength(0);
+			expect(
+				(await service.dispatch({ ...first, actor, linkId: selected, instruction: "ok", requestKey: "selected" })).ok,
+			).toBe(true);
+			await host.__fail("sess-B");
+			expect(service.reportTasks(cwd, parentSessionId)[0]?.status).toBe("failed");
+		} finally {
+			t.cleanup();
+		}
+	});
+
 	it("zero timeout returns the current status without waiting for or canceling a task", async () => {
 		const t = setup();
 		try {

@@ -22,7 +22,7 @@
  * risk serving stale theme/plugin code or caching anything sensitive.
  */
 
-const STATIC_CACHE = "ccui-static-v2";
+const STATIC_CACHE = "ccui-static-v3";
 const SHELL_CACHE = "ccui-shell-v2";
 
 // App root within this origin — "/" for root deployments, "/pi/" behind an

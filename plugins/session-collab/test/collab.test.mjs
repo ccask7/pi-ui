@@ -77,7 +77,7 @@ const binding = {
 test("dispatch mode switches invalidate cached tools and history queries never select a parent", async () => {
 	const made = makeHost({ dispatchMode: "native" });
 	const off = plugin.activate(made.host);
-	assert.equal(made.tools.size, 0);
+	assert.equal(made.tools.size, 8);
 	made.setSettings({ dispatchMode: "collaboration" });
 	assert.equal(made.tools.size, 8);
 	const old = made.tools.get("collab_create");
@@ -94,7 +94,7 @@ test("dispatch mode switches invalidate cached tools and history queries never s
 	assert.equal(made.tools.size, 8);
 	const next = made.tools.get("collab_create");
 	made.setSettings({ dispatchMode: "native" });
-	assert.equal(made.tools.size, 0);
+	assert.equal(made.tools.size, 8);
 	for (const tool of [old, next]) {
 		const r = await tool.execute("stale", { name: "noop", instruction: "stale" }, undefined, undefined, binding);
 		assert.equal(r.details.errorCode, "DISABLED");
@@ -127,10 +127,10 @@ test("new members accept optional model settings without forwarding parent ident
 	off();
 });
 
-test("session-collab registers no AI tools by default (dispatch opt-in)", () => {
+test("host receives tool definitions for explicit @ mentions even in native mode", () => {
 	const made = makeHost({ enableDispatch: false });
 	const off = plugin.activate(made.host);
-	assert.equal(made.tools.size, 0);
+	assert.equal(made.tools.size, 8);
 	off();
 });
 
@@ -166,9 +166,9 @@ test("session-collab registers all 8 tools when AI dispatch is enabled and unreg
 	assert.equal(made.calls[1].args.childSessionId, "sess-child");
 	assert.equal(made.calls[1].args.linkId, "link-1");
 
-	// Disabling unregisters tools; re-enabling re-registers once (no duplicates).
+	// Mode changes refresh definitions once, without duplicating them.
 	made.setSettings({ enableDispatch: false });
-	assert.equal(made.tools.size, 0);
+	assert.equal(made.tools.size, 8);
 	made.setSettings({ enableDispatch: true });
 	assert.equal(made.tools.size, 8);
 	off();

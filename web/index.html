@@ -5,13 +5,13 @@
 		<!-- 手机端支持已移除：固定桌面宽度，窄窗口整页横向滚动（见 styles.css 的 .app min-width） -->
 		<meta name="viewport" content="width=1280" />
 		<meta name="color-scheme" content="dark" />
-		<!-- favicon：Q 版像素头像（原 π 矢量图标已被替换；PNG 保留像素块边缘） -->
-		<link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png" />
-		<link rel="icon" type="image/png" sizes="64x64" href="./icons/favicon-64.png" />
+		<!-- 图标版本与 sw.js 的 STATIC_CACHE 同步更新 -->
+		<link rel="icon" type="image/png" sizes="32x32" href="./icons/favicon-32.png?v=3" />
+		<link rel="icon" type="image/png" sizes="64x64" href="./icons/favicon-64.png?v=3" />
 		<!-- PWA manifest: relative so nginx sub-path deployments (/pi/) resolve correctly -->
 		<link rel="manifest" href="./manifest.webmanifest" />
 		<meta name="theme-color" content="#0f172a" />
-		<link rel="apple-touch-icon" href="./icons/icon-192.png" />
+		<link rel="apple-touch-icon" href="./icons/icon-192.png?v=3" />
 		<meta name="mobile-web-app-capable" content="yes" />
 		<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
 		<title>Ccui — pi 编码智能体</title>

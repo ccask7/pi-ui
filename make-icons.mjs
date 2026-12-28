@@ -93,7 +93,6 @@ const result = await page.evaluate(
 			}
 		}
 		const blockiness = same / total;
-		const pixelMode = forcePixel || blockiness > 0.9;
 
 		// ---- 2. 背景是否纯色（边框 4 条带的标准差小）----
 		const borderSamples = [];
@@ -109,7 +108,10 @@ const result = await page.evaluate(
 				(s, i) => s + Math.abs(sd[i] - avg[0]) + Math.abs(sd[i + 1] - avg[1]) + Math.abs(sd[i + 2] - avg[2]),
 				0,
 			) / borderSamples.length;
-		const flatBg = dev < 12;
+		// 已有透明底的插画直接沿用源图 alpha。像素网格和泛洪抠底都会重写它。
+		const transparentBorder = borderSamples.some((i) => sd[i + 3] < 255);
+		const pixelMode = forcePixel || (!transparentBorder && blockiness > 0.9);
+		const flatBg = !transparentBorder && dev < 12;
 
 		// ---- 3. 画布准备 ----
 		let canvas; // 处理后的「主体」，尺寸 W×H（或像素网格 cols×rows）
@@ -228,6 +230,19 @@ const result = await page.evaluate(
 			canvas = src;
 		}
 
+		// 插画逐级减半，避免直接从大图抽样到 16/32px 时丢失细线。
+		const levels = [canvas];
+		while (!pixelMode && levels.at(-1).width >= 2 * Math.min(...SIZES)) {
+			const prev = levels.at(-1);
+			const next = document.createElement("canvas");
+			next.width = Math.floor(prev.width / 2);
+			next.height = Math.max(1, Math.floor(prev.height / 2));
+			const ctx = next.getContext("2d");
+			ctx.imageSmoothingQuality = "medium";
+			ctx.drawImage(prev, 0, 0, next.width, next.height);
+			levels.push(next);
+		}
+
 		// ---- 4. 合成：底色（可保留源图底）+ 主体 ----
 		const compose = (size, inner, round) => {
 			const c = document.createElement("canvas");
@@ -247,10 +262,10 @@ const result = await page.evaluate(
 			}
 			if (noBg) {
 				// 透明底：什么都不铺
-			} else if (!keepBg && flatBg) {
+			} else if (!keepBg && (flatBg || transparentBorder)) {
 				ctx.fillStyle = bgArg;
 				ctx.fillRect(0, 0, size, size);
-			} else {
+			} else if (!transparentBorder) {
 				// 保留源图底：铺一层取样色防透明边
 				ctx.fillStyle = `rgb(${Math.round(avg[0])}, ${Math.round(avg[1])}, ${Math.round(avg[2])})`;
 				ctx.fillRect(0, 0, size, size);
@@ -258,7 +273,8 @@ const result = await page.evaluate(
 			const d = size * inner;
 			ctx.imageSmoothingEnabled = !(pixelMode && size > 48);
 			ctx.imageSmoothingQuality = "high";
-			ctx.drawImage(canvas, 0, 0, cols, rows, (size - d) / 2, (size - d) / 2, d, d);
+			const level = levels.findLast((image) => image.width >= d) ?? canvas;
+			ctx.drawImage(level, (size - d) / 2, (size - d) / 2, d, d);
 			return c.toDataURL("image/png");
 		};
 

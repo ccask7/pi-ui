@@ -41,6 +41,8 @@ export type CollabActor =
 			conversationId?: string;
 			runId?: string;
 			toolCallId?: string;
+			/** Host-bound limits for the current explicit @ request only. */
+			selectedLinks?: readonly string[];
 	  };
 
 interface CreateMemberInput {
@@ -70,11 +72,16 @@ export interface CollabResult {
 	pending?: CollabTaskSummary["pending"];
 	text?: string;
 	truncated?: boolean;
+	emptyResult?: boolean;
 	entryId?: string;
 	title?: string;
 	instruction?: string;
 	members?: CollabMemberView[];
 	message?: string;
+}
+
+function selected(actor: CollabActor, linkId: string) {
+	return actor.kind !== "agent" || !actor.selectedLinks || actor.selectedLinks.includes(linkId);
 }
 
 export interface CollabMemberView {
@@ -215,6 +222,7 @@ export class CollaborationService {
 		if (!task) return fail("NOT_FOUND", "任务不存在");
 		const link = state.links.find((l) => l.linkId === task.linkId);
 		if (!link) return fail("NOT_FOUND", "任务所属协作关系已解除");
+		if (!selected(actor, link.linkId)) return fail("FORBIDDEN", "任务不属于本轮指定的成员 / Member not selected");
 		if (actor.kind === "agent") {
 			if (actor.parentSessionId !== link.parentSessionId) {
 				return fail("FORBIDDEN", "该任务不属于当前主会话");
@@ -442,7 +450,7 @@ export class CollaborationService {
 
 		let sessions: Array<{ sessionId: string; path: string; cwd: string; title: string; modified: number }>;
 		try {
-			sessions = await this.host.listProjectSessions(input.cwd);
+			sessions = await this.host.listProjectSessions(input.cwd, { fresh: true });
 		} catch (err) {
 			return fail("STORAGE_ERROR", `读取会话失败：${(err as Error).message}`);
 		}
@@ -616,7 +624,7 @@ export class CollaborationService {
 				if (!link) {
 					return { changed: false, result: fail("FORBIDDEN", "目标不是该主会话的直属成员") };
 				}
-				if (input.linkId !== undefined && input.linkId !== link.linkId) {
+				if (!selected(input.actor, link.linkId) || (input.linkId !== undefined && input.linkId !== link.linkId)) {
 					return { changed: false, result: fail("RELATION_CONFLICT", "成员归属已变更，请重新选择成员") };
 				}
 				const req = draft.requests[reqKey];
@@ -668,6 +676,7 @@ export class CollaborationService {
 					title: makeTitle(instruction, input.title),
 					instruction,
 					status: "starting",
+					autoReport: true,
 					runIds: [],
 					createdAt: this.now(),
 					updatedAt: this.now(),
@@ -847,6 +856,8 @@ export class CollaborationService {
 	}
 
 	async createMember(input: CreateMemberInput): Promise<CollabResult> {
+		if (input.actor.kind === "agent" && input.actor.selectedLinks)
+			return fail("FORBIDDEN", "本轮仅能操作指定成员 / Selected members only");
 		const gated = await this.ensureEnabled();
 		if (gated) return gated;
 		if (input.model !== undefined && (typeof input.model !== "string" || !/^[^/\s]+\/\S+$/.test(input.model))) {
@@ -899,7 +910,7 @@ export class CollaborationService {
 
 		let sessions: Array<{ sessionId: string; path: string; cwd: string; title: string; modified: number }>;
 		try {
-			sessions = await this.host.listProjectSessions(input.cwd);
+			sessions = await this.host.listProjectSessions(input.cwd, { fresh: true });
 		} catch (err) {
 			return fail("STORAGE_ERROR", `读取会话失败：${(err as Error).message}`);
 		}
@@ -1052,8 +1063,10 @@ export class CollaborationService {
 					targetSessionId: childId,
 					requestKey: reqKey,
 					title: makeTitle(instruction, input.title ?? (name || undefined)),
+					memberName: name,
 					instruction,
 					status: "starting",
+					autoReport: true,
 					runIds: [],
 					createdAt: this.now(),
 					updatedAt: this.now(),
@@ -1312,7 +1325,9 @@ export class CollaborationService {
 		}
 		// An attachment may have changed while session titles were loading.
 		const st = this.store.load(input.cwd);
-		const links = st.links.filter((l) => l.parentSessionId === input.parentSessionId);
+		const links = st.links.filter(
+			(l) => l.parentSessionId === input.parentSessionId && selected(input.actor, l.linkId),
+		);
 		const titleOf = (id: string): string => {
 			const s = sessions.find((x) => x.sessionId === id);
 			return s?.title ?? "";
@@ -1343,7 +1358,11 @@ export class CollaborationService {
 	history(input: { cwd: string; parentSessionId: string; linkId: string; beforeTaskId?: string; actor: CollabActor }) {
 		const st = this.store.load(input.cwd);
 		const link = st.links.find((l) => l.linkId === input.linkId && l.parentSessionId === input.parentSessionId);
-		if (!link || (input.actor.kind === "agent" && input.actor.parentSessionId !== link.parentSessionId)) {
+		if (
+			!link ||
+			!selected(input.actor, link.linkId) ||
+			(input.actor.kind === "agent" && input.actor.parentSessionId !== link.parentSessionId)
+		) {
 			return fail("FORBIDDEN", "只能查询当前主会话的直属成员");
 		}
 		const tasks = st.tasks.filter(
@@ -1449,7 +1468,7 @@ export class CollaborationService {
 			return { ok: false, errorCode: "RESULT_UNAVAILABLE", error: "结果条目已不可用（可能已被回滚或删除）", ...base };
 		}
 		if (!text.trim()) {
-			return { ok: false, errorCode: "RESULT_UNAVAILABLE", error: "任务结果没有正文", ...base };
+			return { ok: false, errorCode: "RESULT_UNAVAILABLE", error: "任务结果没有正文", emptyResult: true, ...base };
 		}
 		const { text: clipped, truncated } = truncateResult(text);
 		return {
@@ -1460,6 +1479,26 @@ export class CollaborationService {
 			entryId: task!.resultEntryId,
 			status: "succeeded",
 		};
+	}
+
+	/** Durable outbox derived from terminal tasks. The receipt is the parent's
+	 * custom_message itself, so no cross-file commit or browser ack is needed. */
+	reportTasks(cwd: string, parentSessionId: string) {
+		const st = this.store.load(cwd);
+		const links = new Map(
+			st.links.filter((l) => l.parentSessionId === parentSessionId).map((l) => [l.linkId, l.childSessionId]),
+		);
+		if (!links.size) return [];
+		return st.tasks
+			.filter(
+				(t) =>
+					t.autoReport &&
+					t.parentSessionId === parentSessionId &&
+					links.get(t.linkId) === t.targetSessionId &&
+					t.status !== "starting" &&
+					t.status !== "running",
+			)
+			.sort((a, b) => (a.endedAt ?? a.createdAt) - (b.endedAt ?? b.createdAt));
 	}
 
 	/** Resolve only the exact results explicitly selected by the user. Check
@@ -1751,6 +1790,7 @@ export class CollaborationService {
 		await this.finishTask(binding.cwd, binding.taskId, {
 			status: outcome,
 			resultEntryId: ev.resultEntryId ?? undefined,
+			memberName: ev.memberName,
 			inputEntryId: ev.inputEntryId ?? undefined,
 			runId: ev.runId,
 			errorCode:
@@ -1776,6 +1816,7 @@ export class CollaborationService {
 		patch: {
 			status: CollabTaskStatus;
 			resultEntryId?: string;
+			memberName?: string;
 			inputEntryId?: string;
 			runId?: string;
 			errorCode?: string;
@@ -1790,6 +1831,7 @@ export class CollaborationService {
 				if (t.status !== "starting" && t.status !== "running") return { changed: false, result: null };
 				t.status = patch.status;
 				if (patch.resultEntryId) t.resultEntryId = patch.resultEntryId;
+				if (patch.memberName) t.memberName = patch.memberName.slice(0, 120);
 				if (patch.inputEntryId && !t.inputEntryId) t.inputEntryId = patch.inputEntryId;
 				if (patch.runId && !t.runIds.includes(patch.runId)) t.runIds.push(patch.runId);
 				if (patch.errorCode) t.errorCode = patch.errorCode;
