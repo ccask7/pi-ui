@@ -1,4 +1,4 @@
-import { asToolCall, asThinking } from "../activity-turns";
+import { asToolCall, asThinking, turnConclusion } from "../activity-turns";
 import type { LiveOutput } from "../live-output";
 import { memo, useEffect, useRef, useState } from "react";
 import { FiCheck, FiChevronDown, FiChevronRight, FiLoader, FiMinus, FiX } from "react-icons/fi";
@@ -63,14 +63,20 @@ export const ActivityGroup = memo(function ActivityGroup({
 	const [open, setOpen] = useState(false);
 	const [, setTick] = useState(0);
 	const liveDurationRef = useRef(0);
+	const observedStartedAt = useRef<number | null>(null);
 	useEffect(() => {
 		if (!streaming) return;
 		const timer = window.setInterval(() => setTick((n) => n + 1), 1000);
 		return () => window.clearInterval(timer);
 	}, [streaming]);
 	const shown = open || forceOpen;
-	const liveSeconds = Math.max(0, (Date.now() - startedAt) / 1000);
-	if (streaming) liveDurationRef.current = liveSeconds;
+	let liveSeconds = liveDurationRef.current;
+	if (streaming) {
+		const now = Date.now();
+		observedStartedAt.current ??= now;
+		liveSeconds = Math.max(0, (now - (startedAt > 0 ? startedAt : observedStartedAt.current)) / 1000);
+		liveDurationRef.current = liveSeconds;
+	}
 	// 历史消息没有独立的 turn 结束时间：最后一条工具结果是最可靠的结束点；
 	// 纯思考的历史没有该时间，回退为 0，而不能拿“现在”算出几天前的假耗时。
 	const lastToolResultAt = blocks.reduce((latest, block) => {
@@ -78,15 +84,16 @@ export const ActivityGroup = memo(function ActivityGroup({
 		return Math.max(latest, tool ? (toolResults.get(tool.id)?.timestamp ?? 0) : 0);
 	}, 0);
 	const completedSeconds =
-		lastToolResultAt > startedAt ? (lastToolResultAt - startedAt) / 1000 : liveDurationRef.current;
+		startedAt > 0 && lastToolResultAt > startedAt ? (lastToolResultAt - startedAt) / 1000 : liveDurationRef.current;
 	const elapsed = formatActivityDuration(streaming ? liveSeconds : completedSeconds);
 	const latest = blocks.at(-1);
 	const latestTool = latest ? asToolCall(latest) : null;
 	const currentAction = latestTool ? latestTool.name : t("thinkingNow");
 	// 收纳栏只反映整轮结局：运行中保持正常状态（工具试错不算异常），
 	// 只有整轮明确异常终止才标红，用户主动停止显示中性已停止。
-	const failed = !streaming && (!!errorMessage?.trim() || stopReason === "error");
-	const stopped = !streaming && !failed && (stopReason === "aborted" || stopReason === "cancelled");
+	const conclusion = turnConclusion(stopReason, errorMessage);
+	const failed = !streaming && conclusion === "failed";
+	const stopped = !streaming && conclusion === "stopped";
 
 	return (
 		<div

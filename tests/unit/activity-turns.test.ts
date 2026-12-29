@@ -159,3 +159,9 @@ describe("按用户回合聚合工作记录", () => {
 		expect(groups.get("a1")?.blocks).toEqual([]);
 	});
 });
+
+it("a trailing formal user message closes all historical activity", () => {
+	const a = message("a1", "assistant", [{ type: "thinking", thinking: "done" }], 2000);
+	const history = [message("u1", "user", []), a, message("u2", "user", [], 3000)];
+	expect(collectTurnActivities(history, true).get(a.id)?.streaming).toBe(false);
+});

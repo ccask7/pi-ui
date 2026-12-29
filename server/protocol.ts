@@ -427,6 +427,7 @@ export interface CollabTaskSummary {
 	status: CollabTaskStatus;
 	/** Transient pending marker while running (approval / question / retry). */
 	pending?: "approval" | "question" | "retry";
+	attention?: "finding" | "review";
 	errorCode?: string;
 	errorMessage?: string;
 	/** Persistent SDK user-message entry id of the task's own initial input. */
@@ -436,15 +437,56 @@ export interface CollabTaskSummary {
 	endedAt?: number;
 }
 
+export type CollabHandoff = "readOnly" | "withinScope";
+export interface CollabFollowUp {
+	objective: string;
+	handoff?: CollabHandoff;
+}
+export interface CollabWork {
+	workId: string;
+	parentSessionId: string;
+	title: string;
+	taskIds: string[];
+	updatedAt: number;
+	replyEntryId?: string;
+}
+export interface CollabWorkSummary extends CollabWork {
+	wait?: CollabAwait;
+	tasks?: CollabTaskSummary[];
+}
+export interface CollabAwait {
+	workId?: string;
+	waitId: string;
+	parentSessionId: string;
+	taskIds: string[];
+	status: "waiting" | "resuming" | "interrupted";
+	createdAt: number;
+	updatedAt: number;
+}
+
 export interface CollabProjectSnapshot {
+	enabledParentIds: string[];
 	projectCwd: string;
 	revision: number;
 	links: CollabLink[];
 	tasks: CollabTaskSummary[];
+	awaits?: CollabAwait[];
 }
 
 export type CollabCommand =
+	| { kind: "set_enabled"; projectCwd: string; parentSessionId: string; conversationId: string; enabled: boolean }
 	| { kind: "snapshot"; projectCwd: string }
+	| { kind: "works"; projectCwd: string; parentSessionId: string; conversationId: string; offset?: number }
+	| {
+			kind: "send_work";
+			projectCwd: string;
+			parentSessionId: string;
+			conversationId: string;
+			workId: string;
+			text: string;
+			attachments?: PromptAttachment[];
+			queue?: boolean;
+	  }
 	| {
 			kind: "create";
 			parentSessionId: string;
@@ -475,6 +517,7 @@ export type CollabCommand =
 	  }
 	| { kind: "steer"; taskId: string; instruction: string; projectCwd?: string }
 	| { kind: "stop"; taskId: string; projectCwd?: string }
+	| { kind: "cancel_await"; waitId: string; parentSessionId: string; projectCwd: string }
 	| { kind: "task"; taskId: string; projectCwd?: string }
 	| { kind: "result"; taskId: string; projectCwd?: string }
 	| { kind: "progress"; taskId: string; projectCwd: string }
@@ -522,6 +565,8 @@ export interface CollabMemberSummary {
 }
 
 export interface CollabAckPayload {
+	works?: CollabWorkSummary[];
+	nextOffset?: number;
 	instruction?: string;
 	task?: CollabTaskSummary;
 	members?: CollabMemberSummary[];
@@ -2983,21 +3028,25 @@ export type ServerMessage =
 	 *  revision gap). Only lightweight summaries — no chat content. */
 	| {
 			type: "collab_snapshot";
+			enabledParentIds: string[];
 			projectCwd: string;
 			revision: number;
 			links: CollabLink[];
 			tasks: CollabTaskSummary[];
+			awaits?: CollabAwait[];
 	  }
 	/** Incremental relation/task change for one project. Receivers drop updates
 	 *  whose base revision they already have and re-request the snapshot on a gap. */
 	| {
 			type: "collab_update";
+			parentEnabled?: { parentSessionId: string; enabled: boolean };
 			projectCwd: string;
 			baseRevision: number;
 			revision: number;
 			link?: CollabLink;
 			removedLinkId?: string;
 			task?: CollabTaskSummary;
+			awaits?: CollabAwait[];
 	  }
 	/** Acknowledgement of a collab_command (accepted, not completion). */
 	| {

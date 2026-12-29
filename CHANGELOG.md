@@ -8,6 +8,35 @@
 每个版本的内容按"实际合入该版本发布的提交"归档（以 `package.json` 的 version 变更提交为准），
 而不是按提交日期聚类——连续快速发布的 patch 版本以此为准最准确。
 
+## [0.0.25] — 2026-12-30
+
+### Added
+
+- 会话级协作开关：新会话及升级前历史会话默认关闭协作，在「协作」面板勾选「启用当前会话协作」后开启；按项目 + SDK `sessionId` 持久化白名单 `enabledParentIds`，不以窗口或标题标识。关闭时沿用原生工具，开启后按插件派遣方式（协作成员 / 两者均可用，默认两者）暴露协作工具；旧 `native`、旧布尔值与缺省值读取映射兼容且不自动改写旧配置。主会话忙碌时不可切换；关闭会原子取消该主会话 waiting 记录但不中断在途成员，历史仍可查看、停止、解除或手动引用，重新开启不补发旧汇报。
+- 异步等待与自动恢复（`collab_await`）：主模型可登记任务集合与目标并立即结束本轮，支持 `register` / `update` / `cancel`，同任务集合有效等待去重，允许多个独立等待；等待记录持久化到项目状态（`waiting` / `resuming` / `interrupted`）并通过快照/增量同步（协议 v40/v41）。任务完成、主会话空闲或重新打开时单写者认领，用隐藏的 `collab-resume` 自定义消息触发普通模型回复（优先复用协作汇报，必要时按任务 ID 补取结果）；不轮询、不自动打开已关闭会话、不抢占排队用户消息；应用重启把 `resuming` 标为 `interrupted` 不重放，可在成员卡片取消等待或手动继续。
+- 工作跟进与活动（v41）：引入 `ProjectState.works` 与 `workId`（单任务默认 taskId，组合/续派时持久化标识、标题、taskIds、最近主回复引用），支持 `followUp: { objective, handoff? }` 原子登记后续交付；`readOnly` 限一项只读续派、`withinScope` 限两项续派且每次最多一项、最多三次自动启动，仅明确授权时可用。自动轮次工具执行门禁只允许读取、判断、答复和一项授权协作派遣，直接写文件、shell、原生子代理及其他工具被拒绝；可查询 `collab_list({ works: true })` / `{ workId }`，新增 `works` / `send_work` 协议命令。协作面板新增「活动」页（按需首屏 20 项、加载更早、展示派遣/开始/结束时间、结果、主回复引用与补充要求/取消跟进），可切换回「成员」页。
+- 协作汇报与证据投影优化：普通报告正文最多 320 字符摘要，展开时按任务 ID 精确读取最多 8000 字符详情；自动恢复证据在本轮发送副本中补充并默认 8000 字符按人数分配，常规发送副本历史报告合计最多 1600 字符；`issueOnly` 任务解析首行 `NO_ISSUES` / `FINDINGS` / `UNABLE_TO_ASSESS`（含中文标记），缺失或截断时提示需查看且不授予权限；`collab_list` 支持工作摘要与按 `workId` 查询。
+
+### Changed
+
+- `session-collab` 插件版本升至 0.7.0，注册 9 个协作工具（新增 `collab_await`）；插件设置「已开启会话的派遣方式」仅对已开启会话生效，默认「两者均可用」；`host.collaboration` 与 `plugin-sdk/index.d.ts` 增加 `awaitTasks`、工作查询/后续交付/`issueOnly` 等参数；`plugin-sdk/index.d.ts` 权限族类型同步。
+- 协作面板在已开启会话默认显示「活动」页，按 revision 增量刷新当前页并在断线后重取；主回复引用按持久化条目 ID 定位，不在当前可见历史时提示加载更早消息；解除归属、停止任务、取消跟进等操作绑定具体 taskId / waitId，取消跟进不停止成员任务。
+- 更新 8 个扩展语言包，补齐等待与取消等待的 4 条译文（`de` / `es` / `fr` / `it` / `ja` / `ko` / `pt` / `ru`）。
+
+### Fixed
+
+- 修复多回合与自动重试界面的边界问题：以最后一条正式 user 消息作为当前回合边界，历史工作记录始终结算；会话忙碌只限制编辑/派生等操作；自动重试按会话、正式 user 条目 ID 与助手检查点缓存真实展示的实时消息并保留最后内容，权威落盘、切换、停止或新回合时失效；下一轮首增量早于正式 user 快照时作为临时尾部展示，不制造 user 或重激活历史回合。
+- 修复流式去重与耗时显示：优先当前正式回合、同毫秒同内容的上一回合不吞掉新帧；仅在确有更早时间且内容前缀匹配时保留旧帧抑制；明确 aborted/cancelled 优先于伴随错误，停止消息不再展示错误态；历史耗时不使用当前时钟伪造，活动组仅当前回合显示流式状态。
+- 修复协作汇报卡片折叠与展开内容不一致、已停止消息仍显示错误操作、主回复引用跳转及完成通知重复提示等问题。
+
+### i18n
+
+- 前端新增 21 条会话协作开关、异步等待、活动工作流与主回复引用中英文案，更新 1 条混合发送提示，移除 5 条直接派发/引用回复旧文案（`zh`/`en` 同步；8 个扩展语言包缺 key 时回退英文）；8 个扩展语言包同步补充 4 条等待状态与取消等待文案。
+
+### Tests
+
+- 新增 `tests/unit/collaboration-await.test.ts`、`tests/unit/collaboration-context.test.ts`；扩展 `tests/collaboration-flow-test.mjs`、`tests/collaboration-panel-test.mjs`、`tests/collaboration-test.mjs`、`tests/unit/collaboration-service.test.ts`、`tests/unit/collaboration-ui-status.test.ts`、`tests/unit/plugin-settings.test.ts`、`plugins/session-collab/test/collab.test.mjs`，以及 `tests/unit/activity-turns.test.ts`、`tests/unit/stream-reconcile.test.ts`、`tests/unit/message-list.test.ts`、`tests/message-pagination-test.mjs`、`tests/switch-session-background-test.mjs`，覆盖会话级开关、异步等待/恢复/中断、工作跟进与自动轮次门禁、活动分页、汇报证据投影、回合边界与重试显示等。
+
 ## [0.0.24] — 2026-12-28
 
 ### Added

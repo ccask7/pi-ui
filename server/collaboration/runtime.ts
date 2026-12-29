@@ -21,6 +21,7 @@ export interface CollabRuntimeEvent {
 	willRetry?: boolean;
 	outcome?: "succeeded" | "failed" | "stopped";
 	text?: string;
+	truncated?: boolean;
 	resultEntryId?: string | null;
 	memberName?: string;
 	inputEntryId?: string | null;
@@ -108,7 +109,7 @@ export interface CollabRuntimeHost {
 	findOpenBySession(sessionId: string): { conversationId: string; busy: boolean } | null;
 	pendingState(conversationId: string): CollabTaskSummary["pending"];
 	releaseIdle(conversationId: string): void;
-	readEntryText(cwd: string, sessionId: string, entryId: string): Promise<string | null>;
+	readEntryText(cwd: string, sessionId: string, entryId: string, freshOnMiss?: boolean): Promise<string | null>;
 	discardEmptyMember?(conversationId: string, sessionId: string): Promise<boolean>;
 }
 

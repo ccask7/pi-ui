@@ -44,7 +44,7 @@ afterEach(() => {
 describe("会话协作派遣方式", () => {
 	it.each([
 		[true, "collaboration"],
-		[false, "native"],
+		[false, "both"],
 	] as const)("旧开关 %s 在宿主、插件与界面保持一致且不改写旧文件", async (enableDispatch, expected) => {
 		const id = "session-collab";
 		const folder = join(dir, "plugins", id);

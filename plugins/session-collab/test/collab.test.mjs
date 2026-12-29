@@ -45,6 +45,10 @@ function makeHost(initialSettings = { enableDispatch: false }) {
 				calls.push({ method: "result", binding, toolCallId, args });
 				return { ok: true, taskId: args.taskId, text: "done" };
 			},
+			awaitTasks: async (binding, toolCallId, args) => {
+				calls.push({ method: "awaitTasks", binding, toolCallId, args });
+				return { ok: true, waitId: "w1", status: "waiting" };
+			},
 			wait: async (binding, toolCallId, args) => {
 				calls.push({ method: "wait", binding, toolCallId, args });
 				return { ok: true, tasks: args.taskIds.map((taskId) => ({ taskId, status: "succeeded" })) };
@@ -77,9 +81,9 @@ const binding = {
 test("dispatch mode switches invalidate cached tools and history queries never select a parent", async () => {
 	const made = makeHost({ dispatchMode: "native" });
 	const off = plugin.activate(made.host);
-	assert.equal(made.tools.size, 8);
+	assert.equal(made.tools.size, 9);
 	made.setSettings({ dispatchMode: "collaboration" });
-	assert.equal(made.tools.size, 8);
+	assert.equal(made.tools.size, 9);
 	const old = made.tools.get("collab_create");
 	const query = made.tools.get("collab_list");
 	await query.execute(
@@ -91,10 +95,10 @@ test("dispatch mode switches invalidate cached tools and history queries never s
 	);
 	assert.deepEqual(made.calls[0].args, { linkId: "link-2", beforeTaskId: "task-26" });
 	made.setSettings({ dispatchMode: "both" });
-	assert.equal(made.tools.size, 8);
+	assert.equal(made.tools.size, 9);
 	const next = made.tools.get("collab_create");
 	made.setSettings({ dispatchMode: "native" });
-	assert.equal(made.tools.size, 8);
+	assert.equal(made.tools.size, 9);
 	for (const tool of [old, next]) {
 		const r = await tool.execute("stale", { name: "noop", instruction: "stale" }, undefined, undefined, binding);
 		assert.equal(r.details.errorCode, "DISABLED");
@@ -130,14 +134,15 @@ test("new members accept optional model settings without forwarding parent ident
 test("host receives tool definitions for explicit @ mentions even in native mode", () => {
 	const made = makeHost({ enableDispatch: false });
 	const off = plugin.activate(made.host);
-	assert.equal(made.tools.size, 8);
+	assert.equal(made.tools.size, 9);
 	off();
 });
 
-test("session-collab registers all 8 tools when AI dispatch is enabled and unregisters on disable/reload", async () => {
+test("session-collab registers all 9 tools when AI dispatch is enabled and unregisters on disable/reload", async () => {
 	const made = makeHost({ enableDispatch: true });
 	const off = plugin.activate(made.host);
 	assert.deepEqual([...made.tools.keys()].sort(), [
+		"collab_await",
 		"collab_create",
 		"collab_dispatch",
 		"collab_list",
@@ -166,11 +171,21 @@ test("session-collab registers all 8 tools when AI dispatch is enabled and unreg
 	assert.equal(made.calls[1].args.childSessionId, "sess-child");
 	assert.equal(made.calls[1].args.linkId, "link-1");
 
+	const awaitTool = made.tools.get("collab_await");
+	const registered = await awaitTool.execute(
+		"await",
+		{ taskIds: ["t1", "t2"], objective: "Combine feedback", parentSessionId: "spoof" },
+		undefined,
+		undefined,
+		binding,
+	);
+	assert.equal(registered.details.waitId, "w1");
+	assert.deepEqual(made.calls[2].args, { taskIds: ["t1", "t2"], objective: "Combine feedback" });
 	// Mode changes refresh definitions once, without duplicating them.
 	made.setSettings({ enableDispatch: false });
-	assert.equal(made.tools.size, 8);
+	assert.equal(made.tools.size, 9);
 	made.setSettings({ enableDispatch: true });
-	assert.equal(made.tools.size, 8);
+	assert.equal(made.tools.size, 9);
 	off();
 	assert.equal(made.tools.size, 0);
 });

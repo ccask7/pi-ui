@@ -81,7 +81,28 @@ window.failRetry = () => {
   state = {...state,messages:[...state.messages,final],streamingMessage:null,isStreaming:false,retry:null};
   paint();
 };
-window.openExportImage = openExportImage;`;
+window.openExportImage = openExportImage;
+window.seedActivityReplay = () => {
+  const u1 = {...msg("u-a","user","question A"),timestamp:1000};
+  const a = {...msg("a-a","assistant","answer A"),timestamp:2000,stopReason:"stop",
+    content:[{type:"thinking",thinking:"done"},{type:"toolCall",id:"tool-a",name:"read",argumentsText:"{}"},{type:"text",text:"answer A"}]};
+  const result = {...msg("result-a","toolResult","ok"),timestamp:4000,toolCallId:"tool-a"};
+  state = {conversationId:String(++key),messages:[u1,a,result],queue:{steering:[],followUp:[]},isStreaming:false,streamingMessage:null,stats:{tokens:{}}};
+  paint();
+};
+window.appendSecondQuestion = () => {
+  state = {...state,isStreaming:true,messages:[...state.messages,{...msg("u-b","user","question B"),timestamp:5000}]};
+  paint();
+};
+window.emptySecondFrame = () => {
+  state = {...state,streamingMessage:{id:"stream-6000",role:"assistant",timestamp:6000,content:[]}};
+  paint();
+};
+window.secondDelta = () => {
+  state = applyMessageDelta(state, {type:"message_delta",conversationId:state.conversationId,
+    seq:1,messageId:"stream-6000",usage:null,assistantMessageEvent:{type:"text_delta",contentIndex:0,delta:"answer B"}});
+  paint();
+};`;
 const { outputFiles } = await build({
 	stdin: { contents: source, resolveDir: root, loader: "tsx" },
 	bundle: true,
@@ -265,9 +286,53 @@ try {
 	await bottom();
 	assert.equal(await page.locator(".messages [data-msg-id='stream-54321']").count(), 0);
 	assert.equal(await page.locator(".messages [data-msg-id='a-54321-1']").count(), 1);
+	// Replay both possible wire orders in real Chrome. The early-delta order
+	// is also recorded by switch-session-background-test.mjs using a mock model.
+	const prior = page.locator('[data-msg-id="a-a"]');
+	const priorGroup = prior.locator(".activity-group");
+	const checkPrior = async (label, title) => {
+		assert.equal(await prior.count(), 1, label);
+		assert.equal(await prior.locator(".activity-group.live").count(), 0, label);
+		assert.equal(await priorGroup.locator(".activity-title").textContent(), title, label);
+		assert.equal(await prior.locator(".activity-group.open").count(), 1, label);
+		assert.ok(!(await prior.getAttribute("class")).includes("msg-stage"), label);
+	};
+	await page.evaluate(() => window.seedActivityReplay());
+	await priorGroup.locator(".activity-head").click();
+	const title = await priorGroup.locator(".activity-title").textContent();
+	await page.evaluate(() => window.appendSecondQuestion());
+	await checkPrior("formal-user-before-delta", title);
+	assert.equal(await page.locator(".streaming-wait").count(), 1);
+	await page.evaluate(() => window.emptySecondFrame());
+	await checkPrior("empty-first-frame", title);
+	assert.equal(await page.locator(".streaming-wait").count(), 0);
+	assert.equal(await page.locator(".thinking-wait").count(), 1);
+	await page.evaluate(() => window.secondDelta());
+	assert.equal(await page.locator(".thinking-wait").count(), 0);
+	assert.equal(await page.locator('[data-msg-id="stream-6000"]').count(), 1);
+	await page.evaluate(() => window.finish());
+	assert.equal(await page.locator('[data-msg-id="stream-6000"]').count(), 0);
+	assert.equal(await page.locator('[data-msg-id="final"]').count(), 1);
+	await checkPrior("formal handoff", title);
+
+	await page.evaluate(() => window.seedActivityReplay());
+	await priorGroup.locator(".activity-head").click();
+	const earlyTitle = await priorGroup.locator(".activity-title").textContent();
+	await page.evaluate(() => window.secondDelta());
+	await checkPrior("delta-before-formal-user", earlyTitle);
+	assert.equal(await page.locator(".qn-bar").count(), 1);
+	assert.equal(await page.locator('[data-msg-id="stream-6000"]').count(), 1);
+	await page.evaluate(() => window.appendSecondQuestion());
+	await checkPrior("formal-user-takes-over", earlyTitle);
+	assert.equal(await page.locator(".qn-bar").count(), 2);
+	assert.equal(await page.locator('[data-msg-id="stream-6000"]').count(), 1);
+	await page.evaluate(() => window.finish());
+	assert.equal(await page.locator('[data-msg-id="stream-6000"]').count(), 0);
+	assert.equal(await page.locator('[data-msg-id="final"]').count(), 1);
+	await checkPrior("early-delta handoff", earlyTitle);
 	assert.deepEqual(errors, []);
 	console.log(
-		"PASS: initial page, anchor, streaming, auto-retry scroll stability, back to bottom, search, question jump, export preview, oversized turn with attachments",
+		"PASS: initial page, anchor, streaming, auto-retry scroll stability, back to bottom, search, question jump, export preview, oversized turn with attachments, both user/delta arrival orders",
 	);
 } finally {
 	await browser.close();

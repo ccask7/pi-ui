@@ -1193,7 +1193,9 @@ export const ChatInput = memo(function ChatInput({
 				const reply = await collaboration.request(
 					mentioning
 						? { ...common, kind: "mention", members: targets }
-						: { ...common, kind: "send_results", taskIds: choices.map((c) => c.id), queue },
+						: choices[0]?.kind === "work"
+							? { ...common, kind: "send_work", workId: choices[0].id, queue }
+							: { ...common, kind: "send_results", taskIds: choices.map((c) => c.id), queue },
 				);
 				if (!reply.ok) {
 					onNotice("error", reply.error || t("collabRequestFailed"));

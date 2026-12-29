@@ -29,12 +29,16 @@ function mountList(extraProps: Record<string, unknown> = {}) {
 		streamingMessage: UiMessage | null = null,
 		isStreaming = !!streamingMessage,
 		liveOutputs = new Map<string, LiveOutput>(),
+		extraState: Partial<UiState> = {},
 	) => {
 		const state: Partial<UiState> = {
+			conversationId: "test-conversation",
+			sessionId: "test-session",
 			messages,
 			streamingMessage,
 			isStreaming,
 			queue: { steering: [], followUp: [] },
+			...extraState,
 		};
 		act(() =>
 			root.render(
@@ -305,4 +309,147 @@ it("同毫秒的不同正文保留两条，定稿后只留一个失败重试入�
 	expect(box.querySelectorAll(".msg-retry-btn")).toHaveLength(1);
 	box.querySelector<HTMLButtonElement>(".msg-retry-btn")!.click();
 	expect(onRetry).toHaveBeenCalledOnce();
+});
+
+it("a second formal user question shows one waiting hint, without reactivating the previous activity", () => {
+	const { box, render } = mountList();
+	const first = message("u1", "user");
+	const a = {
+		...message("a1", "assistant"),
+		timestamp: 10,
+		stopReason: "stop",
+		content: [{ type: "thinking", thinking: "done" } as const, { type: "text", text: "answer" } as const],
+	};
+	const second = message("u2", "user");
+	render([first, a]);
+	const group = box.querySelector(".activity-group");
+	const title = group?.querySelector(".activity-title")?.textContent;
+	act(() => group?.querySelector<HTMLButtonElement>(".activity-head")?.click());
+	render([first, a, second], null, true);
+	expect(box.querySelector('[data-msg-id="a1"] .activity-group')).toBe(group);
+	expect(box.querySelector('[data-msg-id="a1"] .activity-group.open')).not.toBeNull();
+	expect(box.querySelectorAll(".activity-group.live")).toHaveLength(0);
+	expect(group?.querySelector(".activity-title")?.textContent).toBe(title);
+	expect(box.querySelectorAll(".streaming-wait")).toHaveLength(1);
+	const empty = { id: "stream-20", role: "assistant", timestamp: 20, content: [] };
+	render([first, a, second], empty, true);
+	expect(box.querySelectorAll(".streaming-wait")).toHaveLength(0);
+	expect(box.querySelectorAll(".thinking-wait")).toHaveLength(1);
+	render([first, a, second], null, false);
+	expect(box.querySelectorAll(".streaming-wait, .thinking-wait")).toHaveLength(0);
+});
+
+it("retry placeholders are scoped to the current user turn and removed on formal handoff", () => {
+	const { box, render } = mountList();
+	const first = message("u1", "user");
+	const second = message("u2", "user");
+	const a = {
+		id: "stream-10",
+		role: "assistant",
+		timestamp: 10,
+		content: [{ type: "text", text: "old-attempt" } as const],
+	};
+	const retry = { attempt: 1, maxAttempts: 2, delayMs: 100, errorMessage: "provider" };
+	render([first], a, true);
+	render([first, second], null, true, new Map(), { retry });
+	expect(box.querySelector('[data-msg-id="stream-10"]')).toBeNull();
+	expect(box.querySelectorAll(".retry-notice")).toHaveLength(1);
+	expect(box.querySelectorAll(".streaming-wait")).toHaveLength(0);
+	const b = { ...a, id: "stream-20", timestamp: 20, content: [{ type: "text", text: "new-attempt" } as const] };
+	render([first, second], b, true);
+	render([first, second], null, true, new Map(), { retry });
+	expect(box.querySelector('[data-msg-id="stream-20"]')).not.toBeNull();
+	render([first, second, { ...b, id: "formal-b" }], b, true, new Map(), { retry });
+	expect(box.querySelector('[data-msg-id="stream-20"]')).toBeNull();
+	expect(box.querySelectorAll('[data-msg-id="formal-b"]')).toHaveLength(1);
+});
+
+it("user cancellation wins over accompanying error and is not retryable", () => {
+	const { box, render } = mountList();
+	const stopped: UiMessage = {
+		id: "a",
+		role: "assistant",
+		timestamp: 10,
+		content: [{ type: "thinking", thinking: "..." }],
+		stopReason: "aborted",
+		errorMessage: "Aborted",
+	};
+	render([message("u", "user"), stopped], null, false);
+	expect(box.querySelector(".activity-group.stopped")).not.toBeNull();
+	expect(box.querySelector(".activity-group.failed")).toBeNull();
+	expect(box.querySelector(".msg-retry-btn")).toBeNull();
+});
+
+it("a new delta before the formal user checkpoint stays an unowned live tail", () => {
+	const { box, render } = mountList();
+	const u1 = message("u1", "user");
+	const a = {
+		id: "a1",
+		role: "assistant",
+		timestamp: 10,
+		content: [{ type: "thinking", thinking: "done" } as const, { type: "text", text: "answer A" } as const],
+		stopReason: "stop",
+	};
+	render([u1, a]);
+	const previous = box.querySelector('[data-msg-id="a1"]');
+	const live = {
+		id: "stream-20",
+		role: "assistant",
+		timestamp: 20,
+		content: [{ type: "text", text: "answer B" } as const],
+	};
+	render([u1, a], live, false);
+	expect(box.querySelector('[data-msg-id="a1"]')).toBe(previous);
+	expect(previous?.classList.contains("msg-stage")).toBe(false);
+	expect(previous?.querySelector(".activity-group.live")).toBeNull();
+	expect(box.querySelectorAll('[data-msg-id="stream-20"]')).toHaveLength(1);
+	expect(box.querySelectorAll(".qn-bar")).toHaveLength(1);
+	render([u1, a, message("u2", "user")], live, true);
+	expect(box.querySelector('[data-msg-id="a1"] .activity-group.live')).toBeNull();
+	expect(box.querySelectorAll(".qn-bar")).toHaveLength(2);
+	expect(box.querySelectorAll('[data-msg-id="stream-20"]')).toHaveLength(1);
+});
+
+it("a reused message identity in another conversation cannot inherit a retry frame", () => {
+	const { box, render } = mountList();
+	const user = { ...message("u", "user"), entryId: "entry" };
+	const live = {
+		id: "stream-10",
+		role: "assistant",
+		timestamp: 10,
+		content: [{ type: "text", text: "attempt" } as const],
+	};
+	const retry = { attempt: 1, maxAttempts: 2, delayMs: 100, errorMessage: "provider" };
+	render([user], live, true);
+	render([user], null, true, new Map(), { conversationId: "other-conversation", retry });
+	expect(box.querySelector('[data-msg-id="stream-10"]')).toBeNull();
+	expect(box.querySelectorAll(".retry-notice")).toHaveLength(1);
+	render([user], live, true, new Map(), { conversationId: "other-conversation" });
+	render([user], null, false, new Map(), { conversationId: "other-conversation", retry });
+	expect(box.querySelector('[data-msg-id="stream-10"]')).toBeNull();
+	expect(box.querySelector(".retry-notice")).toBeNull();
+});
+
+it("compaction and queued prompts do not invent an additional formal turn", () => {
+	const { box, render } = mountList();
+	const user = message("u", "user");
+	const compaction = { startedAt: Date.now(), reason: "manual" as const };
+	render([user], null, true, new Map(), { compaction });
+	expect(box.querySelectorAll(".compact-notice")).toHaveLength(1);
+	expect(box.querySelector(".streaming-wait")).toBeNull();
+	const activity: UiMessage = { id: "a", role: "assistant", content: [{ type: "thinking", thinking: "..." }] };
+	render([user, activity], null, true, new Map(), { queue: { steering: [], followUp: ["next"] } });
+	expect(box.querySelectorAll(".qn-bar")).toHaveLength(1);
+	expect(box.querySelectorAll(".activity-group.live")).toHaveLength(1);
+	expect(box.querySelector(".streaming-wait")).toBeNull();
+});
+
+it("a collaboration temporary overlay does not create a second waiting hint or formal question", () => {
+	const { box, render } = mountList({
+		collabTaskOverlay: { taskId: "task", status: "starting", createdAt: 1000, instruction: "Review" },
+	});
+	render([], null, true);
+	expect(box.querySelectorAll(".collab-task-temp")).toHaveLength(1);
+	expect(box.querySelectorAll(".qn-bar")).toHaveLength(0);
+	expect(box.querySelector(".streaming-wait")).toBeNull();
 });

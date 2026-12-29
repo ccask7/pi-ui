@@ -2,23 +2,29 @@
 	"id": "session-collab",
 	"name": "会话协作",
 	"nameEn": "Session Collaboration",
-	"version": "0.6.0",
+	"version": "0.7.0",
 	"icon": "🤝",
 	"description": "在会话顶部打开协作面板，派发后台任务、复用成员和查看进度。在主会话 @ 成员安排工作或查询进度，任务结束后自动汇报。",
 	"descriptionEn": "Open Collaborate above the chat to assign background work, reuse members, and check progress. Mention members in the main chat to assign work or check progress. Task results appear automatically.",
 	"apiVersion": 2,
 	"view": false,
-	"permissions": ["tools", "collaboration"],
+	"permissions": [
+		"tools",
+		"collaboration"
+	],
 	"settings": [
 		{
 			"key": "dispatchMode",
 			"type": "select",
-			"label": "AI 派遣方式",
-			"labelEn": "AI delegation",
-			"options": ["native", "collaboration", "both"],
-			"default": "native",
-			"hint": "选「协作成员」时，主会话只能通过协作面板派遣，每项目最多同时执行 3 个协作任务。「两者均可用」由模型选择。原生工具仍受工具设置限制。明确 @ 时由主模型管理所选成员，不受此默认方式影响。派遣可能产生模型费用。",
-			"hintEn": "Members only sends main chat assignments to the panel (3 active tasks per project). Both lets the model choose. Native tools follow tool settings. Explicit @ mentions let the main model manage only the selected members in all modes. Runs may incur model costs."
+			"label": "已开启会话的派遣方式",
+			"labelEn": "Delegation in enabled sessions",
+			"options": [
+				"collaboration",
+				"both"
+			],
+			"default": "both",
+			"hint": "仅影响已开启协作的会话。关闭时使用原生子代理。",
+			"hintEn": "Applies only to enabled chats. Disabled chats use native tools."
 		}
 	],
 	"iconSvg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\"><path d=\"M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2\"/><circle cx=\"9\" cy=\"7\" r=\"4\"/><path d=\"M22 21v-2a4 4 0 0 0-3-3.87\"/><path d=\"M16 3.13a4 4 0 0 1 0 7.75\"/></svg>"

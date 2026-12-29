@@ -3,6 +3,10 @@
 	"nativeName": "Español",
 	"version": "0.68.1",
 	"strings": {
+		"collabAwaitWaiting": "El chat principal continuará cuando terminen las tareas",
+		"collabAwaitResuming": "El chat principal se está reanudando",
+		"collabAwaitInterrupted": "Reanudación automática interrumpida; continúa manualmente",
+		"collabCancelAwait": "Cancelar espera",
 		"docTitle": "Ccui — agente de codificación pi",
 		"cancel": "Cancelar",
 		"ok": "Aceptar",

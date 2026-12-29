@@ -107,6 +107,7 @@ Windows 桌面安装版的「设置 → 通用 → 检查更新」通过 Electro
 - **长会话动态首屏窗口**：`message-window.ts` 只控制 `MessageList` 的渲染范围，不截断后端快照或 AI 上下文。切换会话后先挂载最后一个用户回合：`useLayoutEffect` 用 `.messages-content` 实际内容高度（扣除 `.messages` 上下内边距）同步补齐到可视区域后即提交首帧，额外约 0.75 屏缓冲由首帧绘制后的异步任务分批补充（卸载/切换/上滚立即取消）；用户上滚加载每次扩展两个完整回合。窗口起点用消息 ID 锚定，向上插入时以 `[data-lazy-id]` 消息为锚并按相对视口偏移补偿 `scrollTop`；`ResizeObserver` 监听内容高度变化（图片/代码/公式）同帧合并校正，滚动高亮/锚点捕获也合并到同一 rAF。搜索、问题导航与图片导出仍通过同一窗口扩展路径显示目标；已加载消息保持真实渲染，未加载前缀仅在搜索打开时扫描。导出目录改为按需构建，整条消息复制文本延迟到点击时计算，首屏不再全量跑 `useLayoutEffect`。
 - **流式渲染**。以最后一个用户问题为界复用前面各回合的工作记录。最后一问尚无助手消息时，运行状态仍属于最近的助手回合。问题导航保留完整序号，只在已加载范围查询位置。导航按钮依赖问题、当前序号、尺寸、语言和跳转回调，正文增量无需重建。自动重试等待期间保留最后一份不带错误态的流式消息作为视觉内容，权威快照撤掉失败 attempt 时不让长回复塌缩并跳到顶部；新 attempt 到达或重试结算后立即恢复权威消息，临时错误仍不进入 UI 转录。
 - **流式状态拆分**。`MessageList` 分别传递会话级生成状态 `isConversationStreaming` 与单条消息生成状态 `isMessageStreaming`：历史消息在会话生成期间仍可复制/导出，编辑重问、派生分支、回滚保留入口但禁用并提示等待；已打开的编辑重问框在会话进入生成状态后禁止提交（含 Ctrl+Enter）并保留草稿；正在生成的消息按原流式逻辑渲染并隐藏结构操作。聚合工作记录仍以 `turnActivity.streaming` 判断运行态。
+- **当前回合边界与重试**：`activity-turns.ts` 以最后一条正式 user 消息为边界，历史工作记录始终结算；会话忙碌仅控制编辑/派生等操作。当前问题尚无助手时显示等待条，空首帧接管后只显示原 thinkingWait；自动重试按会话、正式 user entryId（缺失时用消息 ID）及助手检查点缓存真实展示的单份实时消息，权威落盘、切换、停止及新回合使缓存失效。已确认下一轮首增量可能早于正式 user 快照：遇到已结算的助手时临时作为未归属尾部展示，等权威边界接管，不制造新 user 或重激活历史。去重优先当前正式回合，同毫秒同内容的上一回合不应吞掉新帧；仅在确有更早时间且内容前缀匹配时保留旧帧抑制。明确 aborted/cancelled 优先于伴随错误，历史耗时不使用当前时钟伪造。
 - **分支派生持久化**。`forkSession()` 对持久会话用独立 `SessionManager` 执行 `createBranchedSession()` 后直接复用该实例创建 runtime，不再按路径二次 `open()`。SDK 在分支尚无 assistant 消息时会延迟落盘，该实例仍保留完整上下文与父会话信息，首次助手回复后写盘；派生完成与延迟落盘后的列表刷新都会失效短期 session-info 缓存。
 - **提问导航条让位**：`qn-rail` 钉在消息区右侧 14~38px，桌面（≥641px，rail 仅此时存在）恒定预留 `--chat-rail: 48px`，左右同时加 → 两列依旧等宽、左右边缘依旧对齐；主列够宽时（居中留白 > 48px）`max()` 取原值，宽屏观感不变。恒定预留而非「有 rail 才预留」是为了避免第一条消息发出、rail 出现时整列突然缩 28px。
 - **回归**：`tests/message-pagination-test.mjs` 验证上翻、跨页跳转、搜索和导出预览。`tests/chat-column-align-test.mjs`（多视口 × 宽屏聊天列开关 × 手机，逐一比对 `.msg` / `.msg-text` / `.retry-notice` / `.inputbox` / `.goalbar` / `.slash-menu` / `.dialog-inline` 的左右边缘与宽度，并断言 rail 不压消息列）。
@@ -316,9 +317,11 @@ pointer-events:none、2.2s 淡出），避免用户以为页面自己在动。�
 
 离线回归见 `tests/unit/token-session.test.ts` 和 `tests/unit/token-policy.test.ts`，前者使用临时项目与模拟响应执行真实 SDK 会话。
 
-## 会话协作（session-collab，协议 v38）
+## 会话协作（session-collab，协议 v41）
 
-插件的 `dispatchMode` 支持 `native`、`collaboration` 和 `both`。宿主兼容旧 `enableDispatch`，在工具同步和实际调用时检查普通主会话的派遣方式。普通消息选择协作模式时暂停 `subagent_spawn` 与 `delegate_task`，保留旧代理管理能力。切换模式后按原有工具设置和当前会话预设恢复。插件工具的注册代次变更后，旧调用失效。面板「继续任务」以用户身份直接派发。
+异步协作等待由 `server/collaboration/await-service.ts` 管理：`collab_await` 只登记当前主会话有权访问的任务集合和未完成目标。`ProjectState.awaits` 沿用原子存储及 revision，等待变更通过 `collab_snapshot` / `collab_update` 的 `awaits` 字段同步，仅传递等待状态及关联 ID，等待状态摘要不重复传输目标正文；目标保存在服务端等待记录，普通工具调用参数和会话历史仍按原机制同步。不伪造任务更新。任务完成、主会话空闲及重新打开会话时触发检查，对原主会话实例取得单写入权后认领；不轮询、不自动打开已关闭会话，不抢占排队用户消息。恢复用隐藏的 `collab-resume` 自定义消息触发普通模型回复，优先复用上下文中的独立协作汇报，必要时按任务 ID 补充结果。重启前 `resuming` 状态标记 `interrupted`，不重放模型请求。
+
+会话协作按项目在现有状态文件中保存 SDK sessionId 白名单 `enabledParentIds`，缺省关闭。开启会话使用 collaboration 或 both，关闭会话保留原生工具。服务端在工具同步、实际调用和异步等待认领时复核开关；状态变更只刷新已打开的同一会话实例，不重建 SDK 会话。
 
 AI 续派使用成员当前的 `linkId` 和 `childSessionId`，同一写入操作内校验两者。新版面板和 `@` 也携带 `linkId`。按成员查历史只返回分页任务摘要，游标使用同一关系中的任务 ID。补充、停止和读取结果按指定任务处理。
 

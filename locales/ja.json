@@ -3,6 +3,10 @@
 	"nativeName": "日本語",
 	"version": "0.69.0",
 	"strings": {
+		"collabAwaitWaiting": "タスク完了後にメインチャットが処理を続行します",
+		"collabAwaitResuming": "メインチャットが自動再開中",
+		"collabAwaitInterrupted": "自動再開が中断されました。手動で続行してください",
+		"collabCancelAwait": "待機をキャンセル",
 		"docTitle": "Ccui — pi コーディングエージェント",
 		"cancel": "キャンセル",
 		"ok": "OK",

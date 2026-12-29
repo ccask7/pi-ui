@@ -21,6 +21,7 @@ export function summarizeTask(task: StoredTask, pending?: CollabTaskSummary["pen
 		title: task.title,
 		status: task.status,
 		...(pending ? { pending } : {}),
+		...(task.attention ? { attention: task.attention } : {}),
 		...(task.errorCode ? { errorCode: task.errorCode } : {}),
 		...(task.errorMessage ? { errorMessage: task.errorMessage } : {}),
 		...(task.inputEntryId ? { inputEntryId: task.inputEntryId } : {}),
@@ -52,6 +53,7 @@ export function buildSnapshot(
 	return {
 		projectCwd,
 		revision: state.revision,
+		enabledParentIds: state.enabledParentIds ?? [],
 		links: toLinks(state),
 		tasks: state.tasks.map((t) => summarizeTask(t, pendingOf?.(t))),
 	};
@@ -129,10 +131,19 @@ export async function readEntryText(transcriptPath: string, entryId: string): Pr
 	}
 }
 
-export function truncateResult(text: string): { text: string; truncated: boolean } {
-	if (text.length <= RESULT_TEXT_CAP) return { text, truncated: false };
+export function truncateResult(text: string, cap = RESULT_TEXT_CAP): { text: string; truncated: boolean } {
+	if (text.length <= cap) return { text, truncated: false };
 	return {
-		text: `${text.slice(0, RESULT_TEXT_CAP)}\n…[已截断 truncated ${text.length - RESULT_TEXT_CAP} chars]`,
+		text: excerptText(text, cap),
 		truncated: true,
 	};
+}
+
+/** Bound text by UTF-16 characters, preserving both ends and labelling omissions. */
+export function excerptText(text: string, cap: number): string {
+	if (text.length <= cap) return text;
+	const marker = "\n[节选 / Excerpt; middle omitted]\n";
+	if (cap <= marker.length) return marker.slice(0, cap);
+	const tail = Math.floor((cap - marker.length) / 2);
+	return text.slice(0, cap - marker.length - tail) + marker + text.slice(-tail);
 }

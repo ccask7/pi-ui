@@ -42,7 +42,6 @@ export function PluginSettingsForm({
 		pluginSelectValues(f, models, draft[f.key]).map((v) => {
 			if (v === "") return { value: "", label: t("pluginSettingsInherit") };
 			if (plugin.id === "session-collab" && f.key === "dispatchMode") {
-				if (v === "native") return { value: v, label: t("collabModeNative") };
 				if (v === "collaboration") return { value: v, label: t("collabModeMembers") };
 				if (v === "both") return { value: v, label: t("collabModeBoth") };
 			}

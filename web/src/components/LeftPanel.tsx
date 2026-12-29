@@ -129,7 +129,10 @@ interface LeftPanelProps {
 	/** 路径补全（用于项目管理面板的目录浏览与补全）。 */
 	pathCompletions?: { name: string; path: string; type: "dir" | "file" }[];
 	/** Session collaboration: per-project projections + typed command requester. */
-	collab?: Record<string, { revision: number; links: CollabLink[]; tasks: CollabTaskSummary[] }>;
+	collab?: Record<
+		string,
+		{ revision: number; links: CollabLink[]; tasks: CollabTaskSummary[]; enabledParentIds?: string[] }
+	>;
 	collabRequest?: (command: CollabCommand) => Promise<CollabAckMsg>;
 	collabPluginActive?: boolean;
 }
@@ -607,14 +610,18 @@ export const LeftPanel = memo(function LeftPanel({
 						if (latest) entries.push(mk("host:collab-task", t("collabViewTask"), 70));
 						const taskActive = isActiveTask(latest);
 						if (taskActive) {
-							if (collabPluginActive && canSteerTask(latest))
+							if (
+								collabPluginActive &&
+								st?.enabledParentIds?.includes(memberLink.parentSessionId) &&
+								canSteerTask(latest)
+							)
 								entries.push(mk("host:collab-steer", t("collabSteer"), 71));
 							entries.push(mk("host:collab-stop", t("collabStop"), 72));
 						}
 						// Detach only when no task is active (matches server-side BUSY rule).
 						if (!taskActive) entries.push(mk("host:collab-detach", t("collabDetach"), 73));
 						entries.push(mk("host:collab-back", t("collabBackToParent"), 74));
-					} else if (collabPluginActive) {
+					} else if (collabPluginActive && sid && st?.enabledParentIds?.includes(sid)) {
 						entries.push(mk("host:collab-new", t("collabNew"), 70));
 						entries.push(mk("host:collab-attach", t("collabAttach"), 71));
 					}
@@ -644,13 +651,13 @@ export const LeftPanel = memo(function LeftPanel({
 				const projectCwd = target.cwd;
 				const st = collabFor(projectCwd);
 				const sid = target.sessionId;
-				if (entry.id === "host:collab-new" && sid) {
+				if (entry.id === "host:collab-new" && sid && st?.enabledParentIds?.includes(sid)) {
 					setCollabName("");
 					setCollabInstruction("");
 					setCollabDialog({ kind: "new", projectCwd, parentSessionId: sid });
 					return;
 				}
-				if (entry.id === "host:collab-attach" && sid) {
+				if (entry.id === "host:collab-attach" && sid && st?.enabledParentIds?.includes(sid)) {
 					setCollabPick("");
 					setCollabDialog({ kind: "attach", projectCwd, parentSessionId: sid });
 					return;
@@ -714,7 +721,14 @@ export const LeftPanel = memo(function LeftPanel({
 					})();
 					return;
 				}
-				if (entry.id === "host:collab-steer" && latest && canSteerTask(latest)) {
+				if (
+					entry.id === "host:collab-steer" &&
+					latest &&
+					link &&
+					collabPluginActive &&
+					st?.enabledParentIds?.includes(link.parentSessionId) &&
+					canSteerTask(latest)
+				) {
 					setCollabInstruction("");
 					setCollabDialog({ kind: "steer", projectCwd, taskId: latest.taskId, title: latest.title });
 					return;

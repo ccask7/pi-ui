@@ -125,7 +125,7 @@ try {
 	);
 	check(
 		"native mode has host definitions for explicit @ mentions",
-		collabPlugin?.settingsValues?.dispatchMode === "native" && collabPlugin.agentTools?.length === 8,
+		collabPlugin?.settingsValues?.dispatchMode === "both" && collabPlugin.agentTools?.length === 9,
 	);
 
 	// Saving plugin settings must keep the same plugin-list shape (active stays true).
@@ -135,7 +135,7 @@ try {
 	);
 	const afterPlugin = pluginsAfterSave.plugins.find((p) => p.id === "session-collab");
 	check("plugin list after settings save keeps active=true", afterPlugin?.active === true, JSON.stringify(afterPlugin));
-	check("enabling AI dispatch registers collab tools", (afterPlugin?.agentTools?.length ?? 0) === 8);
+	check("enabling AI dispatch registers collab tools", (afterPlugin?.agentTools?.length ?? 0) === 9);
 
 	const snap = await c.waitFor("collab_snapshot", 8000);
 	check(

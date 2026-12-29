@@ -1185,6 +1185,7 @@ export function App() {
 	const dismissedQuestionIdsRef = useRef<Set<string>>(new Set());
 	const activeConvId = chat.activeConversationId || chat.state?.conversationId || "";
 	const coop = useCollabWorkspace(chat, collabRequest, pushNotice, newTaskOpen || !!workspacePage);
+	const [collabReplyJump, setCollabReplyJump] = useState<{ id: string; nonce: number }>();
 	const navigateMember = (sessionId: string) => {
 		// A member may finish and release its runtime between render and click.
 		// Both routes reuse a live session and can reopen it after release.
@@ -1691,6 +1692,8 @@ export function App() {
 											<div className="new-task-empty" aria-label={t("newTask")} />
 										) : (
 											<MessageList
+												collabRequest={collabRequest}
+												collabReplyJump={collabReplyJump}
 												uiMessageActions={uiSlots["message.actions"]}
 												uiContextMessage={uiSlots["contextmenu.message"]}
 												/* 工具调用卡片的工具名右键菜单（contextmenu.toolcall）：条目已合并好，
@@ -2197,6 +2200,11 @@ export function App() {
 								parentLevels={chat.state?.availableThinkingLevels}
 								request={collabRequest}
 								navigate={navigateMember}
+								jumpReply={(id) => {
+									if (chat.state?.messages.some((m) => m.id === id && m.role === "assistant"))
+										setCollabReplyJump({ id, nonce: Date.now() });
+									else pushNotice("warning", t("collabReplyUnavailable"));
+								}}
 								disabled={!chat.ready || !!(chat.pendingSessionPath || chat.pendingConversationId)}
 							/>
 						)}

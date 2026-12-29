@@ -54,3 +54,25 @@ describe("reconcileStreamingMessage", () => {
 		expect(reconcileStreamingMessage([], null)).toBeNull();
 	});
 });
+
+it("identical content and timestamp across two formal questions does not deduplicate the new stream", () => {
+	const first = { id: "u1", role: "user", timestamp: 8, content: [] };
+	const second = { id: "u2", role: "user", timestamp: 10, content: [] };
+	const final = assistant("a-10-1", 10, [{ type: "text", text: "same" }]);
+	const stream = assistant("stream-10", 10, [{ type: "text", text: "same" }]);
+	expect(reconcileStreamingMessage([first, final, second], stream)).toBe(stream);
+});
+
+it("a proven stale frame from before the current user checkpoint remains suppressed", () => {
+	const first = { id: "u1", role: "user", timestamp: 8, content: [] };
+	const second = { id: "u2", role: "user", timestamp: 20, content: [] };
+	const final = assistant("a-10-1", 10, [{ type: "text", text: "previous" }]);
+	const stream = assistant("stream-10", 10, [{ type: "text", text: "previous" }]);
+	expect(reconcileStreamingMessage([first, final, second], stream)).toBeNull();
+});
+
+it("unknown streaming timestamp stays unreconciled", () => {
+	const stream = { id: "stream-0", role: "assistant", timestamp: 0, content: [] };
+	const final = assistant("a-0-1", 0, []);
+	expect(reconcileStreamingMessage([final], stream)).toBe(stream);
+});

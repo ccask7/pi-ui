@@ -11,9 +11,26 @@
  *   `interrupted` (completed tasks keep their confirmed result reference).
  */
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync } from "node:fs";
+import {
+	closeSync,
+	existsSync,
+	mkdirSync,
+	openSync,
+	readFileSync,
+	readdirSync,
+	renameSync,
+	rmSync,
+	writeSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
-import type { CollabErrorCode, CollabLink, CollabTaskStatus } from "../protocol.js";
+import type {
+	CollabAwait,
+	CollabWork,
+	CollabHandoff,
+	CollabErrorCode,
+	CollabLink,
+	CollabTaskStatus,
+} from "../protocol.js";
 import { PI_AGENT_PRESETS, PI_PERMISSION_OPTIONS } from "../tool-manager.js";
 
 export class CollabError extends Error {
@@ -42,6 +59,9 @@ export interface StoredTask {
 	resultEntryId?: string;
 	/** Only tasks created with reporting enabled are eligible. Never replay legacy history. */
 	autoReport?: boolean;
+	issueOnly?: boolean;
+	attention?: "finding" | "review";
+	resultIncomplete?: boolean;
 	memberName?: string;
 	errorCode?: string;
 	errorMessage?: string;
@@ -74,6 +94,15 @@ export interface RequestRecord {
 	at: number;
 }
 
+/** Persist the remaining objective server-side; snapshots expose only the lightweight summary. */
+export interface StoredCollabAwait extends CollabAwait {
+	objective: string;
+	handoff?: CollabHandoff;
+	used?: number;
+	selectedLinks?: string[];
+	nextTaskId?: string;
+}
+
 export interface ProjectState {
 	schemaVersion: 1;
 	revision: number;
@@ -86,6 +115,9 @@ export interface ProjectState {
 	formerMembers: string[];
 	/** Explicitly recorded not-yet-persisted new members (keyed by sessionId). */
 	pendingMembers: Record<string, PendingMemberMeta>;
+	awaits?: StoredCollabAwait[];
+	works?: CollabWork[];
+	enabledParentIds?: string[];
 }
 
 /** Per-member personal preset snapshot (keyed by stable SDK session id). */
@@ -304,6 +336,48 @@ export class CollabStore {
 			requests: raw.requests && typeof raw.requests === "object" ? (raw.requests as Record<string, RequestRecord>) : {},
 			formerMembers: Array.isArray(raw.formerMembers) ? (raw.formerMembers as string[]) : [],
 			pendingMembers,
+			enabledParentIds: Array.isArray(raw.enabledParentIds)
+				? [...new Set(raw.enabledParentIds.filter((id) => typeof id === "string" && !!id))]
+				: [],
+			works: Array.isArray(raw.works)
+				? raw.works.filter(
+						(w) =>
+							w &&
+							typeof w.workId === "string" &&
+							typeof w.parentSessionId === "string" &&
+							typeof w.title === "string" &&
+							Number.isFinite(w.updatedAt) &&
+							(w.replyEntryId === undefined || typeof w.replyEntryId === "string") &&
+							Array.isArray(w.taskIds) &&
+							w.taskIds.every((id) => typeof id === "string"),
+					)
+				: [],
+			awaits: Array.isArray(raw.awaits)
+				? raw.awaits
+						.filter(
+							(w) =>
+								w &&
+								typeof w.waitId === "string" &&
+								typeof w.parentSessionId === "string" &&
+								Array.isArray(w.taskIds) &&
+								w.taskIds.length > 0 &&
+								w.taskIds.every((id) => typeof id === "string") &&
+								typeof w.objective === "string" &&
+								["waiting", "resuming", "interrupted"].includes(w.status),
+						)
+						.map((w) => ({
+							...w,
+							handoff: w.handoff === "readOnly" || w.handoff === "withinScope" ? w.handoff : undefined,
+							used: Number.isInteger(w.used) && w.used! >= 0 ? Math.min(2, w.used!) : w.used === undefined ? 0 : 2,
+							selectedLinks:
+								w.selectedLinks === undefined
+									? undefined
+									: Array.isArray(w.selectedLinks) && w.selectedLinks.every((x) => typeof x === "string")
+										? [...new Set(w.selectedLinks)].sort()
+										: [],
+							workId: typeof w.workId === "string" ? w.workId : undefined,
+						}))
+				: [],
 		};
 		return st;
 	}
@@ -393,6 +467,12 @@ export class CollabStore {
 					changed = true;
 				}
 			}
+			for (const w of st.awaits ?? []) {
+				if (w.status !== "resuming") continue;
+				w.status = "interrupted";
+				w.updatedAt = this.now();
+				changed = true;
+			}
 			if (changed) {
 				st.revision += 1;
 				try {
@@ -432,6 +512,23 @@ export class CollabStore {
 			next.catch(() => {}),
 		);
 		return next;
+	}
+
+	/** Enumerate persisted project identities only on a global disable, not on hot paths. */
+	projectsWithState(): string[] {
+		const projects = new Set(Array.from(this.cache.values(), (s) => s.cwd));
+		if (existsSync(this.root)) {
+			for (const dir of readdirSync(this.root, { withFileTypes: true })) {
+				if (!dir.isDirectory()) continue;
+				try {
+					const raw = JSON.parse(readFileSync(join(this.root, dir.name, "state.json"), "utf8"));
+					if (typeof raw.cwd === "string" && projectKeyOf(raw.cwd) === dir.name) projects.add(raw.cwd);
+				} catch {
+					/* preserve unreadable state */
+				}
+			}
+		}
+		return [...projects];
 	}
 
 	/** Wait for all queued writes (shutdown/tests). */

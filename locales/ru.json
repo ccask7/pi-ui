@@ -3,6 +3,10 @@
 	"nativeName": "Русский",
 	"version": "0.68.1",
 	"strings": {
+		"collabAwaitWaiting": "Основной чат продолжит работу после завершения задач",
+		"collabAwaitResuming": "Основной чат возобновляет работу",
+		"collabAwaitInterrupted": "Автоматическое возобновление прервано; продолжите вручную",
+		"collabCancelAwait": "Отменить ожидание",
 		"docTitle": "Ccui — pi-агент для программирования",
 		"cancel": "Отмена",
 		"ok": "ОК",

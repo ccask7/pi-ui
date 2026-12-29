@@ -18,7 +18,7 @@ export interface Member {
 export interface Choice {
 	id: string;
 	name: string;
-	kind: "result" | "member";
+	kind: "result" | "member" | "work";
 }
 interface CollabDraft {
 	choices: Choice[];
@@ -81,7 +81,9 @@ export function useCollabWorkspace(chat: ChatState, request: CollabRequest, noti
 	const state = chat.collab[key];
 	const parentLink = state?.links.find((l) => l.childSessionId === sid);
 	const plugin = chat.plugins.find((p) => p.id === "session-collab" && p.active === true);
-	const enabled = !!plugin;
+	const pluginActive = !!plugin;
+	const enabled = pluginActive && !!state?.enabledParentIds?.includes(sid);
+	const known = Array.isArray(state?.enabledParentIds);
 	const temporary =
 		chat.state?.isEphemeral || chat.conversations.find((c) => c.id === chat.activeConversationId)?.isSubagent;
 	const scope = JSON.stringify([key, sid]);
@@ -95,13 +97,32 @@ export function useCollabWorkspace(chat: ChatState, request: CollabRequest, noti
 		() => chat.conversations.filter((c) => normalizeCollabCwd(c.cwd) === key),
 		[chat.conversations, key],
 	);
-	const members = useMemo(() => memberList(sid, state, history, live), [sid, state, history, live]);
-	const available = !!sid && !temporary && !hidden && (enabled || members.length > 0 || !!parentLink);
+	const members = useMemo(
+		() => (enabled || state?.links.some((l) => l.parentSessionId === sid) ? memberList(sid, state, history, live) : []),
+		[sid, state, history, live, enabled],
+	);
+	const available = !!sid && !temporary && !hidden && (pluginActive || members.length > 0 || !!parentLink);
 	const open = available && !parentLink && openFor === scope;
-	const choices = drafts[scope]?.choices ?? EMPTY;
+	const draftChoices = drafts[scope]?.choices ?? EMPTY;
+	const choices = useMemo(
+		() =>
+			enabled || !draftChoices.some((c) => c.kind !== "result")
+				? draftChoices
+				: draftChoices.filter((c) => c.kind === "result"),
+		[draftChoices, enabled],
+	);
+	useEffect(() => {
+		if (!known || enabled) return;
+		setDrafts((old) => {
+			const draft = old[scope];
+			if (!draft?.choices.some((c) => c.kind !== "result")) return old;
+			return { ...old, [scope]: { choices: draft.choices.filter((c) => c.kind !== "member") } };
+		});
+	}, [scope, enabled, known]);
 	const add = useCallback(
 		(item: Choice) => {
-			if (choices.length && choices[0].kind !== item.kind) {
+			if (item.kind !== "result" && !enabled) return;
+			if (choices.length && (choices[0].kind !== item.kind || item.kind === "work")) {
 				notice("warning", t("collabMixed"));
 				return;
 			}
@@ -118,7 +139,7 @@ export function useCollabWorkspace(chat: ChatState, request: CollabRequest, noti
 			});
 			focusComposer();
 		},
-		[scope, choices, notice, t],
+		[scope, choices, notice, t, enabled],
 	);
 	const remove = useCallback(
 		(ids: string[]) => {
@@ -161,7 +182,17 @@ export function useCollabWorkspace(chat: ChatState, request: CollabRequest, noti
 				const prev = before.get(task.taskId);
 				if (!isActiveTask(prev)) continue;
 				// Successful tasks appear in the parent transcript. Avoid a duplicate toast.
-				if (key === project && task.parentSessionId === sid && task.status === "succeeded") continue;
+				if (task.status === "succeeded") {
+					if (task.attention)
+						notice(
+							"warning",
+							t("collabAlert", {
+								name: task.title,
+								status: t(task.attention === "finding" ? "collabFinding" : "collabNeedsReview"),
+							}),
+						);
+					continue;
+				}
 				if (needsReply(task) && !needsReply(prev))
 					notice(
 						"warning",
@@ -171,14 +202,11 @@ export function useCollabWorkspace(chat: ChatState, request: CollabRequest, noti
 						}),
 					);
 				if (isActiveTask(task) || task.status === "stopped") continue;
-				const ok = task.status === "succeeded";
 				notice(
-					ok ? "info" : "warning",
+					"warning",
 					t("collabAlert", {
 						name: task.title,
-						status: t(
-							ok ? "collabTaskSucceeded" : task.status === "failed" ? "collabTaskFailed" : "collabTaskInterrupted",
-						),
+						status: t(task.status === "failed" ? "collabTaskFailed" : "collabTaskInterrupted"),
 					}),
 				);
 			}
@@ -187,8 +215,22 @@ export function useCollabWorkspace(chat: ChatState, request: CollabRequest, noti
 	return {
 		available,
 		enabled,
+		pluginActive,
+		known,
+		conversationId: chat.activeConversationId,
+		mainBusy: !!(
+			chat.state?.isStreaming ||
+			chat.state?.compaction ||
+			chat.state?.retry ||
+			chat.state?.pendingQuestion ||
+			chat.state?.pendingApproval ||
+			chat.state?.queue?.steering.length ||
+			chat.state?.queue?.followUp.length ||
+			state?.awaits?.some((w) => w.parentSessionId === sid && w.status === "resuming")
+		),
 		open,
 		members,
+		awaits: (state?.awaits ?? []).filter((w) => w.parentSessionId === sid),
 		composer,
 		parentLink,
 		history,

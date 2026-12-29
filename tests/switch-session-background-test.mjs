@@ -10,9 +10,11 @@ import { realpathSync } from "node:fs";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import WebSocket from "ws";
+import { portUp } from "./lib/port-utils.mjs";
 
 const PORT = Number(process.argv[2] || 8955);
 const MOCK_PORT = PORT + 1;
+if ((await portUp(PORT)) || (await portUp(MOCK_PORT))) throw new Error("test ports already in use");
 const base = mkdtempSync(join(tmpdir(), "pi-web-switch-session-"));
 const workdir = join(base, "work");
 const dataDir = join(base, "data");
@@ -97,7 +99,7 @@ writeFileSync(
 );
 
 const repoRoot = realpathSync(new URL("../", import.meta.url));
-const server = spawn(process.execPath, ["dist/server/index.js"], {
+const server = spawn(process.execPath, [process.env.PI_WEB_COLLAB_SERVER_ENTRY || "dist/server/index.js"], {
 	cwd: repoRoot,
 	env: {
 		...process.env,
@@ -105,6 +107,7 @@ const server = spawn(process.execPath, ["dist/server/index.js"], {
 		PI_WEB_DATA_DIR: dataDir,
 		PI_WEB_CWD: workdir,
 		PI_CODING_AGENT_DIR: agentDir,
+		PI_CODING_AGENT_SESSION_DIR: join(agentDir, "sessions"),
 	},
 	stdio: "ignore",
 	windowsHide: true,
@@ -205,6 +208,35 @@ try {
 	await client.waitForMessage((message) => message.role === "assistant");
 	const historyPath = client.state.sessionFile;
 	if (!historyPath) throw new Error("seed session was not persisted");
+
+	// Record a real second turn over WS, without logging any message bodies.
+	// A synthetic model answers from the isolated mock server above.
+	await client.waitForState((state) => !state.isStreaming);
+	const trace = [];
+	const traceListener = (data) => {
+		const event = JSON.parse(data.toString());
+		if (!["snapshot", "snapshot_delta", "message_delta"].includes(event.type)) return;
+		const users = client.messages.filter((m) => m.role === "user");
+		trace.push({
+			at: Date.now(),
+			type: event.type,
+			conversationId: client.state?.conversationId,
+			userId: users.at(-1)?.id,
+			userCount: users.length,
+			streamId: event.type === "message_delta" ? event.messageId : client.state?.streamingMessage?.id,
+			streaming: client.state?.isStreaming,
+		});
+	};
+	ws.on("message", traceListener);
+	client.send({ type: "prompt", text: "second trace turn" });
+	await client.waitForState(
+		(state) => !state.isStreaming && client.messages.filter((m) => m.role === "assistant").length >= 2,
+	);
+	ws.off("message", traceListener);
+	const formalSecond = trace.findIndex((event) => event.userCount === 2);
+	const firstDelta = trace.findIndex((event) => event.type === "message_delta");
+	if (formalSecond < 0 || firstDelta < 0) throw new Error("second turn wire trace incomplete");
+	console.log("TURN_WIRE_TRACE " + JSON.stringify({ formalSecond, firstDelta, trace }));
 
 	const seedConversationId = client.state.conversationId;
 	client.send({ type: "new_chat" });

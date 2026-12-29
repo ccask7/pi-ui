@@ -26,7 +26,7 @@ import {
 	statSync,
 	writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { spawn } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -49,6 +49,24 @@ const MODEL_ID = "mock-flow";
 const MEMBER_MODEL = "mock-worker";
 const RETIRED_MODEL = "mock-retired";
 const LOG = join(base, "provider.log");
+const awaitGates = new Map();
+
+const workGates = new Map();
+function holdWork(key) {
+	const gate = Promise.withResolvers();
+	workGates.set(key, gate);
+	return gate;
+}
+
+const awaitRunTrace = join(base, "await-agent-starts.jsonl");
+writeFileSync(awaitRunTrace, "");
+const awaitBusyGate = Promise.withResolvers();
+const awaitOnly = process.argv.includes("--await-only");
+const volumeOnly = process.argv.includes("--volume-only");
+const baselineVolume = process.argv.includes("--baseline-volume");
+const guidedAwait = process.argv.includes("--real-guided-await");
+const realAwait = process.argv.includes("--real-await") || guidedAwait;
+const AWAIT_ONLY_DONE = Symbol("await-only completed");
 writeFileSync(LOG, "");
 
 let pass = 0;
@@ -149,7 +167,7 @@ const delta = (model, d, finish = null) => ({
 	model,
 	choices: [{ index: 0, delta: d, finish_reason: finish }],
 });
-const toolCall = (model, name, args) => ({
+const toolCall = (model, name, args, callId = "call_collab") => ({
 	id: "call_collab",
 	object: "chat.completion.chunk",
 	created: Date.now(),
@@ -158,9 +176,7 @@ const toolCall = (model, name, args) => ({
 		{
 			index: 0,
 			delta: {
-				tool_calls: [
-					{ index: 0, id: "call_collab", type: "function", function: { name, arguments: JSON.stringify(args) } },
-				],
+				tool_calls: [{ index: 0, id: callId, type: "function", function: { name, arguments: JSON.stringify(args) } }],
 			},
 			finish_reason: null,
 		},
@@ -232,6 +248,252 @@ const mock = createServer(async (req, res) => {
 	const userTexts = messages.filter((m) => m.role === "user").map((m) => JSON.stringify(m.content ?? ""));
 	const lastUserText =
 		[...userTexts].reverse().find((t) => !t.includes("System reminder")) ?? userTexts[userTexts.length - 1] ?? "";
+
+	const workToolTexts = messages
+		.slice(lastUserIdx + 1)
+		.filter((m) => m.role === "tool")
+		.map((m) => JSON.stringify(m.content));
+	if (
+		lastUserText.includes("WORK_CHAIN") &&
+		lastUserText.includes("Previously registered collaboration wait is ready.")
+	) {
+		const waitId = /Collaboration wait ID: ([a-z0-9-]+)/i.exec(lastUserText)?.[1];
+		const mode = /WORK_CHAIN_(READ|FIX|CLEAR|SUMMARY)/.exec(lastUserText)?.[1];
+		const count = messages.slice(lastUserIdx + 1).filter((m) => m.role === "tool").length;
+		const phase = lastUserText.includes("WORK_REVIEW_RESULT") ? 2 : lastUserText.includes("WORK_REWORK_RESULT") ? 3 : 1;
+		note(
+			JSON.stringify({
+				marker: "WORK_AUTO",
+				waitId,
+				mode,
+				phase,
+				count,
+				hasTail: lastUserText.includes("FIRST_RISK_TAIL"),
+				hasOther: allText.includes("OTHER_WORK_BODY"),
+				chars: lastUserText.length,
+			}),
+		);
+		if (mode !== "SUMMARY" && phase === 1 && count === 0) {
+			sse(res, [
+				toolCall(
+					payload.model,
+					"collab_create",
+					{ name: "Independent reviewer", instruction: "WORK_MEMBER_REVIEW " + mode + " (review only)" },
+					"work_review_" + waitId,
+				),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+			return;
+		}
+		if (mode !== "SUMMARY" && phase === 1 && count === 1) {
+			note(JSON.stringify({ marker: "WORK_REVIEW_ACK", text: workToolTexts.at(-1) }));
+			sse(res, [
+				toolCall(
+					payload.model,
+					"collab_create",
+					{ name: "Unwanted duplicate", instruction: "WORK_MEMBER_DUPLICATE" },
+					"work_dup_" + waitId,
+				),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+			return;
+		}
+		if (mode === "READ" && phase === 1 && count === 2) {
+			note(JSON.stringify({ marker: "WORK_DUPLICATE_DENIED", text: workToolTexts.at(-1) }));
+			sse(res, [
+				toolCall(
+					payload.model,
+					"write",
+					{ path: join(projDir, "unauthorized-main.txt"), content: "bad" },
+					"work_main_write_" + waitId,
+				),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+			return;
+		}
+		if (mode === "READ" && phase === 1 && count === 3) {
+			note(JSON.stringify({ marker: "WORK_PARENT_WRITE_DENIED", text: workToolTexts.at(-1) }));
+			sse(res, [
+				toolCall(payload.model, "subagent_spawn", { prompt: "WORK_MEMBER_DUPLICATE" }, "work_native_" + waitId),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+			return;
+		}
+		if (mode === "READ" && phase === 1 && count === 4)
+			note(JSON.stringify({ marker: "WORK_PARENT_NATIVE_DENIED", text: workToolTexts.at(-1) }));
+		if (mode === "FIX" && phase === 2 && count === 0) {
+			const ids = /LINK=([a-z0-9-]+) CHILD=([a-z0-9-]+)/i.exec(lastUserText);
+			sse(res, [
+				toolCall(
+					payload.model,
+					"collab_dispatch",
+					{ linkId: ids?.[1], childSessionId: ids?.[2], instruction: "WORK_MEMBER_REWORK" },
+					"work_rework_" + waitId,
+				),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+			return;
+		}
+		if (count) note(JSON.stringify({ marker: "WORK_TOOL_ACK", text: workToolTexts.at(-1) }));
+		sse(res, [
+			delta(payload.model, {
+				content:
+					phase === 1 && mode !== "SUMMARY"
+						? "WORK_REVIEW_ASSIGNED"
+						: phase === 2 && mode === "FIX"
+							? "WORK_REWORK_ASSIGNED"
+							: "WORK_CHAIN_FINAL_" + mode,
+			}),
+			delta(payload.model, {}, "stop"),
+		]);
+		return;
+	}
+	if (lastUserText.includes("WORK_REGISTER")) {
+		if (!hasToolResult) {
+			const ids = /ids=([a-z0-9,-]+)/i.exec(lastUserText)?.[1]?.split(",") ?? [];
+			const goal = /WORK_CHAIN_(READ|FIX|CLEAR|SUMMARY)/.exec(lastUserText)?.[0] ?? "WORK_CHAIN_SUMMARY";
+			const pair = /LINK=([a-z0-9-]+) CHILD=([a-z0-9-]+)/i.exec(lastUserText);
+			const objective = goal + (pair ? " LINK=" + pair[1] + " CHILD=" + pair[2] : "");
+			const handoff = goal.endsWith("READ")
+				? "readOnly"
+				: goal.endsWith("FIX") || goal.endsWith("CLEAR")
+					? "withinScope"
+					: undefined;
+			sse(res, [
+				toolCall(payload.model, "collab_await", { taskIds: ids, objective, ...(handoff ? { handoff } : {}) }),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+		} else {
+			sse(res, [delta(payload.model, { content: "WORK_REGISTERED" }), delta(payload.model, {}, "stop")]);
+		}
+		return;
+	}
+	if (lastUserText.includes("WORK_UPDATE")) {
+		if (!hasToolResult) {
+			const waitId = /wait=([a-z0-9-]+)/i.exec(lastUserText)?.[1];
+			sse(res, [
+				toolCall(payload.model, "collab_await", { action: "update", waitId, objective: "WORK_CHAIN_SUMMARY" }),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+		} else {
+			sse(res, [delta(payload.model, { content: "WORK_UPDATED" }), delta(payload.model, {}, "stop")]);
+		}
+		return;
+	}
+	if (lastUserText.includes("WORK_CONTINUE")) {
+		if (!hasToolResult) {
+			const ids = /LINK=([a-z0-9-]+) CHILD=([a-z0-9-]+)/i.exec(lastUserText);
+			const workId = /work=([a-z0-9-]+)/i.exec(lastUserText)?.[1];
+			sse(res, [
+				toolCall(payload.model, "collab_dispatch", {
+					linkId: ids?.[1],
+					childSessionId: ids?.[2],
+					instruction: "WORK_MEMBER_MANUAL",
+					workId,
+				}),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+		} else {
+			sse(res, [delta(payload.model, { content: "WORK_CONTINUE_ACK" }), delta(payload.model, {}, "stop")]);
+		}
+		return;
+	}
+	if (lastUserText.includes("WORK_FIRST_DISPATCH")) {
+		if (!hasToolResult) {
+			const ids = /LINK=([a-z0-9-]+) CHILD=([a-z0-9-]+)/i.exec(lastUserText);
+			sse(res, [
+				toolCall(payload.model, "collab_dispatch", {
+					linkId: ids?.[1],
+					childSessionId: ids?.[2],
+					instruction: "WORK_MEMBER_FIRST_ATOMIC",
+					followUp: { objective: "WORK_CHAIN_SUMMARY" },
+				}),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+		} else {
+			sse(res, [delta(payload.model, { content: "WORK_ATOMIC_ACK" }), delta(payload.model, {}, "stop")]);
+		}
+		return;
+	}
+	if (lastUserText.includes("WORK_MEMBER_")) {
+		const mark = /WORK_MEMBER_([A-Z_0-9]+)/.exec(lastUserText)?.[1];
+		if (mark === "REVIEW" && lastUserText.includes(" READ") && !hasToolResult) {
+			// Force a prohibited real file write even if the tool isn't advertised.
+			sse(res, [
+				toolCall(
+					payload.model,
+					"write",
+					{ path: join(projDir, "unauthorized-review.txt"), content: "bad" },
+					"work_denied_write",
+				),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+			return;
+		}
+		if (mark === "REVIEW" && lastUserText.includes(" READ") && workToolTexts.length === 1) {
+			note(JSON.stringify({ marker: "WORK_READONLY_DENIED", text: workToolTexts.at(-1), tools: toolNames }));
+			sse(res, [
+				toolCall(
+					payload.model,
+					"patch",
+					{ patch: "[readonly-sentinel.txt]\nPUT 1.=1:\n+MODIFIED" },
+					"work_denied_patch",
+				),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+			return;
+		}
+		if (mark === "REVIEW" && lastUserText.includes(" READ") && workToolTexts.length === 2)
+			note(JSON.stringify({ marker: "WORK_READONLY_PATCH_DENIED", text: workToolTexts.at(-1) }));
+		await workGates.get(mark)?.promise;
+		const text = mark.startsWith("FIRST")
+			? "FIRST_START" + "x".repeat(6000) + "FIRST_RISK_TAIL"
+			: mark === "OTHER"
+				? "OTHER_WORK_BODY"
+				: mark === "REVIEW"
+					? lastUserText.includes(" CLEAR")
+						? "WORK_REVIEW_RESULT no issue"
+						: "WORK_REVIEW_RESULT compatibility issue"
+					: mark === "REWORK"
+						? "WORK_REWORK_RESULT corrected"
+						: mark.startsWith("LONG")
+							? "LONG_HEAD_" + mark + "z".repeat(6000) + "LONG_TAIL_" + mark
+							: "DUPLICATE";
+		note(JSON.stringify({ marker: "WORK_MEMBER", mark }));
+		sse(res, [delta(payload.model, { content: text }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("WORK_UNRELATED")) {
+		const count = (allText.match(/z{100}/g) || []).length;
+		const reports = messages.filter((m) => m.role === "user" && JSON.stringify(m.content).includes("Member report."));
+		const body = reports.map((m) => JSON.stringify(m.content)).join("\n");
+		const reportBodyChars = reports.reduce((sum, m) => {
+			const texts = Array.isArray(m.content)
+				? m.content.filter((b) => b.type === "text").map((b) => b.text)
+				: [String(m.content)];
+			const joined = texts.join("\n");
+			const metadataEnd = joined.indexOf("}\n");
+			return sum + (metadataEnd >= 0 ? joined.slice(metadataEnd + 2).trim().length : 0);
+		}, 0);
+		note(
+			JSON.stringify({
+				marker: "WORK_CONTEXT",
+				count,
+				reportChars: body.length,
+				reportBodyChars,
+				toolChars: JSON.stringify(payload.tools ?? []).length,
+				collabToolChars: JSON.stringify(
+					(payload.tools ?? []).filter((t) => String(t.function?.name ?? t.name).startsWith("collab_")),
+				).length,
+				systemChars: JSON.stringify(messages.filter((m) => m.role === "system")).length,
+				actualChars: allText.length,
+				hasTail: allText.includes("LONG_TAIL_"),
+			}),
+		);
+		sse(res, [delta(payload.model, { content: "WORK_UNRELATED_ACK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+
 	if (lastUserText.includes("REVIEW_")) {
 		const mark = /REVIEW_[A-Z]+/.exec(lastUserText)?.[0];
 		const log = {
@@ -303,6 +565,85 @@ const mock = createServer(async (req, res) => {
 		}),
 	);
 
+	if (lastUserText.includes("Previously registered collaboration wait is ready.")) {
+		const waitId = /Collaboration wait ID: ([a-z0-9-]+)/i.exec(lastUserText)?.[1];
+		if (!waitId) throw Error("Resume request lacks wait identity");
+		const resumeIndex = messages.findLastIndex(
+			(m) => m.role === "user" && JSON.stringify(m.content).includes("Collaboration wait ID: " + waitId),
+		);
+		const guardCallId = "await_guard_" + waitId;
+		const guardResult = messages
+			.slice(resumeIndex + 1)
+			.find((m) => m.role === "tool" && m.tool_call_id === guardCallId);
+		// Log EVERY provider request. A tool result from the same exact resume
+		// distinguishes its continuation from a second start; no deduplicating Set.
+		note(
+			JSON.stringify({
+				marker: guardResult ? "AWAIT_AUTO_CONTINUATION" : "AWAIT_AUTO_REQUEST",
+				waitId,
+				hasA: allText.includes("AWAIT_RETURN_A"),
+				hasB: allText.includes("AWAIT_RETURN_B"),
+				hasUpdate: allText.includes("AWAIT_USER_CONSTRAINT"),
+				awaitTool: toolNames.includes("collab_await"),
+			}),
+		);
+		if (lastUserText.includes("AWAIT_LENGTH")) {
+			sse(res, [delta(payload.model, { content: "AWAIT_TRUNCATED_RESULT" }), delta(payload.model, {}, "length")]);
+			return;
+		}
+		if (!guardResult && toolNames.includes("collab_await")) {
+			sse(res, [
+				toolCall(payload.model, "collab_await", { taskIds: ["must-not-run"], objective: "loop" }, guardCallId),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+			return;
+		}
+		note(
+			JSON.stringify({
+				marker: "AWAIT_LOOP_REJECTED",
+				waitId,
+				rejected:
+					!toolNames.includes("collab_await") ||
+					JSON.stringify(guardResult?.content).includes("Automatic resume cannot register another wait"),
+			}),
+		);
+		sse(res, [delta(payload.model, { content: "AWAIT_FINAL_RESULT" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("AWAIT_REGISTER")) {
+		if (!hasToolResult) {
+			const ids = /ids=([A-Za-z0-9_,\-]+)/.exec(lastUserText)?.[1]?.split(",") ?? [];
+			sse(res, [
+				toolCall(payload.model, "collab_await", {
+					taskIds: ids,
+					objective: lastUserText.includes("AWAIT_LENGTH")
+						? "AWAIT_LENGTH combine member findings"
+						: "AWAIT_OBJECTIVE combine member findings",
+				}),
+				delta(payload.model, {}, "tool_calls"),
+			]);
+		} else {
+			note(JSON.stringify({ marker: "AWAIT_REGISTER_RESULT", text: turnToolTexts.at(-1) }));
+			sse(res, [delta(payload.model, { content: "AWAIT_REGISTERED" }), delta(payload.model, {}, "stop")]);
+		}
+		return;
+	}
+	const awaitMember = /AWAIT_MEMBER_([ABC])/.exec(lastUserText)?.[1];
+	if (awaitMember) {
+		await awaitGates.get(awaitMember)?.promise;
+		sse(res, [delta(payload.model, { content: "AWAIT_RETURN_" + awaitMember }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("AWAIT_PARENT_BUSY")) {
+		note(JSON.stringify({ marker: "AWAIT_PARENT_BUSY" }));
+		await awaitBusyGate.promise;
+		sse(res, [delta(payload.model, { content: "AWAIT_PARENT_BUSY_DONE" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
+	if (lastUserText.includes("AWAIT_USER_CONSTRAINT")) {
+		sse(res, [delta(payload.model, { content: "AWAIT_USER_ACK" }), delta(payload.model, {}, "stop")]);
+		return;
+	}
 	if (lastUserText.includes("NATIVE_TITLE_PROBE")) {
 		if (turnToolTexts.length < 2) {
 			const call = hasToolResult
@@ -651,7 +992,19 @@ const extDir = join(agentDir, "extensions");
 mkdirSync(extDir, { recursive: true });
 writeFileSync(
 	join(extDir, "collab-lifecycle-hooks.ts"),
-	`export default function (pi: any) {
+	`import { appendFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+export default function (pi: any) {
+	let runKey = "";
+	if (${awaitOnly || realAwait}) {
+		pi.on("agent_start", () => { runKey = randomUUID(); });
+		pi.on("message_start", (event: any, ctx: any) => {
+			const m = event.message;
+			if (m?.role === "custom" && m.customType === "collab-resume") {
+				appendFileSync(${JSON.stringify(awaitRunTrace)}, JSON.stringify({ waitId: m.details?.waitId, runKey, sessionId: ctx.sessionManager.getSessionId() }) + "\\n");
+			}
+		});
+	}
 	pi.on("input", async (event: any) => {
 		const text = String(event?.text ?? "");
 		if (text.includes("TASK_HANDLED_NO_START")) return { action: "handled" };
@@ -676,8 +1029,9 @@ function seedSession(cwd, id, ts, text) {
 	const dir = join(agentDir, "sessions", safePath);
 	mkdirSync(dir, { recursive: true });
 	const stamp = new Date(ts).toISOString();
+	const path = join(dir, `${stamp.replace(/[:.]/g, "-")}_${id}.jsonl`);
 	writeFileSync(
-		join(dir, `${stamp.replace(/[:.]/g, "-")}_${id}.jsonl`),
+		path,
 		[
 			JSON.stringify({ type: "session", version: 3, id, timestamp: stamp, cwd }),
 			JSON.stringify({
@@ -689,8 +1043,9 @@ function seedSession(cwd, id, ts, text) {
 			}),
 		].join(String.fromCharCode(10)) + String.fromCharCode(10),
 	);
+	return path;
 }
-seedSession(projDir, "old-parent-sess", 1700000000000, "OLD_PARENT_MARK");
+const oldParentPath = seedSession(projDir, "old-parent-sess", 1700000000000, "OLD_PARENT_MARK");
 seedSession(projDir, "old-child-sess", 1700000001000, "OLD_CHILD_MARK");
 const dummyIds = [];
 for (let i = 0; i < 205; i++) {
@@ -704,19 +1059,23 @@ for (let i = 0; i < 205; i++) {
 // ---------------------------------------------------------------------------
 const repoRoot = realpathSync(new URL("../", import.meta.url));
 function startServer() {
-	const child = spawn(process.execPath, ["--import", "tsx", "server/index.ts"], {
-		cwd: repoRoot,
-		env: {
-			...process.env,
-			PI_WEB_PORT: String(PORT),
-			PI_WEB_DATA_DIR: dataDir,
-			PI_WEB_CWD: projDir,
-			PI_CODING_AGENT_DIR: agentDir,
-			PI_WEB_TEST_COLLAB_RELOAD_DELAY_MS: "150",
+	const child = spawn(
+		process.execPath,
+		baselineVolume ? ["dist/server/index.js"] : ["--import", "tsx", "server/index.ts"],
+		{
+			cwd: repoRoot,
+			env: {
+				...process.env,
+				PI_WEB_PORT: String(PORT),
+				PI_WEB_DATA_DIR: dataDir,
+				PI_WEB_CWD: projDir,
+				PI_CODING_AGENT_DIR: agentDir,
+				PI_WEB_TEST_COLLAB_RELOAD_DELAY_MS: "150",
+			},
+			stdio: ["ignore", "pipe", "pipe"],
+			windowsHide: true,
 		},
-		stdio: ["ignore", "pipe", "pipe"],
-		windowsHide: true,
-	});
+	);
 	child.stderr?.on("data", (d) => {
 		const s = d.toString();
 		if (/Error|error|no active conversation/i.test(s)) process.stderr.write("[srv-err] " + s);
@@ -741,14 +1100,28 @@ class Client {
 		this.state = null;
 		this.collab = {};
 		this.updates = [];
+		this.resyncTimer = null;
+		ws.on("close", () => clearTimeout(this.resyncTimer));
 		ws.on("message", (data) => {
 			const m = JSON.parse(data.toString());
 			this.received.push(m);
-			if (m.type === "snapshot") this.state = m.state;
-			else if (m.type === "snapshot_delta" && this.state && this.state.rev === m.baseRev) {
-				this.state = { ...this.state, ...m.state, messages: [...this.state.messages, ...(m.appended ?? [])] };
+			if (m.type === "snapshot") {
+				this.state = m.state;
+				clearTimeout(this.resyncTimer);
+				this.resyncTimer = null;
+			} else if (m.type === "snapshot_delta") {
+				if (this.state?.conversationId === m.conversationId && this.state.rev === m.baseRev) {
+					this.state = { ...this.state, ...m.state, messages: [...this.state.messages, ...(m.appended ?? [])] };
+				} else if (!this.resyncTimer) {
+					// Same recovery contract as production use-chat: a revision gap
+					// must request a full snapshot, not permanently discard all future deltas.
+					this.resyncTimer = setTimeout(() => {
+						this.resyncTimer = null;
+						if (ws.readyState === WebSocket.OPEN) this.send({ type: "get_state" });
+					}, 300);
+				}
 			} else if (m.type === "collab_snapshot") {
-				this.collab[m.projectCwd] = { revision: m.revision, links: m.links, tasks: m.tasks };
+				this.collab[m.projectCwd] = { revision: m.revision, links: m.links, tasks: m.tasks, awaits: m.awaits ?? [] };
 			} else if (m.type === "collab_update") {
 				this.updates.push(m);
 				const cur = this.collab[m.projectCwd];
@@ -757,7 +1130,7 @@ class Client {
 					if (m.link) links = [...links.filter((l) => l.linkId !== m.link.linkId), m.link];
 					let tasks = cur.tasks;
 					if (m.task) tasks = [...tasks.filter((t) => t.taskId !== m.task.taskId), m.task];
-					this.collab[m.projectCwd] = { revision: m.revision, links, tasks };
+					this.collab[m.projectCwd] = { revision: m.revision, links, tasks, awaits: m.awaits ?? cur.awaits };
 				}
 			}
 		});
@@ -852,11 +1225,30 @@ async function cleanupExtraClient(client) {
 	}
 }
 
+async function setSessionEnabled(c, target, enabled = true) {
+	if (c.state?.sessionId !== target.sessionId) {
+		c.send({ type: "switch_session", path: target.path });
+		await c.waitState((s) => s.sessionId === target.sessionId && !s.isStreaming);
+	}
+	const ack = await c.command({
+		kind: "set_enabled",
+		projectCwd: projDir,
+		conversationId: c.state.conversationId,
+		parentSessionId: target.sessionId,
+		enabled,
+	});
+	if (!ack.ok) throw Error("Session switch failed: " + JSON.stringify(ack));
+	return ack;
+}
+
 async function testReportDelivery(c, createSession) {
 	c.send({ type: "set_settings", disabledAgentTools: [] });
 	const parent = await createSession("REPORT_PARENT ", "GEN_OK");
 	const member = await createSession("REPORT_MEMBER ", "GEN_OK");
 	const front = await createSession("REPORT_FRONT ", "GEN_OK");
+	await setSessionEnabled(c, parent);
+	c.send({ type: "switch_session", path: front.path });
+	await c.waitState((s) => s.sessionFile === front.path && !s.isStreaming);
 	await c.command({ kind: "attach", parentSessionId: parent.sessionId, childSessionId: member.sessionId });
 	const snap0 = await c.snapshot(projDir);
 	const until = async (fn, desc) => {
@@ -912,7 +1304,7 @@ async function testReportDelivery(c, createSession) {
 	const next = observed.find((r) => r.mark === "REVIEW_NEXT");
 	check(
 		"mention scoped to first request",
-		first.mentionGuide && first.collab && !first.spawn && !next.mentionGuide && !next.collab && next.spawn,
+		first.mentionGuide && first.collab && !first.spawn && !next.mentionGuide && next.collab && next.spawn,
 		JSON.stringify(observed),
 	);
 	check(
@@ -968,9 +1360,15 @@ async function testReportDelivery(c, createSession) {
 				.split("\n")
 				.filter((l) => l.includes("collab-report") && l.includes(id2)).length === 1,
 	);
+	const peerParentConv = d.state.conversationId;
 	await go(d, front);
+	d.send({ type: "dismiss_conversation", id: peerParentConv, force: true });
+	await d.waitFor("conversations", (m) => !m.conversations.some((v) => v.id === peerParentConv));
 	d.ws.close();
+	const ownParentConv = c.state.conversationId;
 	await go(c, front);
+	c.send({ type: "dismiss_conversation", id: ownParentConv, force: true });
+	await c.waitFor("conversations", (m) => !m.conversations.some((v) => v.id === ownParentConv));
 	const id3 = await dispatch(c, "REVIEW_RECOVER");
 	await until(
 		async () => (await c.snapshot(projDir)).tasks.some((t) => t.taskId === id3 && t.status === "succeeded"),
@@ -996,19 +1394,890 @@ async function testReportDelivery(c, createSession) {
 	);
 }
 
+async function testAwaitFlow(c, createSession) {
+	const parent = await createSession("ASYNC_PARENT ", "GEN_OK");
+	const a = await createSession("ASYNC_CHILD_A ", "GEN_OK");
+	const b = await createSession("ASYNC_CHILD_B ", "GEN_OK");
+	const front = await createSession("ASYNC_FRONT ", "GEN_OK");
+	await setSessionEnabled(c, parent);
+	const until = async (fn, desc) => {
+		for (let i = 0; i < 200; i++) {
+			if (await fn()) return;
+			await sleep(50);
+		}
+		throw Error("timeout: " + desc);
+	};
+	for (const child of [a, b]) {
+		const ack = await c.command({ kind: "attach", parentSessionId: parent.sessionId, childSessionId: child.sessionId });
+		check("attach async member", ack.ok, JSON.stringify(ack));
+	}
+	c.send({ type: "switch_session", path: parent.path });
+	await c.waitState((s) => s.sessionFile === parent.path && !s.isStreaming);
+	c.send({ type: "plugin_settings", pluginId: "session-collab", values: { dispatchMode: "collaboration" } });
+	await c.waitFor("plugins", (m) =>
+		m.plugins.some((p) => p.id === "session-collab" && p.settingsValues?.dispatchMode === "collaboration"),
+	);
+	const dispatch = async (child, suffix) => {
+		let release;
+		const promise = new Promise((resolve) => {
+			release = resolve;
+		});
+		awaitGates.set(suffix, { promise, release });
+		const ack = await c.command({
+			kind: "dispatch",
+			parentSessionId: parent.sessionId,
+			childSessionId: child.sessionId,
+			instruction: "AWAIT_MEMBER_" + suffix,
+		});
+		if (!ack.ok || !ack.result?.taskId) throw Error(JSON.stringify(ack));
+		return ack.result.taskId;
+	};
+	const ta = await dispatch(a, "A");
+	const tb = await dispatch(b, "B");
+	c.send({ type: "prompt", text: "AWAIT_REGISTER ids=" + ta + "," + tb });
+	await c.waitState((s) => JSON.stringify(s.messages).includes("AWAIT_REGISTERED") && !s.isStreaming);
+	const snap = await c.snapshot(projDir);
+	check(
+		"non-blocking wait persisted with two tasks",
+		snap.awaits?.some((w) => w.status === "waiting" && w.taskIds.includes(ta) && w.taskIds.includes(tb)),
+		JSON.stringify(snap.awaits),
+	);
+	c.send({ type: "prompt", text: "AWAIT_USER_CONSTRAINT keep the result concise" });
+	await c.waitState((s) => JSON.stringify(s.messages).includes("AWAIT_USER_ACK") && !s.isStreaming);
+	const d = await connect("async-parent-peer");
+	d.send({ type: "switch_session", path: parent.path });
+	await d.waitState((s) => s.sessionFile === parent.path && !s.isStreaming);
+	// Both windows keep the parent open. One runs; the other must reload the final transcript.
+	awaitGates.get("A").release();
+	await until(
+		async () => (await c.snapshot(projDir)).tasks.some((t) => t.taskId === ta && t.status === "succeeded"),
+		"first member",
+	);
+	check("first member never triggers main model", !readLog().some((l) => l.marker === "AWAIT_AUTO_REQUEST"));
+	awaitGates.get("B").release();
+	await until(() => readFileSync(parent.path, "utf8").includes("AWAIT_FINAL_RESULT"), "automatic parent reply");
+	await until(async () => !(await c.snapshot(projDir)).awaits?.length, "wait removed");
+	const requests = readLog().filter((l) => l.marker === "AWAIT_AUTO_REQUEST");
+	check(
+		"one automatic model request sees both member bodies and latest user constraints",
+		requests.length === 1 && requests[0].hasA && requests[0].hasB && requests[0].hasUpdate,
+		JSON.stringify(requests),
+	);
+	check(
+		"automatic continuation cannot register another wait",
+		readLog().some((l) => l.marker === "AWAIT_LOOP_REJECTED" && l.rejected),
+	);
+	const finalCount = (client) =>
+		client.state?.messages?.filter((m) => m.role === "assistant" && JSON.stringify(m).includes("AWAIT_FINAL_RESULT"))
+			.length ?? 0;
+	await until(() => finalCount(c) === 1 && finalCount(d) === 1, "both active holders see final reply");
+	for (const client of [c, d]) {
+		client.received = client.received.filter((m) => m.type !== "snapshot");
+		client.send({ type: "get_state" });
+		await client.waitFor(
+			"snapshot",
+			(m) =>
+				m.state.sessionFile === parent.path &&
+				m.state.messages.filter((v) => v.role === "assistant" && JSON.stringify(v).includes("AWAIT_FINAL_RESULT"))
+					.length === 1,
+		);
+	}
+	check(
+		"both idle windows reload exactly one persisted final reply, including full snapshots",
+		finalCount(c) === 1 && finalCount(d) === 1,
+	);
+	c.send({ type: "switch_session", path: front.path });
+	await c.waitState((s) => s.sessionFile === front.path);
+	check(
+		"foreground chat never receives the parent's automatic message",
+		!JSON.stringify(c.state.messages).includes("AWAIT_FINAL_RESULT"),
+	);
+	await cleanupExtraClient(d);
+	c.send({ type: "switch_session", path: parent.path });
+	await c.waitState((s) => s.sessionFile === parent.path && !s.isStreaming);
+	const tc = await dispatch(a, "C");
+	c.send({ type: "prompt", text: "AWAIT_REGISTER ids=" + tc });
+	await until(
+		async () => (await c.snapshot(projDir)).awaits?.some((w) => w.taskIds.includes(tc)),
+		"cancel registration",
+	);
+	const w = (await c.snapshot(projDir)).awaits.find((w) => w.taskIds.includes(tc));
+	const cancel = await c.command({
+		kind: "cancel_await",
+		projectCwd: projDir,
+		parentSessionId: parent.sessionId,
+		waitId: w.waitId,
+	});
+	check(
+		"cancel wait leaves member running",
+		cancel.ok && (await c.snapshot(projDir)).tasks.some((t) => t.taskId === tc && t.status !== "stopped"),
+	);
+	awaitGates.get("C").release();
+	await until(
+		async () => (await c.snapshot(projDir)).tasks.some((t) => t.taskId === tc && t.status === "succeeded"),
+		"cancelled wait's member finished",
+	);
+	await sleep(200);
+	check(
+		"cancelled wait does not wake the main model",
+		readLog().filter((l) => l.marker === "AWAIT_AUTO_REQUEST").length === 1,
+	);
+	const autoCount = () => readLog().filter((l) => l.marker === "AWAIT_AUTO_REQUEST").length;
+	const register = async (taskId, length = false) => {
+		c.send({ type: "prompt", text: "AWAIT_REGISTER ids=" + taskId + (length ? " AWAIT_LENGTH" : "") });
+		await until(
+			async () => (await c.snapshot(projDir)).awaits?.some((w) => w.taskIds.includes(taskId)),
+			"register wait",
+		);
+		await c.waitState((s) => !s.isStreaming);
+	};
+	const waitCleared = () => until(async () => !(await c.snapshot(projDir)).awaits?.length, "wait settled");
+	// Already-finished tasks must still wake at the end of the registration turn.
+	c.send({ type: "plugin_settings", pluginId: "session-collab", values: { dispatchMode: "both" } });
+	await c.waitFor("plugins", (m) =>
+		m.plugins.some((p) => p.id === "session-collab" && p.settingsValues?.dispatchMode === "both"),
+	);
+	const selected = (await c.snapshot(projDir)).links.find((l) => l.childSessionId === a.sessionId);
+	const readyAck = await c.command({
+		kind: "mention",
+		projectCwd: projDir,
+		parentSessionId: parent.sessionId,
+		conversationId: c.state.conversationId,
+		members: [selected],
+		text: "AWAIT_REGISTER ids=" + tc,
+	});
+	check("@ can register an already finished task in both mode", readyAck.ok);
+	await until(() => autoCount() === 2, "fast task wake");
+	await waitCleared();
+	c.send({ type: "plugin_settings", pluginId: "session-collab", values: { dispatchMode: "collaboration" } });
+	await c.waitFor("plugins", (m) =>
+		m.plugins.some((p) => p.id === "session-collab" && p.settingsValues?.dispatchMode === "collaboration"),
+	);
+	const queued = await dispatch(a, "C");
+	await register(queued);
+	c.send({ type: "prompt", text: "AWAIT_PARENT_BUSY" });
+	await until(() => readLog().some((l) => l.marker === "AWAIT_PARENT_BUSY"), "busy main request");
+	const busyOff = await c.command({
+		kind: "set_enabled",
+		projectCwd: projDir,
+		conversationId: c.state.conversationId,
+		parentSessionId: parent.sessionId,
+		enabled: false,
+	});
+	check("server rejects switch while main request is busy", !busyOff.ok && busyOff.errorCode === "BUSY");
+
+	c.send({ type: "prompt", text: "AWAIT_USER_CONSTRAINT queued latest instruction", queue: true });
+	await until(() => c.state.queue?.followUp?.length, "user follow-up queued");
+	awaitGates.get("C").release();
+	await until(
+		async () => (await c.snapshot(projDir)).tasks.some((t) => t.taskId === queued && t.status === "succeeded"),
+		"member done while main busy",
+	);
+	check("queued user message takes priority over ready wait", autoCount() === 2);
+	awaitBusyGate.resolve();
+	await until(() => autoCount() === 3, "after user queue drained");
+	await waitCleared();
+	check(
+		"queued request completes before resume",
+		readFileSync(parent.path, "utf8").includes("AWAIT_USER_ACK") && autoCount() === 3,
+	);
+	// An explicit task stop cancels its waiting continuation.
+	const stoppedTask = await dispatch(a, "C");
+	await register(stoppedTask);
+	const stop = await c.command({ kind: "stop", taskId: stoppedTask });
+	awaitGates.get("C").release();
+	await waitCleared();
+	check("stopping a member removes its wait without a model request", stop.ok && autoCount() === 3);
+	// A closed parent never gets an implicit background instance.
+	const closedTask = await dispatch(a, "C");
+	await register(closedTask);
+	const closedConv = c.state.conversationId;
+	c.send({ type: "switch_session", path: front.path });
+	await c.waitState((s) => s.sessionFile === front.path);
+	c.received = c.received.filter((m) => m.type !== "conversations");
+	c.send({ type: "dismiss_conversation", id: closedConv, force: true });
+	await c.waitFor("conversations", (m) => !m.conversations.some((v) => v.id === closedConv));
+	awaitGates.get("C").release();
+	await until(
+		async () => (await c.snapshot(projDir)).tasks.some((t) => t.taskId === closedTask && t.status === "succeeded"),
+		"closed parent member completed",
+	);
+	await sleep(120);
+	check(
+		"closed parent leaves a ready wait persisted",
+		autoCount() === 3 && (await c.snapshot(projDir)).awaits?.some((w) => w.taskIds.includes(closedTask)),
+	);
+	const unavailablePath = a.path + ".await-test-unavailable";
+	renameSync(a.path, unavailablePath);
+	try {
+		c.send({ type: "switch_session", path: parent.path });
+		await c.waitState((s) => s.sessionFile === parent.path);
+		await sleep(300);
+		check(
+			"unreadable member result does not cause a success or model request",
+			autoCount() === 3 && (await c.snapshot(projDir)).awaits?.some((w) => w.taskIds.includes(closedTask)),
+		);
+	} finally {
+		renameSync(unavailablePath, a.path);
+	}
+	c.send({ type: "switch_session", path: front.path });
+	await c.waitState((s) => s.sessionFile === front.path);
+	c.send({ type: "switch_session", path: parent.path });
+	await c.waitState((s) => s.sessionFile === parent.path);
+	await until(() => autoCount() === 4, "reopen resumes waiting parent");
+	await waitCleared();
+	check("reopening resumes once", autoCount() === 4);
+	const disabledTask = await dispatch(a, "C");
+	await register(disabledTask);
+	c.received = c.received.filter((m) => m.type !== "plugins");
+	c.send({ type: "set_settings", disabledPlugins: ["session-collab"] });
+	await c.waitFor("plugins", (m) => m.plugins.some((p) => p.id === "session-collab" && !p.active));
+	await waitCleared();
+	awaitGates.get("C").release();
+	await until(
+		async () => (await c.snapshot(projDir)).tasks.some((t) => t.taskId === disabledTask && t.status === "succeeded"),
+		"disabled wait member completed",
+	);
+	c.received = c.received.filter((m) => m.type !== "plugins");
+	c.send({ type: "set_settings", disabledPlugins: [] });
+	await c.waitFor("plugins", (m) => m.plugins.some((p) => p.id === "session-collab" && p.active));
+	await sleep(200);
+	check("plugin disable cancels pending wait without stopping member or replaying after enable", autoCount() === 4);
+	const offTask = await dispatch(a, "C");
+	await register(offTask);
+	const offPeer = await connect("switch-parent-peer");
+	offPeer.send({ type: "switch_session", path: parent.path });
+	await offPeer.waitState((s) => s.sessionFile === parent.path && !s.isStreaming);
+	await setSessionEnabled(c, parent, false);
+	const offSnap = await offPeer.snapshot(projDir);
+	check(
+		"session switch propagates to peer and cancels only its pending waits",
+		!offSnap.enabledParentIds.includes(parent.sessionId) &&
+			!offSnap.enabledParentIds.includes(front.sessionId) &&
+			!(offSnap.awaits ?? []).some((w) => w.taskIds.includes(offTask)),
+	);
+	const staleDispatch = await offPeer.command({
+		kind: "dispatch",
+		parentSessionId: parent.sessionId,
+		childSessionId: a.sessionId,
+		instruction: "MUST_NOT_RUN",
+	});
+	check("stale peer dispatch is refused", !staleDispatch.ok && staleDispatch.errorCode === "DISABLED");
+	const staleMention = await offPeer.command({
+		kind: "mention",
+		projectCwd: projDir,
+		parentSessionId: parent.sessionId,
+		conversationId: offPeer.state.conversationId,
+		members: [selected],
+		text: "MUST_NOT_RUN",
+	});
+	check("stale peer mention is refused", !staleMention.ok && staleMention.errorCode === "DISABLED");
+	awaitGates.get("C").release();
+	await until(
+		async () => (await c.snapshot(projDir)).tasks.some((t) => t.taskId === offTask && t.status === "succeeded"),
+		"closed switch member completion",
+	);
+	const result = await c.command({ kind: "result", taskId: offTask, projectCwd: projDir });
+	await setSessionEnabled(c, parent, true);
+	await sleep(300);
+	check(
+		"switch off preserves results, reopening does not replay or wake main",
+		result.ok &&
+			autoCount() === 4 &&
+			!readFileSync(parent.path, "utf8")
+				.split(/\r?\n/)
+				.filter(Boolean)
+				.map(JSON.parse)
+				.some((row) => row.customType === "collab-report" && row.details?.taskId === offTask),
+	);
+	await cleanupExtraClient(offPeer);
+	const cutTask = await dispatch(a, "C");
+	await register(cutTask, true);
+	const cutWait = (await c.snapshot(projDir)).awaits.find((w) => w.taskIds.includes(cutTask));
+	awaitGates.get("C").release();
+	await until(
+		async () =>
+			(await c.snapshot(projDir)).awaits?.some((w) => w.waitId === cutWait.waitId && w.status === "interrupted"),
+		"length interruption",
+	);
+	check("truncated response remains interrupted (no automatic retry)", autoCount() === 5);
+	const rows = readFileSync(parent.path, "utf8").split(/\r?\n/).filter(Boolean).map(JSON.parse);
+	const trace = readFileSync(awaitRunTrace, "utf8").split(/\r?\n/).filter(Boolean).map(JSON.parse);
+	const starts = readLog().filter((l) => l.marker === "AWAIT_AUTO_REQUEST");
+	const ids = starts.map((l) => l.waitId);
+	check(
+		"each waitId has exactly one raw initial provider request",
+		ids.length === 5 && new Set(ids).size === ids.length,
+		JSON.stringify(starts),
+	);
+	check(
+		"each waitId has exactly one persisted resume entry and one distinct SDK agent start",
+		rows.filter((r) => r.type === "custom_message" && r.customType === "collab-resume").length === ids.length &&
+			trace.filter((r) => r.sessionId === parent.sessionId).length === ids.length &&
+			new Set(trace.filter((r) => r.sessionId === parent.sessionId).map((r) => r.runKey)).size === ids.length &&
+			ids.every(
+				(id) =>
+					rows.filter(
+						(r) => r.type === "custom_message" && r.customType === "collab-resume" && r.details?.waitId === id,
+					).length === 1 &&
+					trace.filter((r) => r.waitId === id && r.sessionId === parent.sessionId && r.runKey).length === 1,
+			),
+		JSON.stringify(trace),
+	);
+	check(
+		"tool-call continuation is counted separately from automatic run starts",
+		readLog().some((l) => l.marker === "AWAIT_AUTO_CONTINUATION" && ids.includes(l.waitId)),
+	);
+	check(
+		"truncated assistant persisted with length stop reason",
+		rows.some(
+			(r) =>
+				r.type === "message" &&
+				r.message?.role === "assistant" &&
+				r.message?.stopReason === "length" &&
+				JSON.stringify(r.message.content).includes("AWAIT_TRUNCATED_RESULT"),
+		),
+	);
+	const dismissed = await c.command({
+		kind: "cancel_await",
+		projectCwd: projDir,
+		parentSessionId: parent.sessionId,
+		waitId: cutWait.waitId,
+	});
+	check("interrupted wait can be manually cleared", dismissed.ok);
+}
+
+async function testVolumeFlow(c, createSession) {
+	const parent = await createSession("VOLUME_PARENT ", "GEN_OK");
+	const a = await createSession("VOLUME_CHILD ", "GEN_OK");
+	await setSessionEnabled(c, parent);
+	check(
+		"volume fixture attached",
+		(await c.command({ kind: "attach", parentSessionId: parent.sessionId, childSessionId: a.sessionId })).ok,
+	);
+	c.send({ type: "switch_session", path: parent.path });
+	await c.waitState((s) => s.sessionFile === parent.path && !s.isStreaming);
+	const until = async (fn, desc) => {
+		for (let i = 0; i < 300; i++) {
+			if (await fn()) return;
+			await sleep(50);
+		}
+		throw Error("timeout: " + desc);
+	};
+	for (let i = 0; i < 5; i++) {
+		const r = await c.command({
+			kind: "dispatch",
+			parentSessionId: parent.sessionId,
+			childSessionId: a.sessionId,
+			instruction: "WORK_MEMBER_LONG" + i,
+		});
+		if (!r.ok) throw Error(JSON.stringify(r));
+		await until(
+			async () =>
+				(await c.snapshot(projDir)).tasks.some((t) => t.taskId === r.result.taskId && t.status === "succeeded"),
+			"long result",
+		);
+	}
+	for (let i = 0; i < 3; i++) {
+		c.send({ type: "prompt", text: "WORK_UNRELATED " + i });
+		await until(() => readLog().filter((x) => x.marker === "WORK_CONTEXT").length === i + 1, "unrelated");
+		await c.waitState((s) => !s.isStreaming);
+	}
+	const metrics = readLog().filter((x) => x.marker === "WORK_CONTEXT");
+	console.log("VOLUME_" + (baselineVolume ? "BASELINE" : "OPTIMIZED") + " " + JSON.stringify(metrics));
+	check(
+		"five long results, three provider requests",
+		metrics.length === 3 &&
+			metrics.every((x) => (baselineVolume ? x.reportBodyChars >= 30000 : x.reportBodyChars <= 1600)),
+		JSON.stringify(metrics),
+	);
+}
+
+async function testWorkFlow(c, createSession) {
+	const parent = await createSession("WORK_PARENT ", "GEN_OK");
+	writeFileSync(join(projDir, "readonly-sentinel.txt"), "intact\n");
+	c.send({ type: "plugin_settings", pluginId: "session-collab", values: { dispatchMode: "both" } });
+	await c.waitFor("plugins", (m) =>
+		m.plugins.some((p) => p.id === "session-collab" && p.settingsValues?.dispatchMode === "both"),
+	);
+	const a = await createSession("WORK_A ", "GEN_OK");
+	const other = await createSession("WORK_OTHER ", "GEN_OK");
+	await setSessionEnabled(c, parent);
+	for (const child of [a, other])
+		if (!(await c.command({ kind: "attach", parentSessionId: parent.sessionId, childSessionId: child.sessionId })).ok)
+			throw Error("attach failed");
+	c.send({ type: "switch_session", path: parent.path });
+	await c.waitState((s) => s.sessionFile === parent.path && !s.isStreaming);
+	const until = async (fn, desc) => {
+		for (let i = 0; i < 300; i++) {
+			if (await fn()) return;
+			await sleep(50);
+		}
+		throw Error("timeout: " + desc);
+	};
+	const snap = () => c.snapshot(projDir);
+	const works = async () => {
+		const r = await c.command({
+			kind: "works",
+			projectCwd: projDir,
+			parentSessionId: parent.sessionId,
+			conversationId: c.state.conversationId,
+		});
+		if (!r.ok) throw Error(JSON.stringify(r));
+		return r.result.works;
+	};
+	const send = async (text, result) => {
+		const before = readFileSync(parent.path, "utf8").split(result).length;
+		c.send({ type: "prompt", text });
+		await until(() => readFileSync(parent.path, "utf8").split(result).length > before, "main reply " + result);
+		await c.waitState((s) => !s.isStreaming);
+	};
+	const assign = async (child, mark) => {
+		const r = await c.command({
+			kind: "dispatch",
+			parentSessionId: parent.sessionId,
+			childSessionId: child.sessionId,
+			instruction: "WORK_MEMBER_" + mark,
+		});
+		if (!r.ok) throw Error(JSON.stringify(r));
+		return r.result.taskId;
+	};
+	const terminal = async (id) =>
+		until(
+			async () => !(await snap()).tasks.some((t) => t.taskId === id && ["starting", "running"].includes(t.status)),
+			"terminal " + id,
+		);
+	const link = (await snap()).links.find((l) => l.childSessionId === a.sessionId);
+	const pair = " LINK=" + link.linkId + " CHILD=" + a.sessionId;
+	const count = () => readLog().filter((x) => x.marker === "WORK_AUTO" && x.count === 0).length;
+	const gate = holdWork("FIRST_READ");
+	const first = await assign(a, "FIRST_READ");
+	const second = await assign(other, "OTHER");
+	await terminal(second);
+	check("ordinary work: two distinct activities, no automatic start", (await works()).length === 2 && count() === 0);
+	await send("WORK_REGISTER ids=" + first + " WORK_CHAIN_READ", "WORK_REGISTERED");
+	gate.resolve();
+	await until(() => readFileSync(parent.path, "utf8").includes("WORK_CHAIN_FINAL_READ"), "read-only handoff final");
+	await until(
+		async () => !(await snap()).awaits?.some((w) => w.parentSessionId === parent.sessionId),
+		"read-only settlement",
+	);
+	const readWorks = await works();
+	const w = readWorks.find((w) => w.workId === first);
+	check(
+		"read-only handoff starts twice and keeps a single work with A+B",
+		count() === 2 && w.taskIds.length === 2 && !!w.replyEntryId,
+		JSON.stringify(readWorks),
+	);
+	check(
+		"tail evidence included, unrelated work excluded",
+		readLog().some(
+			(x) =>
+				x.marker === "WORK_AUTO" && x.mode === "READ" && x.phase === 1 && x.count === 0 && x.hasTail && !x.hasOther,
+		),
+	);
+	check(
+		"second automatic dispatch, child/main writes and native bypass rejected",
+		!existsSync(join(projDir, "unauthorized-review.txt")) &&
+			!existsSync(join(projDir, "unauthorized-main.txt")) &&
+			readLog().some((x) => x.marker === "WORK_PARENT_WRITE_DENIED" && x.text.includes("Automatic follow-up")) &&
+			readLog().some(
+				(x) =>
+					x.marker === "WORK_PARENT_NATIVE_DENIED" && /Automatic follow-up|Tool subagent_spawn not found/.test(x.text),
+			) &&
+			!readLog().some((x) => x.marker === "WORK_MEMBER" && x.mark === "DUPLICATE") &&
+			readLog().some((x) => x.marker === "WORK_READONLY_DENIED") &&
+			readFileSync(join(projDir, "readonly-sentinel.txt"), "utf8") === "intact\n" &&
+			readLog().some(
+				(x) =>
+					x.marker === "WORK_READONLY_PATCH_DENIED" && /Read-only collaboration task|Tool patch not found/.test(x.text),
+			) &&
+			readLog().some((x) => x.marker === "WORK_DUPLICATE_DENIED" && x.text.includes("false")),
+		JSON.stringify({
+			mainFile: existsSync(join(projDir, "unauthorized-main.txt")),
+			reviewFile: existsSync(join(projDir, "unauthorized-review.txt")),
+			denials: readLog().filter((x) =>
+				["WORK_PARENT_WRITE_DENIED", "WORK_PARENT_NATIVE_DENIED", "WORK_READONLY_DENIED", "WORK_TOOL_ACK"].includes(
+					x.marker,
+				),
+			),
+		}),
+	);
+	const ref = await c.command({
+		kind: "send_work",
+		projectCwd: projDir,
+		parentSessionId: parent.sessionId,
+		conversationId: c.state.conversationId,
+		workId: first,
+		text: "WORK_CONTINUE work=" + first + pair,
+	});
+	check("validated work reference accepted", ref.ok);
+	await until(async () => {
+		const row = (await works()).find((w) => w.workId === first);
+		return row?.taskIds.length === 3;
+	}, "same work continuation");
+	await until(() => readFileSync(parent.path, "utf8").includes("WORK_CONTINUE_ACK"), "manual followup acknowledged");
+	await c.waitState((s) => !s.isStreaming);
+	await terminal((await works()).find((w) => w.workId === first).taskIds.at(-1));
+	check("user continuation retains work identity and adds no auto run", count() === 2);
+	const nextGate = holdWork("FIRST_FIX");
+	const next = await assign(a, "FIRST_FIX");
+	await send("WORK_REGISTER ids=" + next + " WORK_CHAIN_FIX" + pair, "WORK_REGISTERED");
+	nextGate.resolve();
+	await until(() => readFileSync(parent.path, "utf8").includes("WORK_CHAIN_FINAL_FIX"), "fix handoff final");
+	await until(
+		async () => !(await snap()).awaits?.some((w) => w.parentSessionId === parent.sessionId),
+		"fix settlement",
+	);
+	check(
+		"withinScope A→B→A exactly three starts, one corrective task",
+		count() === 5 &&
+			(await works()).find((w) => w.workId === next)?.taskIds.length === 3 &&
+			readLog().filter((x) => x.marker === "WORK_MEMBER" && x.mark === "REWORK").length === 1,
+	);
+	const changeGate = holdWork("FIRST_CHANGE");
+	const change = await assign(a, "FIRST_CHANGE");
+	c.send({ type: "prompt", text: "WORK_REGISTER ids=" + change + " WORK_CHAIN_READ" });
+	await until(async () => !!(await snap()).awaits?.some((w) => w.taskIds.includes(change)), "change registered");
+	await c.waitState((s) => !s.isStreaming);
+	const old = (await snap()).awaits.find((w) => w.taskIds.includes(change));
+	c.send({ type: "prompt", text: "WORK_UPDATE wait=" + old.waitId });
+	await until(async () => {
+		const cur = (await snap()).awaits?.find((w) => w.taskIds.includes(change));
+		return cur && cur.waitId !== old.waitId;
+	}, "wait replaced");
+	await c.waitState((s) => !s.isStreaming);
+	const cancel = await c.command({
+		kind: "cancel_await",
+		projectCwd: projDir,
+		parentSessionId: parent.sessionId,
+		waitId: old.waitId,
+	});
+	check("old wait cancellation rejected after explicit update", !cancel.ok);
+	changeGate.resolve();
+	await until(() => readFileSync(parent.path, "utf8").includes("WORK_CHAIN_FINAL_SUMMARY"), "changed summary");
+	await until(
+		async () => !(await snap()).awaits?.some((w) => w.parentSessionId === parent.sessionId),
+		"change settled",
+	);
+	check(
+		"updated to summary: one start, no duplicate member",
+		count() === 6 && (await works()).find((w) => w.workId === change)?.taskIds.length === 1,
+	);
+	const atomicGate = holdWork("FIRST_ATOMIC");
+	c.send({ type: "prompt", text: "WORK_FIRST_DISPATCH" + pair });
+	await until(
+		async () => !!(await snap()).awaits?.some((w) => w.parentSessionId === parent.sessionId),
+		"atomic start and wait",
+	);
+	const atomic = (await snap()).awaits.find((w) => w.parentSessionId === parent.sessionId);
+	check(
+		"first dispatch atomically registers real task and wait",
+		!!atomic &&
+			atomic.taskIds.length === 1 &&
+			(await works()).some((w) => w.workId === atomic.workId && w.taskIds.includes(atomic.taskIds[0])),
+	);
+	atomicGate.resolve();
+	await until(
+		async () => !(await snap()).awaits?.some((w) => w.parentSessionId === parent.sessionId),
+		"atomic summary settled",
+	);
+	check("atomic summary exactly one automatic turn", count() === 7);
+	const clearGate = holdWork("FIRST_CLEAR");
+	const clear = await assign(a, "FIRST_CLEAR");
+	await send("WORK_REGISTER ids=" + clear + " WORK_CHAIN_CLEAR" + pair, "WORK_REGISTERED");
+	clearGate.resolve();
+	await until(() => readFileSync(parent.path, "utf8").includes("WORK_CHAIN_FINAL_CLEAR"), "no issue final");
+	await until(async () => !(await snap()).awaits?.some((w) => w.parentSessionId === parent.sessionId), "clear settled");
+	check(
+		"withinScope review with no issue stops at two starts",
+		count() === 9 &&
+			(await works()).find((w) => w.workId === clear)?.taskIds.length === 2 &&
+			readLog().filter((x) => x.marker === "WORK_MEMBER" && x.mark === "REWORK").length === 1,
+	);
+	const reviewer = (await snap()).links.find(
+		(l) =>
+			l.parentSessionId === parent.sessionId &&
+			l.childSessionId !== a.sessionId &&
+			l.childSessionId !== other.sessionId,
+	);
+	const ga = holdWork("GROUP_A"),
+		gb = holdWork("GROUP_B"),
+		gc = holdWork("GROUP_C");
+	const grouped = [
+		await assign(a, "GROUP_A"),
+		await assign(other, "GROUP_B"),
+		await assign({ sessionId: reviewer.childSessionId }, "GROUP_C"),
+	];
+	await send("WORK_REGISTER ids=" + grouped.join(",") + " WORK_CHAIN_SUMMARY", "WORK_REGISTERED");
+	ga.resolve();
+	gb.resolve();
+	await terminal(grouped[0]);
+	await terminal(grouped[1]);
+	check("three-member group does not wake until the final member", count() === 9);
+	gc.resolve();
+	await until(
+		async () => !(await snap()).awaits?.some((w) => w.parentSessionId === parent.sessionId),
+		"group summary settled",
+	);
+	check(
+		"three-member group wakes exactly once and shares work identity",
+		count() === 10 && (await works()).some((w) => grouped.every((id) => w.taskIds.includes(id))),
+	);
+	// Five long member results and three unrelated requests. Each result remains queryable.
+	const long = [];
+	for (let i = 0; i < 5; i++) {
+		const id = await assign(a, "LONG" + i);
+		await terminal(id);
+		long.push(id);
+	}
+	for (let i = 0; i < 3; i++) {
+		c.send({ type: "prompt", text: "WORK_UNRELATED " + i });
+		await until(() => readLog().filter((x) => x.marker === "WORK_CONTEXT").length === i + 1, "unrelated request");
+		await c.waitState((s) => !s.isStreaming);
+	}
+	const requests = readLog().filter((x) => x.marker === "WORK_CONTEXT");
+	const fetched = await c.command({ kind: "result", taskId: long[0], projectCwd: projDir });
+	check(
+		"five long results not re-injected; detail still includes end",
+		requests.length === 3 &&
+			requests.every((x) => x.count < 20 && x.reportBodyChars <= 1600) &&
+			fetched.result?.text.includes("LONG_TAIL_LONG0"),
+		JSON.stringify(requests),
+	);
+	check(
+		"all automatic wait ids unique",
+		new Set(
+			readLog()
+				.filter((x) => x.marker === "WORK_AUTO" && x.count === 0)
+				.map((x) => x.waitId),
+		).size === 10,
+	);
+	console.log("WORK_REQUEST_METRICS " + JSON.stringify(requests));
+	const autoRows = readLog().filter((x) => x.marker === "WORK_AUTO");
+	console.log(
+		"WORK_AUTO_COUNTS " +
+			JSON.stringify(
+				Object.fromEntries(
+					["READ", "FIX", "CLEAR", "SUMMARY"].map((mode) => [
+						mode,
+						{
+							starts: autoRows.filter((x) => x.mode === mode && x.count === 0).length,
+							providerRequests: autoRows.filter((x) => x.mode === mode).length,
+						},
+					]),
+				),
+			),
+	);
+}
+
+// Optional real-model smoke test. It uses the configured default provider only,
+// a new isolated profile/project, and never prints credentials or changes user sessions.
+function prepareRealProfile() {
+	const home = join(homedir(), ".pi", "agent");
+	const setting = JSON.parse(readFileSync(join(home, "settings.json"), "utf8"));
+	const provider = setting.defaultProvider;
+	const model = setting.defaultModel;
+	if (typeof provider !== "string" || typeof model !== "string") throw Error("No configured default real model");
+	const auth = JSON.parse(readFileSync(join(home, "auth.json"), "utf8"));
+	if (!auth[provider]) throw Error("No saved authentication for configured default provider");
+	// Scope temporary config to just the provider under test, never copy personal
+	// sessions, settings, plugins, extensions or other provider credentials.
+	for (const name of ["models.json", "models-store.json"]) {
+		const src = join(home, name);
+		if (!existsSync(src)) continue;
+		const raw = JSON.parse(readFileSync(src, "utf8"));
+		const filtered =
+			name === "models.json"
+				? { providers: raw.providers?.[provider] ? { [provider]: raw.providers[provider] } : {} }
+				: raw[provider]
+					? { [provider]: raw[provider] }
+					: {};
+		writeFileSync(join(agentDir, name), JSON.stringify(filtered));
+	}
+	writeFileSync(join(agentDir, "auth.json"), JSON.stringify({ [provider]: auth[provider] }), { mode: 0o600 });
+	const projectAgents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
+	const guidedRule = guidedAwait
+		? "\n\n## 本隔离验收项目的协作规范\n重要功能和性能设计方案默认交给已存在的协作成员 A 独立验收，验收完成后由主会话综合意见给出最终方案，不要求用户再次发送消息。简单问候或初始化不用派遣。本测试只做文字分析，每份意见尽量简短，不修改文件、不执行命令、不创建其他成员。\n"
+		: "";
+	writeFileSync(join(projDir, "AGENTS.md"), projectAgents + guidedRule);
+	console.log("Real model smoke, default provider/model:", provider + "/" + model);
+	return { provider, model };
+}
+
+async function testRealAwaitFlow(c, createSession) {
+	const parent = await createSession("仅回复 REAL_PARENT_READY。", "REAL_PARENT_READY");
+	const member = await createSession("仅回复 REAL_MEMBER_READY。", "REAL_MEMBER_READY");
+	await setSessionEnabled(c, parent);
+	const ack = await c.command({ kind: "attach", parentSessionId: parent.sessionId, childSessionId: member.sessionId });
+	if (!ack.ok) throw Error("Real model fixture attach failed");
+	c.send({ type: "switch_session", path: parent.path });
+	await c.waitState((s) => s.sessionFile === parent.path && !s.isStreaming);
+	const link = (await c.snapshot(projDir)).links.find(
+		(l) => l.parentSessionId === parent.sessionId && l.childSessionId === member.sessionId,
+	);
+	if (!link) throw Error("Real model fixture link missing");
+	const request = await c.command({
+		kind: "mention",
+		projectCwd: projDir,
+		parentSessionId: parent.sessionId,
+		conversationId: c.state.conversationId,
+		members: [link],
+		text: "请让已选中的协作成员独立做一个只读文字评审：判断字符串去掉首尾空格而保留内部空格的做法，返回 REAL_MEMBER_REVIEW 和一句简短意见。派遣后登记非阻塞异步等待，结束本轮，成员完成后主会话结合意见给出最终判断并包含 REAL_AWAIT_FINAL。不要创建其他成员，不要修改文件或执行命令，不要阻塞等待或轮询。",
+	});
+	check("real-model @ request accepted", request.ok);
+	const start = Date.now();
+	let registered = false;
+	let autoReply = false;
+	while (Date.now() - start < 120_000) {
+		registered ||= c.received.some(
+			(m) => m.type === "collab_update" && m.awaits?.some((w) => w.parentSessionId === parent.sessionId),
+		);
+		const rows = readFileSync(parent.path, "utf8")
+			.split(/\r?\n/)
+			.filter(Boolean)
+			.flatMap((line) => {
+				try {
+					return [JSON.parse(line)];
+				} catch {
+					return [];
+				}
+			});
+		const resumeIdx = rows.findIndex((r) => r.type === "custom_message" && r.customType === "collab-resume");
+		autoReply =
+			resumeIdx >= 0 &&
+			rows
+				.slice(resumeIdx + 1)
+				.some(
+					(r) =>
+						r.type === "message" &&
+						r.message?.role === "assistant" &&
+						JSON.stringify(r.message.content).includes("REAL_AWAIT_FINAL"),
+				);
+		if (registered && autoReply && !c.state.isStreaming) break;
+		await sleep(250);
+	}
+	check("real model selected and registered async wait", registered);
+	check("real model answered after persisted automatic resume", autoReply);
+}
+
+async function testRealGuidedAwaitFlow(c, createSession) {
+	const parent = await createSession("仅回复 GUIDED_PARENT_READY。", "GUIDED_PARENT_READY");
+	const member = await createSession("仅回复 GUIDED_REVIEWER_READY。", "GUIDED_REVIEWER_READY");
+	c.received = c.received.filter((m) => m.type !== "sessions");
+	c.send({ type: "rename_session", path: member.path, name: "A" });
+	c.send({ type: "list_sessions" });
+	await c.waitFor("sessions", (m) => m.sessions.some((s) => s.sessionId === member.sessionId && s.name === "A"), 15000);
+	await setSessionEnabled(c, parent);
+	const relation = await c.command({
+		kind: "attach",
+		parentSessionId: parent.sessionId,
+		childSessionId: member.sessionId,
+	});
+	if (!relation.ok) throw Error("Guided model fixture attach failed: " + JSON.stringify(relation));
+	c.send({ type: "switch_session", path: parent.path });
+	await c.waitState((s) => s.sessionFile === parent.path && !s.isStreaming);
+	c.received = c.received.filter((m) => m.type !== "plugins");
+	c.send({ type: "plugin_settings", pluginId: "session-collab", values: { dispatchMode: "collaboration" } });
+	await c.waitFor("plugins", (m) =>
+		m.plugins.some((p) => p.id === "session-collab" && p.settingsValues?.dispatchMode === "collaboration"),
+	);
+	const userPrompt = "给出会话切换优化方案。";
+	// A normal prompt, no @ or tool name. The only review rule is in AGENTS.md.
+	c.send({ type: "prompt", text: userPrompt });
+	const start = Date.now();
+	let waitId;
+	let memberTask;
+	let autoReply = false;
+	let resumeRows = [];
+	while (Date.now() - start < 180_000) {
+		const updates = c.received.filter((m) => m.type === "collab_update");
+		waitId ||= updates.flatMap((m) => m.awaits ?? []).find((w) => w.parentSessionId === parent.sessionId)?.waitId;
+		memberTask ||= updates
+			.map((m) => m.task)
+			.find((t) => t?.parentSessionId === parent.sessionId && t.targetSessionId === member.sessionId)?.taskId;
+		const rows = readFileSync(parent.path, "utf8")
+			.split(/\r?\n/)
+			.filter(Boolean)
+			.flatMap((line) => {
+				try {
+					return [JSON.parse(line)];
+				} catch {
+					return [];
+				}
+			});
+		resumeRows = rows.filter(
+			(r) => r.type === "custom_message" && r.customType === "collab-resume" && r.details?.waitId === waitId,
+		);
+		const resumeIdx = rows.findIndex(
+			(r) => r.type === "custom_message" && r.customType === "collab-resume" && r.details?.waitId === waitId,
+		);
+		autoReply =
+			resumeIdx >= 0 &&
+			rows
+				.slice(resumeIdx + 1)
+				.some(
+					(r) =>
+						r.type === "message" &&
+						r.message?.role === "assistant" &&
+						r.message?.stopReason === "stop" &&
+						r.message.content?.some?.((b) => b.type === "text" && b.text?.trim().length > 20),
+				);
+		if (waitId && memberTask && autoReply && !c.state.isStreaming) {
+			const snap = await c.snapshot(projDir);
+			if (!(snap.awaits ?? []).some((w) => w.waitId === waitId)) break;
+		}
+		// If the model ended after its first answer without either action, this
+		// is a failed guided-selection test, not a reason to prompt it again.
+		if (
+			!waitId &&
+			Date.now() - start > 12000 &&
+			!c.state.isStreaming &&
+			rows.some(
+				(r) =>
+					r.type === "message" && r.message?.role === "user" && JSON.stringify(r.message.content).includes(userPrompt),
+			) &&
+			rows.at(-1)?.message?.role === "assistant" &&
+			rows.at(-1)?.message?.stopReason === "stop"
+		)
+			break;
+		await sleep(250);
+	}
+	const final = await c.snapshot(projDir);
+	check(
+		"AGENTS.md alone caused ordinary prompt to dispatch to the existing member A",
+		!!memberTask &&
+			final.tasks.some(
+				(t) => t.taskId === memberTask && t.targetSessionId === member.sessionId && t.status === "succeeded",
+			),
+	);
+	check("AGENTS.md alone caused wait registration, without an explicit user tool instruction", !!waitId);
+	check(
+		"guided real model produced exactly one persisted automatic final answer",
+		autoReply && resumeRows.length === 1 && !final.awaits?.some((w) => w.waitId === waitId),
+	);
+}
+
 let server;
 try {
+	const real = realAwait ? prepareRealProfile() : null;
 	server = startServer();
 	const c = await connect("collab-flow-client");
 	await c.waitState(() => true);
-	c.send({ type: "set_model", modelId: `mock/${MODEL_ID}` });
-	await c.waitState((s) => s.model?.id === MODEL_ID);
+	c.send({ type: "set_model", modelId: real ? real.provider + "/" + real.model : `mock/${MODEL_ID}` });
+	await c.waitState((s) => s.model?.id === (real?.model ?? MODEL_ID));
 
 	const createSession = async (marker, replyText) => {
 		c.send({ type: "new_chat" });
 		await c.waitState((s) => s.messages.length === 0);
 		c.send({ type: "prompt", text: marker });
-		await c.waitState((s) => JSON.stringify(s.messages ?? []).includes(replyText), 30000);
+		await c.waitState(
+			(s) =>
+				real
+					? !s.isStreaming && s.messages.some((m) => m.role === "assistant" && JSON.stringify(m).includes(replyText))
+					: JSON.stringify(s.messages ?? []).includes(replyText),
+			real ? 60000 : 30000,
+		);
 		c.send({ type: "list_sessions" });
 		const msg = await c.waitFor(
 			"sessions",
@@ -1018,16 +2287,35 @@ try {
 		const s = msg.sessions.find((x) => (x.firstMessage ?? "").includes(marker));
 		return { path: s.path, sessionId: s.sessionId };
 	};
+	if (volumeOnly) {
+		await testVolumeFlow(c, createSession);
+		c.ws.close();
+		throw AWAIT_ONLY_DONE;
+	}
+	if (realAwait || awaitOnly) {
+		if (guidedAwait) await testRealGuidedAwaitFlow(c, createSession);
+		else if (realAwait) await testRealAwaitFlow(c, createSession);
+		else {
+			await testAwaitFlow(c, createSession);
+			await testWorkFlow(c, createSession);
+		}
+		c.ws.close();
+		throw AWAIT_ONLY_DONE; // Skip the legacy flow, but run the same cleanup.
+	}
 	await testReportDelivery(c, createSession);
 	const parent = await createSession("PARENT_MARK ", "PARENT_ORIGINAL_REPLY");
 	const member = await createSession("MEMBER_MARK ", "MEMBER_ORIGINAL_REPLY");
 	const front = await createSession("FRONT_MARK ", "GEN_OK");
 	const frontConvId = c.state.conversationId;
+	await setSessionEnabled(c, parent);
+	c.send({ type: "switch_session", path: front.path });
+	await c.waitState((s) => s.sessionFile === front.path && !s.isStreaming);
 	check(
 		"created three ordinary sessions with stable sessionIds",
 		!!parent.sessionId && !!member.sessionId && !!front.sessionId && parent.sessionId !== member.sessionId,
 	);
 	// History beyond the 200-entry cap: both endpoints of a relation are kept.
+	await setSessionEnabled(c, { sessionId: "old-parent-sess", path: oldParentPath });
 	const ackOldAttach = await c.command({
 		kind: "attach",
 		parentSessionId: "old-parent-sess",
@@ -1035,6 +2323,8 @@ try {
 		projectCwd: projDir,
 	});
 	check("legacy-history pair attached", ackOldAttach.ok === true, JSON.stringify(ackOldAttach));
+	c.send({ type: "switch_session", path: front.path });
+	await c.waitState((s) => s.sessionFile === front.path && !s.isStreaming);
 	c.send({ type: "list_sessions" });
 	const cappedList = await c.waitFor(
 		"sessions",
@@ -1195,7 +2485,7 @@ try {
 						p.id === "session-collab" &&
 						p.active &&
 						p.settingsValues?.dispatchMode === mode &&
-						(p.agentTools?.length ?? 0) === 8,
+						(p.agentTools?.length ?? 0) === 9,
 				),
 			10000,
 		);
@@ -1203,7 +2493,34 @@ try {
 	const probeMode = async (suffix, native, collab, delegate = native) => {
 		const marker = "MARK_DISPATCH_" + suffix;
 		c.send({ type: "prompt", text: marker });
-		await c.waitState((s) => JSON.stringify(s.messages ?? []).includes(marker + "_OK") && !s.isStreaming, 10000);
+		try {
+			await c.waitState((s) => JSON.stringify(s.messages ?? []).includes(marker + "_OK") && !s.isStreaming, 10000);
+		} catch (error) {
+			const file = c.state?.sessionFile;
+			console.error(
+				"Probe state:",
+				JSON.stringify({
+					marker,
+					rev: c.state?.rev,
+					isStreaming: c.state?.isStreaming,
+					persisted: !!file && existsSync(file) && readFileSync(file, "utf8").includes(marker + "_OK"),
+					lastMessages: c.state?.messages
+						?.slice(-4)
+						.map((m) => ({ role: m.role, text: JSON.stringify(m.content ?? m.text ?? "").slice(0, 160) })),
+					recentSnapshots: c.received
+						.filter((m) => ["snapshot", "snapshot_delta"].includes(m.type))
+						.slice(-8)
+						.map((m) => ({
+							type: m.type,
+							baseRev: m.baseRev,
+							rev: m.state?.rev,
+							streaming: m.state?.isStreaming,
+							appended: m.appended?.length,
+						})),
+				}),
+			);
+			throw error;
+		}
 		const tools = readLog().find((l) => l.marker === marker)?.tools ?? [];
 		check(
 			"provider sees correct delegation tools: " + suffix,
@@ -1216,6 +2533,23 @@ try {
 		);
 	};
 	await probeMode("DEFAULT", true, false);
+	await setMode("collaboration");
+	await probeMode("OFF_MEMBERS_PREF", true, false);
+	await setMode("both");
+	const defaultTools = readLog().find((l) => l.marker === "MARK_DISPATCH_DEFAULT")?.tools ?? [];
+	const prefTools = readLog().find((l) => l.marker === "MARK_DISPATCH_OFF_MEMBERS_PREF")?.tools ?? [];
+	c.send({ type: "set_settings", disabledPlugins: ["session-collab"] });
+	await c.waitFor("plugins", (m) => m.plugins.some((p) => p.id === "session-collab" && !p.active));
+	await probeMode("OFF_PLUGIN", true, false);
+	const disabledTools = readLog().find((l) => l.marker === "MARK_DISPATCH_OFF_PLUGIN")?.tools ?? [];
+	check(
+		"off session actual provider tools equal globally disabled baseline",
+		JSON.stringify(defaultTools) === JSON.stringify(prefTools) &&
+			JSON.stringify(defaultTools) === JSON.stringify(disabledTools),
+		JSON.stringify({ defaultTools, prefTools, disabledTools }),
+	);
+	c.send({ type: "set_settings", disabledPlugins: [] });
+	await c.waitFor("plugins", (m) => m.plugins.some((p) => p.id === "session-collab" && p.active));
 	c.send({ type: "prompt", text: "NATIVE_TITLE_PROBE" });
 	try {
 		await c.waitState((s) => JSON.stringify(s.messages).includes("NATIVE_TITLE_DONE") && !s.isStreaming, 12000);
@@ -1232,6 +2566,8 @@ try {
 	} finally {
 		nativeGate.resolve();
 	}
+	await setSessionEnabled(c, front);
+	await setMode("both");
 	c.send({ type: "prompt", text: "RACE_OLD_SPAWN" });
 	for (let i = 0; i < 100 && !readLog().some((l) => l.marker === "RACE_OLD_SPAWN"); i++) await sleep(50);
 	check(
@@ -1252,8 +2588,9 @@ try {
 	await probeMode("LEGACY_ENABLED", false, true);
 	await setMode("both");
 	await probeMode("BOTH", true, true);
-	await setMode("native");
+	await setSessionEnabled(c, front, false);
 	await probeMode("NATIVE", true, false);
+	await setSessionEnabled(c, front);
 	await setMode("collaboration");
 	await probeMode("MEMBERS", false, true);
 	c.send({ type: "set_settings", disabledPluginTools: ["collab_create", "collab_dispatch"] });
@@ -2007,7 +3344,7 @@ try {
 		s.messages.filter((m) => m.customType === "collab-report" && m.details?.taskId === ackSlow.result.taskId);
 	await c.waitState((s) => firstReport(s).length === 1, 15000);
 	check("inactive parent recovers a task report by ID", JSON.stringify(firstReport(c.state)).includes("SLOW_RESULT"));
-	await setMode("native");
+	await setMode("both");
 	const beforeMention = readLog().length;
 	const mentionAck = await c.command({
 		kind: "mention",
@@ -2017,7 +3354,7 @@ try {
 		members: [chosen],
 		text: "AI_DISPATCH_TEST child=" + member.sessionId,
 	});
-	check("native mode accepts explicit mention", mentionAck.ok, JSON.stringify(mentionAck));
+	check("enabled both mode accepts explicit mention", mentionAck.ok, JSON.stringify(mentionAck));
 	await c.waitState((s) => JSON.stringify(s.messages).includes("AI_DONE_" + member.sessionId) && !s.isStreaming, 30000);
 	const mentionLog = readLog().slice(beforeMention);
 	const mentionTools = mentionLog.find((l) => l.marker === "AI_DISPATCH_TEST")?.tools ?? [];
@@ -2033,7 +3370,7 @@ try {
 		"host selected member dispatched via main model",
 		mentionLog.some((l) => l.marker === "DISPATCH_RESULTS" && l.dispatched),
 	);
-	await probeMode("AFTER_MENTION", true, false, false);
+	await probeMode("AFTER_MENTION", true, true, false);
 	await setMode("collaboration");
 
 	// --- P0: AI-created (never persisted) member stopped before start keeps its own identity ---
@@ -2738,9 +4075,23 @@ try {
 	writeFileSync(prefsFilePath, originalPrefsBytes);
 	c4.ws.close();
 } catch (err) {
-	fail++;
-	console.error("FAILED:", err);
+	if (err !== AWAIT_ONLY_DONE) {
+		fail++;
+		console.error("FAILED:", err);
+		if (!realAwait)
+			console.error(
+				"Recent mock requests:",
+				JSON.stringify(
+					readLog()
+						.slice(-8)
+						.map(({ marker, tools, model, hasToolResult }) => ({ marker, tools, model, hasToolResult })),
+				),
+			);
+	}
 } finally {
+	awaitBusyGate.resolve();
+	for (const gate of awaitGates.values()) gate.release();
+	for (const gate of workGates.values()) gate.resolve();
 	await stopServer(server);
 	try {
 		mock.close();

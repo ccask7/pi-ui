@@ -38,7 +38,7 @@ import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCallBlock } from "./ToolCallBlock";
 import { OnDemandImage } from "./OnDemandImage";
 import { ActivityGroup } from "./ActivityGroup";
-import { asThinking, asToolCall, isStageAssistantMessage, type TurnActivity } from "../activity-turns";
+import { asThinking, asToolCall, isStageAssistantMessage, turnConclusion, type TurnActivity } from "../activity-turns";
 import { useT, type Translate } from "../i18n";
 import { parseSkillBlock, type SkillBlock } from "../skill-block";
 import { isRasterImage, fileToProcessedImage } from "../image-paste";
@@ -222,6 +222,8 @@ function MessageMore({ children, feedback }: { children: ReactNode; feedback?: {
 export type UiActionTarget = { id: string; kind?: string; label?: string; conversationId?: string };
 
 interface MessageProps {
+	collabRequest?: import("../collab-workspace").CollabRequest;
+	projectCwd?: string;
 	message: UiMessage;
 	/** 这条消息所属对话 ID；随插件动作目标透传，用于多会话精确回溯来源。 */
 	conversationId?: string;
@@ -303,6 +305,8 @@ interface MessageProps {
 
 export const Message = memo(function Message({
 	message,
+	collabRequest,
+	projectCwd,
 	conversationId,
 	sessionId,
 	sessionFile,
@@ -406,6 +410,7 @@ export const Message = memo(function Message({
 	// 生成期间历史用户消息仍显示入口，但禁用（见下方 disabled）；正在生成的消息不显示。
 	const canEdit = message.role === "user" && !isMessageStreaming && !isEmptyStreaming && !!onEdit;
 	const editLocked = isConversationStreaming || editSubmitting;
+	const conclusion = turnConclusion(message.stopReason, message.errorMessage);
 	const cancelEdit = () => {
 		invalidateEdit();
 		setEditSubmitting(false);
@@ -799,7 +804,14 @@ export const Message = memo(function Message({
 			add("host:msg-copy-markdown", t("copyMarkdown"));
 			add("host:msg-copy-image", t("copyImage"));
 		}
-		if (message.errorMessage && isLast && !isConversationStreaming && !isMessageStreaming && onRetry) {
+		if (
+			conclusion === "failed" &&
+			message.errorMessage &&
+			isLast &&
+			!isConversationStreaming &&
+			!isMessageStreaming &&
+			onRetry
+		) {
 			quick.push(
 				<button
 					type="button"
@@ -827,7 +839,8 @@ export const Message = memo(function Message({
 	};
 
 	if (message.role === "custom" && message.customType === "collab-report") {
-		const info = message.details as { name?: string; title?: string; taskId?: string; status?: string } | undefined;
+		const info = message.details as
+			{ name?: string; title?: string; taskId?: string; status?: string; excerpt?: boolean } | undefined;
 		const status =
 			info?.status === "succeeded"
 				? t("collabTaskSucceeded")
@@ -848,7 +861,13 @@ export const Message = memo(function Message({
 						<span>{text.slice(0, 120) || info?.title}</span>
 					</summary>
 					{info?.title && info.title !== info.name && <strong>{info.title}</strong>}
-					<div>{text}</div>
+					<CollabReportBody
+						text={text}
+						excerpt={info?.excerpt}
+						taskId={info?.taskId}
+						cwd={projectCwd}
+						request={collabRequest}
+					/>
 				</details>
 			</div>
 		);
@@ -912,11 +931,11 @@ export const Message = memo(function Message({
 					<ActivityGroup
 						key={`${turnActivity?.ownerId ?? message.id}-activity`}
 						blocks={turnActivity?.blocks ?? message.content.filter((b) => asThinking(b) || asToolCall(b))}
-						startedAt={turnActivity?.startedAt ?? message.timestamp ?? Date.now()}
+						startedAt={turnActivity?.startedAt ?? message.timestamp ?? 0}
 						toolResults={toolResults}
 						liveOutputs={liveOutputs}
 						toolStatuses={toolStatuses}
-						streaming={turnActivity?.streaming ?? ((isConversationStreaming || isMessageStreaming) && isLast)}
+						streaming={turnActivity?.streaming ?? isMessageStreaming}
 						stopReason={turnActivity ? turnActivity.stopReason : message.stopReason}
 						errorMessage={turnActivity ? turnActivity.errorMessage : message.errorMessage}
 						onKillBash={onKillBash}
@@ -1133,7 +1152,7 @@ export const Message = memo(function Message({
 					</div>
 				) : (
 					<>
-						{message.errorMessage && (
+						{message.errorMessage && conclusion !== "stopped" && (
 							<div className="msg-error">
 								<span className="msg-error-text">{message.errorMessage}</span>
 							</div>
@@ -1678,4 +1697,47 @@ function formatTime(ts: number): string {
 	const hh = String(d.getHours()).padStart(2, "0");
 	const mm = String(d.getMinutes()).padStart(2, "0");
 	return `${hh}:${mm}`;
+}
+
+function CollabReportBody({
+	text,
+	excerpt,
+	taskId,
+	cwd,
+	request,
+}: {
+	text: string;
+	excerpt?: boolean;
+	taskId?: string;
+	cwd?: string;
+	request?: import("../collab-workspace").CollabRequest;
+}) {
+	const t = useT();
+	const ref = useRef<HTMLDivElement>(null);
+	const [body, setBody] = useState<string>();
+	useEffect(() => {
+		const details = ref.current?.closest("details");
+		if (!excerpt || !taskId || !cwd || !request || !details) return;
+		let disposed = false;
+		let loaded = false;
+		const load = () => {
+			if (!details.open || loaded) return;
+			loaded = true;
+			void request({ kind: "result", taskId, projectCwd: cwd }).then((r) => {
+				if (disposed) return;
+				if (r.ok) setBody(r.result?.text || text);
+				else {
+					setBody(r.error || t("collabTaskDetailUnavailable"));
+					loaded = false;
+				}
+			});
+		};
+		details.addEventListener("toggle", load);
+		load();
+		return () => {
+			disposed = true;
+			details.removeEventListener("toggle", load);
+		};
+	}, [text, excerpt, taskId, cwd, request, t]);
+	return <div ref={ref}>{body ?? text}</div>;
 }

@@ -3,6 +3,10 @@
 	"nativeName": "한국어",
 	"version": "0.68.1",
 	"strings": {
+		"collabAwaitWaiting": "작업이 완료되면 기본 대화가 계속됩니다",
+		"collabAwaitResuming": "기본 대화 자동 재개 중",
+		"collabAwaitInterrupted": "자동 재개가 중단되었습니다. 수동으로 계속하세요",
+		"collabCancelAwait": "대기 취소",
 		"docTitle": "Ccui — pi 코딩 에이전트",
 		"cancel": "취소",
 		"ok": "확인",

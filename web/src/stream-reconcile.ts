@@ -1,4 +1,5 @@
 import type { UiContentBlock, UiMessage } from "./types";
+import { currentTurnBoundary } from "./activity-turns";
 
 function blockIsPrefix(stream: UiContentBlock, final: UiContentBlock): boolean {
 	if (stream.type !== final.type) return false;
@@ -38,11 +39,26 @@ function messageIsPrefix(stream: UiMessage, final: UiMessage): boolean {
 export function reconcileStreamingMessage(
 	messages: readonly UiMessage[],
 	streamingMessage: UiMessage | null,
+	userIndex = currentTurnBoundary(messages).userIndex,
 ): UiMessage | null {
-	if (!streamingMessage || streamingMessage.role !== "assistant" || streamingMessage.timestamp == null) {
+	const timestamp = streamingMessage?.timestamp;
+	if (
+		!streamingMessage ||
+		streamingMessage.role !== "assistant" ||
+		typeof timestamp !== "number" ||
+		!Number.isFinite(timestamp) ||
+		timestamp <= 0
+	) {
 		return streamingMessage;
 	}
-	for (let i = messages.length - 1; i >= 0; i--) {
+	// A formal new question is an identity boundary. Identical timestamps and
+	// content across questions do not prove this frame belongs to old history.
+	// Keep the original prefix validation for an older frame whose timestamp
+	// precedes the formal current user checkpoint.
+	const user = messages[userIndex];
+	const canBeStale = user?.timestamp != null && timestamp < user.timestamp;
+	const start = canBeStale ? 0 : userIndex + 1;
+	for (let i = messages.length - 1; i >= start; i--) {
 		const message = messages[i];
 		if (message.role !== "assistant" || message.timestamp !== streamingMessage.timestamp) continue;
 		if (messageIsPrefix(streamingMessage, message)) return null;

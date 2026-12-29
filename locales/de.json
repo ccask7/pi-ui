@@ -3,6 +3,10 @@
 	"nativeName": "Deutsch",
 	"version": "0.68.1",
 	"strings": {
+		"collabAwaitWaiting": "Der Hauptchat fährt fort, sobald die Aufgaben beendet sind",
+		"collabAwaitResuming": "Hauptchat wird fortgesetzt",
+		"collabAwaitInterrupted": "Automatische Fortsetzung unterbrochen; manuell fortfahren",
+		"collabCancelAwait": "Warten abbrechen",
 		"docTitle": "Ccui — pi Coding-Agent",
 		"cancel": "Abbrechen",
 		"ok": "OK",

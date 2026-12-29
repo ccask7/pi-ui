@@ -2,23 +2,41 @@
  * session-collab — 会话协作插件服务端入口。
  *
  * 协作面板和 @ 派发由宿主提供，本插件负责：
- *   1. 向宿主提供 8 个 `collab_*` AI 工具；
+ *   1. 向宿主提供 9 个 `collab_*` AI 工具；
  *   2. 所有工具调用经 `host.collaboration`（受 "collaboration" 权限族门控）
  *      转发到宿主服务，父级身份只来自宿主提供的调用绑定，不从模型参数接收。
  *
  * 宿主逐轮控制工具可见性，原生模式下只有显式 @ 的轮次可操作所选成员。
  */
+const handoff = {
+	type: "string",
+	enum: ["readOnly", "withinScope"],
+	description:
+		"Only when user explicitly authorizes another task; readOnly permits one review; withinScope permits up to two follow-ups. Omit for final main reply only.",
+};
+const followUp = {
+	type: "object",
+	properties: { objective: { type: "string", description: "Remaining deliverable and stop constraints" }, handoff },
+	required: ["objective"],
+	additionalProperties: false,
+};
+const workId = {
+	type: "string",
+	description: "Existing exact work id, only for user-requested continuation; omit in automatic runs",
+};
 const TOOLS = [
 	{
 		name: "collab_list",
 		label: "协作成员",
 		description:
-			"List only the current chat's members, most recently assigned first. Returns names, linkId, childSessionId, busy state and latest task metadata. Pass one linkId to retrieve its task history newest first (metadata only). For older tasks pass the returned nextBeforeTaskId as beforeTaskId. Read a result only when requested using collab_result(taskId).",
+			"List direct members, or works=true for recent work summaries, workId for one work. linkId and beforeTaskId retrieve task history. Ask if ambiguous; use exact identities.",
 		promptSnippet:
 			"For requests to use the same AI or follow-ups, identify the member and reuse it. Ask if ambiguous. To find an earlier task use collab_list with its linkId.",
 		parameters: {
 			type: "object",
 			properties: {
+				works: { type: "boolean", description: "List recent work summaries only" },
+				workId,
 				linkId: {
 					type: "string",
 					minLength: 1,
@@ -34,6 +52,8 @@ const TOOLS = [
 		},
 		call: (api, binding, toolCallId, params) =>
 			api.list(binding, toolCallId, {
+				...(params.works ? { works: true } : {}),
+				...(params.workId ? { workId: params.workId } : {}),
 				...(params.linkId !== undefined ? { linkId: String(params.linkId) } : {}),
 				...(params.beforeTaskId !== undefined ? { beforeTaskId: String(params.beforeTaskId) } : {}),
 			}),
@@ -42,13 +62,20 @@ const TOOLS = [
 		name: "collab_create",
 		label: "新建协作成员",
 		description:
-			"Create a NEW ordinary session in the same project as a direct member of the current parent session and dispatch its first task. Returns linkId, childSessionId and taskId. Use only for requested work. Any role is allowed (experiments, critique, exploration, implementation). For a requested independent opinion use a fresh context. For follow-ups use collab_list then collab_dispatch with the matching linkId and childSessionId. Return control to the user immediately after dispatch. Do not wait, poll, auto-review, fetch results or arrange follow-ups unless requested. This starts a real model run (may cost tokens) and shares the workspace (no file isolation).",
+			"Create a fresh direct member and dispatch one requested task. Pass self-contained instruction. If a later main deliverable is requested, include followUp; omit otherwise. Automatic follow-up must omit followUp and workId. Never poll or assume extra review.",
 		promptSnippet:
-			"For a requested new or independent AI (e.g. 派个 AI, 再找一个), create a member and start the task. Confirm acceptance only on success, then end the turn. Never silently fall back, wait, fetch results or arrange review.",
+			"For requested new or independent work, start the member. Add followUp only for a requested later deliverable. Acknowledge success; no polling.",
 		parameters: {
 			type: "object",
 			properties: {
 				name: { type: "string", description: "Short display name for the new member" },
+				title: { type: "string", description: "Optional short title of the work, not the member name" },
+				followUp,
+				workId,
+				issueOnly: {
+					type: "boolean",
+					description: "Only if the user requests notification of member findings rather than ordinary success",
+				},
 				instruction: {
 					type: "string",
 					description:
@@ -71,7 +98,11 @@ const TOOLS = [
 		call: (api, binding, toolCallId, params) =>
 			api.create(binding, toolCallId, {
 				name: String(params?.name ?? ""),
+				...(typeof params.title === "string" ? { title: params.title } : {}),
 				instruction: String(params?.instruction ?? ""),
+				...(params.issueOnly === true ? { issueOnly: true } : {}),
+				...(params.followUp !== undefined ? { followUp: params.followUp } : {}),
+				...(params.workId ? { workId: params.workId } : {}),
 				...(params.model !== undefined ? { model: params.model } : {}),
 				...(params.thinkingLevel !== undefined ? { thinkingLevel: params.thinkingLevel } : {}),
 			}),
@@ -80,13 +111,19 @@ const TOOLS = [
 		name: "collab_dispatch",
 		label: "派发协作任务",
 		description:
-			"Dispatch a new task to an existing DIRECT member (linkId and childSessionId from the SAME explicit @ selection or current collab_list member). The member runs in the background on its own model/context; the parent does not switch or copy its transcript. Returns taskId immediately. Start a task only when the user asked for work to be done; do not auto-dispatch many tasks for ordinary single-step questions. Acknowledge and end the turn, allowing the user to keep chatting. Completion is reported automatically. Never automatically wait, poll, read results or add review steps.",
+			"Dispatch one task to a current direct member (matching linkId and childSessionId). Use followUp only for a requested later deliverable; workId only to continue a user-specified work. Automatic follow-up omits both. Steer instead of redispatching running work. Never poll.",
 		promptSnippet:
 			"For a new round with the same idle member (让刚才那个继续), use collab_dispatch. For a correction to its active task use collab_steer(taskId); never start a new task if a correction arrived late.",
 		parameters: {
 			type: "object",
 			properties: {
 				linkId: { type: "string", minLength: 1, description: "Current membership id" },
+				followUp,
+				workId,
+				issueOnly: {
+					type: "boolean",
+					description: "Only if the user requests notification of member findings rather than ordinary success",
+				},
 				childSessionId: { type: "string", description: "Stable member session id" },
 				instruction: {
 					type: "string",
@@ -103,6 +140,9 @@ const TOOLS = [
 				linkId: String(params?.linkId ?? ""),
 				childSessionId: String(params?.childSessionId ?? ""),
 				instruction: String(params?.instruction ?? ""),
+				...(params.issueOnly === true ? { issueOnly: true } : {}),
+				...(params.followUp !== undefined ? { followUp: params.followUp } : {}),
+				...(params.workId ? { workId: params.workId } : {}),
 				...(typeof params?.title === "string" ? { title: params.title } : {}),
 			}),
 	},
@@ -162,6 +202,39 @@ const TOOLS = [
 			api.result(binding, toolCallId, { taskId: String(params?.taskId ?? "") }),
 	},
 	{
+		name: "collab_await",
+		label: "异步等待协作任务",
+		description:
+			"Register a nonblocking wait for exact taskIds and objective; use handoff only for explicitly authorized coordination. Update or cancel an existing waiting waitId, never guess a work. No automatic wait registration. End turn after successful registration.",
+		promptSnippet:
+			"collab_await: register a non-blocking wait when a later combined judgment or deliverable is required; acknowledge only after success, then end the turn. Never poll.",
+		parameters: {
+			type: "object",
+			properties: {
+				action: { type: "string", enum: ["register", "update", "cancel"] },
+				waitId: { type: "string", description: "Exact waiting id for update/cancel" },
+				handoff,
+				workId,
+				taskIds: { type: "array", items: { type: "string" }, description: "Exact member task ids" },
+				objective: {
+					type: "string",
+					description: "Remaining main-session objective, including constraints and deliverable",
+				},
+			},
+			required: [],
+			additionalProperties: false,
+		},
+		call: (api, binding, toolCallId, params) =>
+			api.awaitTasks(binding, toolCallId, {
+				taskIds: Array.isArray(params?.taskIds) ? params.taskIds.map(String) : [],
+				objective: String(params?.objective ?? ""),
+				...(params.action ? { action: params.action } : {}),
+				...(params.waitId ? { waitId: params.waitId } : {}),
+				...(params.handoff ? { handoff: params.handoff } : {}),
+				...(params.workId ? { workId: params.workId } : {}),
+			}),
+	},
+	{
 		name: "collab_wait",
 		label: "等待协作任务",
 		description:
@@ -214,6 +287,8 @@ function formatResult(result) {
 		details: {
 			ok: result?.ok === true,
 			...(result?.taskId ? { taskId: result.taskId } : {}),
+			...(result?.waitId ? { waitId: result.waitId } : {}),
+			...(result?.workId ? { workId: result.workId } : {}),
 			...(result?.status ? { status: result.status } : {}),
 			...(result?.errorCode ? { errorCode: result.errorCode } : {}),
 		},

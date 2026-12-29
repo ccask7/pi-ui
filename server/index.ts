@@ -1317,6 +1317,23 @@ async function handleCollabCommand(
 			return;
 		}
 		switch (command.kind) {
+			case "works": {
+				const client = service instanceof AgentService ? service.get(clientId) : undefined;
+				if (!client?.collabPromptTarget(cwd, command.conversationId, command.parentSessionId))
+					return ack({ ok: false, errorCode: "FORBIDDEN" });
+				return ack(collab.works(cwd, command.parentSessionId, command.offset));
+			}
+			case "set_enabled": {
+				const client = service instanceof AgentService ? service.get(clientId) : undefined;
+				if (!client || !Object.is(client, cs)) return ack({ ok: false, errorCode: "FORBIDDEN" });
+				return ack(
+					await collab.setParentEnabled(cwd, command.parentSessionId, command.enabled, () =>
+						service.get(clientId) !== client
+							? { ok: false, errorCode: "FORBIDDEN" }
+							: client.collabSwitchGuard(cwd, command.conversationId, command.parentSessionId),
+					),
+				);
+			}
 			case "create": {
 				if (!String(command.instruction ?? "").trim()) {
 					ack({ ok: false, errorCode: "INVALID", error: "请填写首个任务内容" });
@@ -1388,6 +1405,12 @@ async function handleCollabCommand(
 				ack(r);
 				return;
 			}
+			case "cancel_await": {
+				const client = service instanceof AgentService ? service.get(clientId) : undefined;
+				if (!client?.collabFindConv(command.parentSessionId))
+					return ack({ ok: false, errorCode: "FORBIDDEN", error: "Parent session is not open." });
+				return ack(await collab.awaitService.cancel(cwd, command.parentSessionId, command.waitId));
+			}
 			case "stop": {
 				const r = await collab.stop({ cwd, taskId: command.taskId, actor });
 				ack(r);
@@ -1407,6 +1430,7 @@ async function handleCollabCommand(
 				return;
 			}
 			case "mention":
+			case "send_work":
 			case "send_results": {
 				const client = service instanceof AgentService ? service.get(clientId) : undefined;
 				const target = () => client?.collabPromptTarget(cwd, command.conversationId, command.parentSessionId);
@@ -1414,7 +1438,25 @@ async function handleCollabCommand(
 				const stale = () =>
 					ack({ ok: false, errorCode: "INVALID", error: "主会话已切换，请重新发送 / Parent session changed" });
 				if (!client || !origin || !Object.is(client, cs)) return stale();
+				if (command.kind === "send_work") {
+					if (!collab.isParentEnabled(cwd, command.parentSessionId)) return ack({ ok: false, errorCode: "DISABLED" });
+					const r = collab.works(cwd, command.parentSessionId, 0, command.workId);
+					if (!r.ok || !r.works?.length || !command.text.trim()) return ack({ ok: false, errorCode: "INVALID" });
+					const w = r.works[0];
+					return ack(
+						await client.promptWithReceipt(
+							"User-selected work reference: " +
+								JSON.stringify({ workId: w.workId, title: w.title }) +
+								"\n" +
+								command.text,
+							command.attachments,
+							command.queue,
+						),
+					);
+				}
 				if (command.kind === "mention") {
+					if (!collab.isParentEnabled(cwd, command.parentSessionId))
+						return ack({ ok: false, errorCode: "DISABLED", error: "Session collaboration is off." });
 					const { members, text, parentSessionId } = command;
 					if (
 						!Array.isArray(members) ||
@@ -1852,7 +1894,9 @@ pluginMgr.collaborationProvider = (() => {
 		if (
 			!collabService ||
 			pluginMgr.disabledIds().includes("session-collab") ||
-			(!selectedLinks && pluginMgr.collaborationDispatchMode === "native")
+			!binding?.cwd ||
+			!binding.sessionId ||
+			!collabService.isParentEnabled(binding.cwd, binding.sessionId)
 		)
 			return { fail: { ok: false, errorCode: "DISABLED", error: "AI 协作派遣未启用" } as CollabResult };
 		if (!binding || !binding.conversationId || !binding.sessionId || !binding.cwd) {
@@ -1864,8 +1908,16 @@ pluginMgr.collaborationProvider = (() => {
 		if (binding.subagent || binding.parentConversationId) {
 			return { fail: { ok: false, errorCode: "FORBIDDEN", error: "临时子代理不能使用协作" } as CollabResult };
 		}
+		if (
+			binding.collabResuming &&
+			(!(service instanceof AgentService) ||
+				!binding.clientId ||
+				!service.get(binding.clientId)?.validateAutoBinding(binding))
+		)
+			return { fail: { ok: false, errorCode: "FORBIDDEN", error: "Stale automatic run binding." } as CollabResult };
 		const actor: CollabActor = {
 			kind: "agent",
+			...(binding.collabWaitId ? { autoWaitId: binding.collabWaitId } : {}),
 			parentSessionId: binding.sessionId,
 			selectedLinks,
 			...(binding.clientId ? { clientId: binding.clientId } : {}),
@@ -1882,6 +1934,7 @@ pluginMgr.collaborationProvider = (() => {
 			if ("fail" in c && c.fail) return c.fail;
 			const x = c as Exclude<typeof c, { fail: CollabResult }>;
 			const input = { cwd: x.cwd, parentSessionId: x.parentSessionId, actor: x.actor };
+			if (query?.workId || query?.works) return x.collab.works(x.cwd, x.parentSessionId, 0, query.workId, x.actor);
 			if (query?.linkId !== undefined)
 				return x.collab.history({ ...input, linkId: query.linkId, beforeTaskId: query.beforeTaskId });
 			if (query?.beforeTaskId !== undefined)
@@ -1897,9 +1950,12 @@ pluginMgr.collaborationProvider = (() => {
 				parentSessionId: x.parentSessionId,
 				name: args.name,
 				instruction: args.instruction,
-				title: args.name,
+				title: args.title ?? args.name,
 				model: args.model,
 				thinkingLevel: args.thinkingLevel,
+				followUp: args.followUp,
+				workId: args.workId,
+				issueOnly: args.issueOnly,
 				requestKey: x.requestKey,
 				actor: x.actor,
 			});
@@ -1916,6 +1972,9 @@ pluginMgr.collaborationProvider = (() => {
 				childSessionId: args.childSessionId,
 				instruction: args.instruction,
 				...(args.title ? { title: args.title } : {}),
+				followUp: args.followUp,
+				workId: args.workId,
+				issueOnly: args.issueOnly,
 				requestKey: x.requestKey,
 				actor: x.actor,
 			});
@@ -1942,11 +2001,28 @@ pluginMgr.collaborationProvider = (() => {
 			const x = c as Exclude<typeof c, { fail: CollabResult }>;
 			return await x.collab.result({ cwd: x.cwd, taskId: args.taskId, actor: x.actor });
 		},
+		awaitTasks: async (binding, toolCallId, args) => {
+			const c = ctxOf(binding, toolCallId);
+			if ("fail" in c && c.fail) return c.fail;
+			if (binding?.collabResuming)
+				return { ok: false, errorCode: "FORBIDDEN", error: "Automatic resume cannot register another wait." };
+			const x = c as Exclude<typeof c, { fail: CollabResult }>;
+			const result = await x.collab.registerAwait({
+				cwd: x.cwd,
+				parentSessionId: x.parentSessionId,
+				...args,
+				actor: x.actor,
+			});
+			if (result.ok && service instanceof AgentService) service.requestAwaitResume(x.cwd, x.parentSessionId);
+			return result.waitId && result.waitStatus
+				? { ok: result.ok, waitId: result.waitId, status: result.waitStatus, workId: result.workId }
+				: result;
+		},
 		wait: async (binding, toolCallId, args, signal) => {
 			const c = ctxOf(binding, toolCallId);
 			if ("fail" in c && c.fail) return c.fail;
 			const x = c as Exclude<typeof c, { fail: CollabResult }>;
-			if (x.actor.kind === "agent" && x.actor.selectedLinks)
+			if (x.actor.kind === "agent" && (x.actor.selectedLinks || x.actor.autoWaitId))
 				return { ok: false, errorCode: "FORBIDDEN", error: "@ 不等待后台任务 / No blocking waits for mentions" };
 			const mark = (waiting: boolean): void => {
 				if (args.timeoutMs === 0) return;
@@ -2006,7 +2082,9 @@ pluginMgr.onAgentToolsChanged = () => {
 // 现在写进全局停用表并让插件真正反激活/重新激活——数据都在磁盘上，开关不碰它。
 service.pluginsDisabledReader = () => pluginMgr.disabledIds();
 service.pluginsDisabledWriter = (ids) => {
+	const collabWasDisabled = pluginMgr.disabledIds().includes("session-collab");
 	pluginMgr.setDisabled(ids);
+	if (!collabWasDisabled && ids.includes("session-collab")) void collabService?.awaitService.cancelAllWaiting();
 	void pluginMgr
 		.reload(() => service.getLang?.() ?? "en")
 		.then(() => {

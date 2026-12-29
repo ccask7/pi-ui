@@ -5,17 +5,7 @@
  */
 
 export type PluginPermissionFamily =
-	| "fs"
-	| "fs:read"
-	| "fs:write"
-	| "ui"
-	| "tools"
-	| "http"
-	| "chat"
-	| "net"
-	| "dom"
-	| "dom:anchor"
-	| "collaboration";
+	"fs" | "fs:read" | "fs:write" | "ui" | "tools" | "http" | "chat" | "net" | "dom" | "dom:anchor" | "collaboration";
 
 export interface WsEntry {
 	name: string;
@@ -256,16 +246,57 @@ export interface PluginHost {
 	registerAgentTool(tool: PluginAgentTool): () => void;
 	/** 受限会话协作 API（需声明 "collaboration" 权限族）。 */
 	collaboration?: {
-		list(binding: unknown, toolCallId?: string): Promise<unknown>;
-		create(binding: unknown, toolCallId: string | undefined, args: { name: string; instruction: string }): Promise<unknown>;
+		list(
+			binding: unknown,
+			toolCallId?: string,
+			query?: { linkId?: string; beforeTaskId?: string; works?: boolean; workId?: string },
+		): Promise<unknown>;
+		create(
+			binding: unknown,
+			toolCallId: string | undefined,
+			args: {
+				name: string;
+				instruction: string;
+				title?: string;
+				model?: string;
+				thinkingLevel?: string;
+				followUp?: { objective: string; handoff?: "readOnly" | "withinScope" };
+				workId?: string;
+				issueOnly?: boolean;
+			},
+		): Promise<unknown>;
 		dispatch(
 			binding: unknown,
 			toolCallId: string | undefined,
-			args: { childSessionId: string; instruction: string; title?: string },
+			args: {
+				childSessionId: string;
+				linkId?: string;
+				instruction: string;
+				title?: string;
+				followUp?: { objective: string; handoff?: "readOnly" | "withinScope" };
+				workId?: string;
+				issueOnly?: boolean;
+			},
 		): Promise<unknown>;
-		steer(binding: unknown, toolCallId: string | undefined, args: { taskId: string; instruction: string }): Promise<unknown>;
+		steer(
+			binding: unknown,
+			toolCallId: string | undefined,
+			args: { taskId: string; instruction: string },
+		): Promise<unknown>;
 		status(binding: unknown, toolCallId: string | undefined, args: { taskId: string }): Promise<unknown>;
 		result(binding: unknown, toolCallId: string | undefined, args: { taskId: string }): Promise<unknown>;
+		awaitTasks(
+			binding: unknown,
+			toolCallId: string | undefined,
+			args: {
+				taskIds: string[];
+				objective: string;
+				action?: "register" | "update" | "cancel";
+				waitId?: string;
+				handoff?: "readOnly" | "withinScope";
+				workId?: string;
+			},
+		): Promise<unknown>;
 		wait(
 			binding: unknown,
 			toolCallId: string | undefined,

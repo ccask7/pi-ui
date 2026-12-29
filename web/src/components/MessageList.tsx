@@ -20,13 +20,8 @@ import { setExportMessageSource, useExportImage } from "../export-image-state";
 import { SaveImageDialog } from "./SaveImageDialog";
 import { CollabStatusIcon } from "./CollabStatusIcon";
 import type { ResolvedSessionStatus } from "../collab-status";
-import { asToolCall, collectTurnActivities } from "../activity-turns";
-import {
-	countUserTurns,
-	ensureMessageInWindow,
-	extendMessageWindowStart,
-	initialMessageWindowStart,
-} from "../message-window";
+import { asToolCall, collectTurnActivities, currentTurnBoundary, turnPresentation } from "../activity-turns";
+import { countUserTurns, ensureMessageInWindow, extendMessageWindowStart } from "../message-window";
 import { reconcileStreamingMessage } from "../stream-reconcile";
 import { isSwitchPerfEnabled, markSwitchCommitted } from "../switch-perf";
 
@@ -156,6 +151,8 @@ function CompactionBanner({ compaction }: { compaction: NonNullable<UiState["com
 }
 
 interface MessageListProps {
+	collabRequest?: import("../collab-workspace").CollabRequest;
+	collabReplyJump?: { id: string; nonce: number };
 	/** 消息工具条条目（message.actions 槽位：内置 + 插件的最终结果）。 */
 	uiMessageActions?: import("../ui-slots").UiSlotEntry[];
 	/** 消息右键菜单条目（contextmenu.message 槽位）。 */
@@ -218,6 +215,8 @@ interface MessageListProps {
 
 export function MessageList({
 	state,
+	collabRequest,
+	collabReplyJump,
 	liveOutputs,
 	toolStatuses,
 	onEdit,
@@ -262,19 +261,72 @@ export function MessageList({
 	const progUntilRef = useRef(0);
 	/** 会话内搜索栏（Ctrl+F / Cmd+F）。 */
 	const [searchOpen, setSearchOpen] = useState(false);
+	// A formal user identity (rather than text or timestamps) scopes retry display.
+	const boundary = useMemo(() => currentTurnBoundary(state.messages), [state.messages]);
+	const retrying = !!state.retry && !!state.isStreaming;
+	const compacting = !!state.compaction;
 	/** Persisted messages + the live assistant message, without the finalize overlap. */
 	const currentStreamingMessage = useMemo(
-		() => reconcileStreamingMessage(state.messages, state.streamingMessage),
-		[state.messages, state.streamingMessage],
+		() => reconcileStreamingMessage(state.messages, state.streamingMessage, boundary.userIndex),
+		[state.messages, state.streamingMessage, boundary.userIndex],
 	);
 	/** 自动重试会先从权威快照撤掉失败 attempt；保留最后一份流式内容作为
 	 *  重试等待期间的视觉占位（不带错误态），避免长回复瞬间塌缩成 scrollTop=0。
 	 *  新 attempt 到达或重试结算后立即回到权威消息，不影响转录与最终错误。 */
-	const lastStreamingRef = useRef<UiMessage | null>(null);
-	if (currentStreamingMessage) lastStreamingRef.current = currentStreamingMessage;
-	const visibleStreamingMessage = state.retry
-		? (currentStreamingMessage ?? lastStreamingRef.current)
-		: currentStreamingMessage;
+	const lastStreamingRef = useRef<{
+		conversationId: string;
+		sessionId: string;
+		userId: string;
+		checkpointId: string | undefined;
+		message: UiMessage;
+	} | null>(null);
+	const cache = lastStreamingRef.current;
+	const sessionId = state.sessionId || "";
+	const checkpointId = boundary.lastAssistant?.id;
+	const sameTurn =
+		!!cache &&
+		!!state.conversationId &&
+		!!boundary.userId &&
+		cache.conversationId === state.conversationId &&
+		cache.sessionId === sessionId &&
+		cache.userId === boundary.userId &&
+		cache.checkpointId === checkpointId;
+	const formalHandoff = !!state.streamingMessage && !currentStreamingMessage;
+	const actual = turnPresentation(boundary, state.isStreaming, currentStreamingMessage, retrying, compacting);
+	const cachedStreamingMessage =
+		retrying && sameTurn && !formalHandoff && !currentStreamingMessage
+			? reconcileStreamingMessage(state.messages, cache.message, boundary.userIndex)
+			: null;
+	const visibleStreamingMessage = currentStreamingMessage ?? cachedStreamingMessage;
+	const presentation = cachedStreamingMessage
+		? turnPresentation(boundary, state.isStreaming, cachedStreamingMessage, retrying, compacting)
+		: actual;
+	// Keep only a frame which actually belongs to this formal user turn. Do not
+	// retain a previous user's frame, finalized overlap, or unowned early frame.
+	useLayoutEffect(() => {
+		if (currentStreamingMessage && state.conversationId && boundary.userId && !actual.unownedLive && !compacting) {
+			lastStreamingRef.current = {
+				conversationId: state.conversationId,
+				sessionId,
+				userId: boundary.userId,
+				checkpointId,
+				message: currentStreamingMessage,
+			};
+		} else if (!sameTurn || formalHandoff || !state.isStreaming || compacting || actual.unownedLive) {
+			lastStreamingRef.current = null;
+		}
+	}, [
+		currentStreamingMessage,
+		state.conversationId,
+		sessionId,
+		boundary.userId,
+		checkpointId,
+		actual.unownedLive,
+		compacting,
+		sameTurn,
+		formalHandoff,
+		state.isStreaming,
+	]);
 	// Collaboration dispatch overlay: show the task instruction from the moment
 	// dispatch is accepted until the task's own formal user message appears.
 	const collabOverlay = useMemo(() => {
@@ -310,7 +362,7 @@ export function MessageList({
 		[searchOpen, state.messages, visibleStreamingMessage],
 	);
 	/** 动态首屏窗口：先只挂载最新回合，再按容器实际高度分批向前补齐（DOM 高度决定工作量）。 */
-	const defaultWindowStart = useMemo(() => initialMessageWindowStart(state.messages), [state.messages]);
+	const defaultWindowStart = Math.max(0, boundary.userIndex);
 	const [windowStartId, setWindowStartId] = useState<string | null>(
 		() => state.messages[defaultWindowStart]?.id ?? null,
 	);
@@ -332,22 +384,22 @@ export function MessageList({
 	}, [windowStartId, anchoredWindowStart, defaultWindowStart, state.messages]);
 
 	// 只有最后一问之后的回复会继续增长。之前回合的对象保持稳定，让 Message 跳过重复渲染。
-	const latestStart = useMemo(() => {
-		let i = state.messages.length;
-		while (i > startIndex && state.messages[i - 1].role !== "user") i--;
-		return i;
-	}, [state.messages, startIndex]);
+	const latestStart = Math.max(startIndex, boundary.userIndex + 1);
+	const activityStart = presentation.unownedLive ? state.messages.length : latestStart;
 	// 增量可能早于标记 isStreaming 的快照到达。
-	const latestStreaming = state.isStreaming || !!visibleStreamingMessage;
+	const latestStreaming = presentation.conversationBusy;
 	const turnActivities = useMemo(
-		() => collectTurnActivities(windowMessages.slice(latestStart - startIndex), latestStreaming),
-		[windowMessages, latestStart, startIndex, latestStreaming],
+		() =>
+			collectTurnActivities(
+				windowMessages.slice(activityStart - startIndex),
+				presentation.unownedLive || presentation.turnStreaming,
+			),
+		[windowMessages, activityStart, startIndex, presentation.unownedLive, presentation.turnStreaming],
 	);
-	// 新一问还没有助手消息时，运行状态仍归最近一个有助手消息的回合。
-	const earlierStreaming = state.isStreaming && turnActivities.size === 0;
+	// 历史回合从不受当前会话忙碌状态影响。
 	const earlierActivities = useMemo(
-		() => collectTurnActivities(state.messages.slice(startIndex, latestStart), earlierStreaming),
-		[state.messages, startIndex, latestStart, earlierStreaming],
+		() => collectTurnActivities(state.messages.slice(startIndex, activityStart), false),
+		[state.messages, startIndex, activityStart],
 	);
 	/**
 	 * toolResult lookup, memoized on the messages array. The server keeps the
@@ -488,6 +540,17 @@ export function MessageList({
 		},
 		[ensureMessageVisible, qnIndex],
 	);
+	const completedCollabJump = useRef<number | undefined>(undefined);
+	useEffect(() => {
+		if (
+			collabReplyJump &&
+			completedCollabJump.current !== collabReplyJump.nonce &&
+			state.messages.some((m) => m.role === "assistant" && m.id === collabReplyJump.id)
+		) {
+			completedCollabJump.current = collabReplyJump.nonce;
+			requestAnimationFrame(() => jumpTo(collabReplyJump.id));
+		}
+	}, [collabReplyJump, jumpTo, state.messages]);
 
 	// ---- 新压缩摘要到达：自动展开 + 滚动定位 ------------------------------
 	// 压缩动辄数十秒，用户很可能已上滚回看；完成 toast 出现时新摘要卡在下方
@@ -1119,6 +1182,8 @@ export function MessageList({
 										uiContextToolCall={uiContextToolCall}
 										onUiAction={onUiAction}
 										message={m}
+										collabRequest={collabRequest}
+										projectCwd={state.cwd}
 										conversationId={state.conversationId}
 										sessionId={state.sessionId}
 										sessionFile={state.sessionFile}
@@ -1132,7 +1197,7 @@ export function MessageList({
 										isConversationStreaming={latestStreaming}
 										isMessageStreaming={isLive}
 										onKillBash={onKillBash}
-										onRetry={m.id === lastId && m.errorMessage ? onRetry : undefined}
+										onRetry={m.id === lastId ? onRetry : undefined}
 										toolsWrap={toolsWrap}
 										toolImages={toolImages}
 										thinkingWrap={thinkingWrap}
@@ -1191,7 +1256,7 @@ export function MessageList({
 					{/* 压缩中常驻进度：不依赖 isStreaming（压缩本身也算 streaming，
 					但即使结束信号丢失也要凭 compaction 字段显示，直到 compaction_end） */}
 					{state.compaction && <CompactionBanner compaction={state.compaction} />}
-					{state.isStreaming && windowMessages.length === 0 && (
+					{presentation.waiting && !collabOverlay?.active && (
 						<div className="streaming-wait">{t("waitingResponse")}</div>
 					)}
 					{state.queue.steering.map((text, i) => (

@@ -171,7 +171,7 @@ function makeHost(cwd: string) {
 	return { host, setService: (s: CollaborationService) => (service = s), getService: () => service };
 }
 
-function setup() {
+async function setup() {
 	const dir = mkdtempSync(join(tmpdir(), "collab-service-"));
 	const cwd = join(dir, "project");
 	const made = makeHost(cwd);
@@ -181,14 +181,104 @@ function setup() {
 	made.host.__addSession("sess-B", "前端开发");
 	made.host.__addSession("sess-C", "需求讨论");
 	made.host.__addSession("sess-D", "代码审查");
+	await service.setParentEnabled(cwd, "sess-A", true, () => null);
 	return { dir, cwd, host: made.host, service, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
 }
 
 const user = { kind: "user" as const, clientId: "c1" };
 
 describe("collaboration service", () => {
+	it("isolates enabled parents, cancels waiting follow-up, and never replays old reports", async () => {
+		const t = await setup();
+		try {
+			const { cwd, service, host } = t;
+			expect(service.snapshot(cwd).enabledParentIds).toEqual(["sess-A"]);
+			expect(
+				(await service.attach({ cwd, parentSessionId: "sess-C", childSessionId: "sess-D", actor: user })).errorCode,
+			).toBe("DISABLED");
+			await service.attach({ cwd, parentSessionId: "sess-A", childSessionId: "sess-B", actor: user });
+			const actor = { kind: "agent" as const, parentSessionId: "sess-A" };
+			const input = {
+				cwd,
+				parentSessionId: "sess-A",
+				childSessionId: "sess-B",
+				instruction: "test",
+				requestKey: "test",
+				actor,
+			};
+			const task = await service.dispatch(input);
+			expect(task.ok).toBe(true);
+			const wait = await service.registerAwait({
+				cwd,
+				parentSessionId: "sess-A",
+				taskIds: [task.taskId!],
+				objective: "review",
+				actor,
+			});
+			expect(wait.ok).toBe(true);
+			expect((await service.setParentEnabled(cwd, "sess-A", false, () => null)).ok).toBe(true);
+			expect(service.snapshot(cwd).awaits).toEqual([]);
+			expect((await service.dispatch({ ...input, requestKey: "late" })).errorCode).toBe("DISABLED");
+			await host.__complete("sess-B", "done");
+			expect((await service.result({ cwd, taskId: task.taskId!, actor: user })).ok).toBe(true);
+			expect(service.reportTasks(cwd, "sess-A")).toEqual([]);
+			expect((await service.setParentEnabled(cwd, "sess-A", true, () => null)).ok).toBe(true);
+			expect(service.reportTasks(cwd, "sess-A")).toEqual([]);
+			const revision = service.snapshot(cwd).revision;
+			expect((await service.setParentEnabled(cwd, "sess-A", true, () => null)).revision).toBe(revision);
+		} finally {
+			t.cleanup();
+		}
+	});
+
+	it("preserves legacy waiting records but claims only after explicit session enable", async () => {
+		const t = await setup();
+		try {
+			const { cwd, service, host, dir } = t;
+			const actor = { kind: "agent" as const, parentSessionId: "sess-A" };
+			await service.attach({ cwd, parentSessionId: "sess-A", childSessionId: "sess-B", actor: user });
+			const task = await service.dispatch({
+				cwd,
+				parentSessionId: "sess-A",
+				childSessionId: "sess-B",
+				instruction: "legacy",
+				requestKey: "legacy",
+				actor,
+			});
+			const wait = await service.registerAwait({
+				cwd,
+				parentSessionId: "sess-A",
+				taskIds: [task.taskId!],
+				objective: "legacy",
+				actor,
+			});
+			await host.__complete("sess-B", "legacy result");
+			await service.store.mutate(cwd, (draft) => {
+				delete draft.enabledParentIds;
+				return { changed: true, result: null };
+			});
+			const restarted = new CollaborationService({ dataDir: dir, host });
+			expect(restarted.snapshot(cwd).enabledParentIds).toEqual([]);
+			expect(restarted.snapshot(cwd).awaits?.[0].waitId).toBe(wait.waitId);
+			expect(restarted.awaitService.checkReady(cwd, "sess-A")).toEqual([]);
+			expect(await restarted.awaitService.claim(cwd, wait.waitId!)).toBe(false);
+			expect((await restarted.setParentEnabled(cwd, "sess-A", true, () => null)).ok).toBe(true);
+			expect(restarted.reportTasks(cwd, "sess-A")).toEqual([]);
+			expect(restarted.awaitService.checkReady(cwd, "sess-A")).toHaveLength(1);
+			expect(await restarted.awaitService.claim(cwd, wait.waitId!)).toBe(true);
+			expect((await restarted.setParentEnabled(cwd, "sess-A", false, () => null)).errorCode).toBe("BUSY");
+			await restarted.awaitService.finish(cwd, wait.waitId!, "completed");
+			expect(await restarted.awaitService.claim(cwd, wait.waitId!)).toBe(false);
+			const again = new CollaborationService({ dataDir: dir, host });
+			expect(again.snapshot(cwd).enabledParentIds).toEqual(["sess-A"]);
+			expect(again.snapshot(cwd).awaits).toEqual([]);
+		} finally {
+			t.cleanup();
+		}
+	});
+
 	it("confines @ operations to selected links, including task IDs and same-named siblings", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			const { cwd, service, host } = t;
 			const parentSessionId = "sess-A";
@@ -241,7 +331,7 @@ describe("collaboration service", () => {
 	});
 
 	it("zero timeout returns the current status without waiting for or canceling a task", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			const target = { cwd: t.cwd, parentSessionId: "sess-A", childSessionId: "sess-B", actor: user };
 			await t.service.attach(target);
@@ -260,7 +350,7 @@ describe("collaboration service", () => {
 	});
 
 	it("scopes history pages and redispatch to the exact current membership", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			const parentSessionId = "sess-A";
 			const actor = { kind: "agent" as const, parentSessionId };
@@ -317,7 +407,7 @@ describe("collaboration service", () => {
 	});
 
 	it("validates attach rules (self, multi-parent, nested, children-as-child)", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			expect(
 				(await t.service.attach({ cwd: t.cwd, parentSessionId: "sess-A", childSessionId: "sess-A", actor: user }))
@@ -330,16 +420,18 @@ describe("collaboration service", () => {
 				actor: user,
 			});
 			expect(ok.ok).toBe(true);
+			await t.service.setParentEnabled(t.cwd, "sess-C", true, () => null);
 			// B already has a parent.
 			expect(
 				(await t.service.attach({ cwd: t.cwd, parentSessionId: "sess-C", childSessionId: "sess-B", actor: user }))
 					.errorCode,
 			).toBe("RELATION_CONFLICT");
+			expect((await t.service.setParentEnabled(t.cwd, "sess-B", true, () => null)).errorCode).toBe("FORBIDDEN");
 			// B (now a member) cannot become a parent of another member.
 			expect(
 				(await t.service.attach({ cwd: t.cwd, parentSessionId: "sess-B", childSessionId: "sess-C", actor: user }))
 					.errorCode,
-			).toBe("RELATION_CONFLICT");
+			).toBe("DISABLED");
 			// A (has members) cannot become a member.
 			expect(
 				(await t.service.attach({ cwd: t.cwd, parentSessionId: "sess-C", childSessionId: "sess-A", actor: user }))
@@ -371,9 +463,10 @@ describe("collaboration service", () => {
 	});
 
 	it("dispatches, waits, attributes results to the specific task, and isolates parents", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			await t.service.attach({ cwd: t.cwd, parentSessionId: "sess-A", childSessionId: "sess-B", actor: user });
+			await t.service.setParentEnabled(t.cwd, "sess-C", true, () => null);
 			await t.service.attach({ cwd: t.cwd, parentSessionId: "sess-C", childSessionId: "sess-D", actor: user });
 			const actorA = { kind: "agent" as const, parentSessionId: "sess-A" };
 			const actorC = { kind: "agent" as const, parentSessionId: "sess-C" };
@@ -509,7 +602,7 @@ describe("collaboration service", () => {
 	});
 
 	it("stop stops only the bound task and late stop does not kill the next task", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			await t.service.attach({ cwd: t.cwd, parentSessionId: "sess-A", childSessionId: "sess-B", actor: user });
 			const actorA = { kind: "agent" as const, parentSessionId: "sess-A" };
@@ -547,7 +640,7 @@ describe("collaboration service", () => {
 	});
 
 	it("detach is user-only, blocked while active, and removes access to old tasks", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			const link = await t.service.attach({
 				cwd: t.cwd,
@@ -579,7 +672,7 @@ describe("collaboration service", () => {
 	});
 
 	it("refuses a result if the member is detached while its text is being read", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			const parentSessionId = "sess-A";
 			const target = { cwd: t.cwd, parentSessionId, childSessionId: "sess-B", actor: user };
@@ -601,7 +694,7 @@ describe("collaboration service", () => {
 	});
 
 	it("enforces 3 parallel tasks per project", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			t.host.__addSession("sess-E");
 			t.host.__addSession("sess-F");
@@ -656,7 +749,7 @@ describe("collaboration service", () => {
 	});
 
 	it("createMember is idempotent per request key and dedupes concurrent retries", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			const actorA = { kind: "agent" as const, parentSessionId: "sess-A" };
 			const input = {
@@ -692,7 +785,7 @@ describe("collaboration service", () => {
 	});
 
 	it("validates model choices before reservation and distinguishes concurrent configuration changes", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			const input = {
 				cwd: t.cwd,
@@ -721,7 +814,7 @@ describe("collaboration service", () => {
 	});
 
 	it("concurrent createMember calls with the same key but different params reject the conflict", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			const actorA = { kind: "agent" as const, parentSessionId: "sess-A" };
 			const base = {
@@ -746,7 +839,7 @@ describe("collaboration service", () => {
 	});
 
 	it("stop while a member is still opening never delivers the task", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			await t.service.attach({ cwd: t.cwd, parentSessionId: "sess-A", childSessionId: "sess-B", actor: user });
 			let release!: () => void;
@@ -790,7 +883,7 @@ describe("collaboration service", () => {
 	});
 
 	it("a stale run_end from a previous task cannot close the next task", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			await t.service.attach({ cwd: t.cwd, parentSessionId: "sess-A", childSessionId: "sess-B", actor: user });
 			const actorA = { kind: "agent" as const, parentSessionId: "sess-A" };
@@ -837,7 +930,7 @@ describe("collaboration service", () => {
 	});
 
 	it("broadcasts contiguous revisions (no gaps) across dispatch, stop intent, retry and terminal updates", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			await t.service.attach({ cwd: t.cwd, parentSessionId: "sess-A", childSessionId: "sess-B", actor: user });
 			const actorA = { kind: "agent" as const, parentSessionId: "sess-A" };
@@ -889,7 +982,7 @@ describe("collaboration service", () => {
 	});
 
 	it("passes the dispatcher's policy intersection to the runtime host", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			await t.service.attach({ cwd: t.cwd, parentSessionId: "sess-A", childSessionId: "sess-B", actor: user });
 			t.host.__policy = { permissionPreset: "read-only", agentPreset: "minimal" };
@@ -929,7 +1022,7 @@ describe("collaboration service", () => {
 	});
 
 	it("disabled plugin still allows viewing, stopping and detaching but rejects new dispatch", async () => {
-		const t = setup();
+		const t = await setup();
 		try {
 			await t.service.attach({ cwd: t.cwd, parentSessionId: "sess-A", childSessionId: "sess-B", actor: user });
 			const actorA = { kind: "agent" as const, parentSessionId: "sess-A" };

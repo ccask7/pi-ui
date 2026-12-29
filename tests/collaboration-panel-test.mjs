@@ -22,6 +22,7 @@ const requests = [];
 const plan = ["PLAN_ALPHA", "步骤一".repeat(2800), "```ts\nconst exact = 42;\n```", "END_PLAN"].join("\n\n");
 const comparison = Promise.withResolvers();
 const busyMember = Promise.withResolvers();
+const awaitUiMember = Promise.withResolvers();
 let release;
 const gate = new Promise((resolve) => {
 	release = resolve;
@@ -59,6 +60,24 @@ const mock = createServer(async (req, res) => {
 			}),
 		};
 	}
+	if (selected && last.includes("PARENT_AWAIT_UI")) {
+		const toolResult = JSON.stringify(messages.filter((m) => m.role === "tool").at(-1)?.content ?? "");
+		if (!hasTool) {
+			call = {
+				name: "collab_dispatch",
+				arguments: JSON.stringify({
+					linkId: selected.linkId,
+					childSessionId: selected.childSessionId,
+					instruction: "REPEAT_AWAIT_UI_MEMBER",
+					title: "Await UI check",
+				}),
+			};
+		} else if (!toolResult.includes("waitId")) {
+			const taskId = /"taskId"\s*:\s*"([^"]+)"/.exec(toolResult.replace(/\\"/g, '"'))?.[1];
+			if (taskId)
+				call = { name: "collab_await", arguments: JSON.stringify({ taskIds: [taskId], objective: "Await UI check" }) };
+		}
+	}
 	let reply = last.includes("CHECK_A")
 		? "RESULT_ALPHA"
 		: last.includes("CHECK_B")
@@ -68,6 +87,16 @@ const mock = createServer(async (req, res) => {
 				: "PARENT_REPLY";
 	if (reply === "RESULT_ALPHA") await gate;
 	if (last.includes("REPEAT_WAIT")) await busyMember.promise;
+	if (last.includes("REPEAT_AWAIT_UI_MEMBER")) {
+		await awaitUiMember.promise;
+		reply = "AWAIT_UI_MEMBER_DONE";
+	}
+	if (last.includes("PARENT_AWAIT_UI") && hasTool && !call) reply = "AWAIT_UI_REGISTERED";
+	const actualLast = JSON.stringify(messages.filter((m) => m.role === "user").at(-1)?.content ?? "");
+	if (actualLast.includes("Previously registered collaboration wait is ready.")) {
+		reply = "AWAIT_UI_FINAL";
+		call = undefined;
+	}
 	if (last.includes("执行") && hasTool) reply = "PARENT_DISPATCHED";
 	if (last.includes("MULTI")) reply = "PARENT_MULTI";
 	if (last.includes("PARENT_CONTINUE")) reply = plan;
@@ -134,7 +163,7 @@ const collabDir = join(data, "plugins", "session-collab");
 mkdirSync(collabDir, { recursive: true });
 const storage = join(collabDir, "storage.json");
 writeFileSync(storage, JSON.stringify({ settings: { enableDispatch: true } }));
-const server = spawn(process.execPath, ["dist/server/index.js"], {
+const server = spawn(process.execPath, [process.env.PI_WEB_COLLAB_SERVER_ENTRY || "dist/server/index.js"], {
 	cwd: root,
 	env: {
 		...process.env,
@@ -168,6 +197,41 @@ try {
 		errors.push(e.message);
 		console.error(e.message);
 	});
+	let holdSnapshots = true;
+	const delayedSnapshots = [];
+	let snapshotRequests = 0;
+	let workRequests = 0,
+		holdWorks = false;
+	const workRequestIds = new Set(),
+		delayedWorks = [];
+	await page.routeWebSocket("**/ws", (route) => {
+		const upstream = route.connectToServer();
+		route.onMessage((msg) => {
+			try {
+				const data = JSON.parse(String(msg));
+				if (data.type === "collab_command" && data.command.kind === "snapshot") snapshotRequests++;
+				if (data.type === "collab_command" && data.command.kind === "works") {
+					workRequests++;
+					workRequestIds.add(data.requestId);
+				}
+			} catch {}
+			upstream.send(msg);
+		});
+		upstream.onMessage((msg) => {
+			try {
+				const packet = JSON.parse(String(msg));
+				if (holdWorks && packet.type === "collab_ack" && workRequestIds.has(packet.requestId)) {
+					delayedWorks.push({ route, msg });
+					return;
+				}
+				if (holdSnapshots && packet.type === "collab_snapshot") {
+					delayedSnapshots.push({ route, msg });
+					return;
+				}
+			} catch {}
+			route.send(msg);
+		});
+	});
 	await page.goto("http://127.0.0.1:" + port);
 	const input = page.locator(".inputbar textarea").last();
 	const send = async (text) => {
@@ -188,16 +252,31 @@ try {
 	const field = page.locator('.plugin-settings-field[data-key="dispatchMode"] select');
 	await field.waitFor();
 	assert.equal(await field.inputValue(), "collaboration");
-	assert.deepEqual(await field.locator("option").allTextContents(), ["原生子代理", "协作成员", "两者均可用"]);
+	assert.deepEqual(await field.locator("option").allTextContents(), ["协作成员", "两者均可用"]);
 	assert.equal(await page.locator('.plugin-settings-field[data-key="quoteLastReply"]').count(), 0);
-	await field.selectOption("native");
+	await field.selectOption("both");
 	await page.locator(".plugin-settings-form").filter({ has: field }).locator(".plugin-settings-save").click();
-	await until(() => JSON.parse(readFileSync(storage, "utf8")).settings.dispatchMode === "native");
+	await until(() => JSON.parse(readFileSync(storage, "utf8")).settings.dispatchMode === "both");
 	await page.reload();
 	await page.locator(".coop-launch").waitFor();
 	await send("PARENT_START");
 	await page.getByText("PARENT_REPLY", { exact: true }).first().waitFor();
+	assert(delayedSnapshots.length > 0, "collab snapshot intentionally withheld while ordinary prompt and reply work");
+	assert(
+		!requests.at(-1).names.some((name) => name.startsWith("collab_")),
+		"ordinary initial prompt uses no collaboration tools",
+	);
+	holdSnapshots = false;
+	for (const held of delayedSnapshots.splice(0)) {
+		try {
+			held.route.send(held.msg);
+		} catch {}
+	}
 	await page.locator(".coop-launch").click();
+	const toggle = page.getByRole("checkbox", { name: "启用当前会话协作" });
+	assert.equal(await toggle.isChecked(), false);
+	await toggle.click();
+	await page.locator(".coop-create").waitFor();
 	const cards = page.locator(".coop-card:not(.coop-form)");
 	const add = async (name, instruction, custom = false) => {
 		await page.locator(".coop-create").click();
@@ -243,6 +322,34 @@ try {
 	assert(!(await page.locator(".lp-tree-session-row").allTextContents()).some((t) => t.includes("Critic")));
 	await reports.nth(1).waitFor();
 	assert.match(await reports.first().innerText(), /RESULT_ALPHA/);
+	const callsBeforeActivity = requests.length;
+	holdWorks = true;
+	await page.getByRole("button", { name: "活动", exact: true }).click();
+	await until(() => delayedWorks.length > 0);
+	await page.getByRole("button", { name: "成员", exact: true }).click();
+	assert.equal(
+		requests.length,
+		callsBeforeActivity,
+		"withheld work summary never blocks other panel actions or invokes a model",
+	);
+	holdWorks = false;
+	for (const held of delayedWorks.splice(0)) held.route.send(held.msg);
+	await page.getByRole("button", { name: "活动", exact: true }).click();
+	const activity = page.locator("[data-work-id]");
+	await activity.nth(1).waitFor();
+	assert.equal(await activity.count(), 2);
+	await activity.first().locator(".coop-member").click();
+	await activity.first().getByRole("button", { name: "查看任务", exact: true }).click();
+	await activity.first().locator("pre").last().waitFor();
+	await activity.first().getByRole("button", { name: "补充要求", exact: true }).click();
+	await page.locator(".coop-chips .attach-chip").waitFor();
+	await page.locator(".coop-chips .attach-remove").click();
+	assert.equal(await page.locator(".coop-chips .attach-chip").count(), 0);
+	assert.equal(requests.length, callsBeforeActivity, "activity open, details, and work reference do not call a model");
+	if (process.env.PI_WEB_COLLAB_SCREENSHOT)
+		await page.locator(".coop-panel").screenshot({ path: process.env.PI_WEB_COLLAB_SCREENSHOT });
+	await page.getByRole("button", { name: "成员", exact: true }).click();
+	console.log("PASS: activity list, held response, detail and removable work reference without model calls");
 	await mention("Critic");
 	await page.locator(".coop-chips .attach-chip").waitFor();
 	assert.equal(await quote.count(), 0);
@@ -270,7 +377,12 @@ try {
 	await page.getByText("PARENT_DISPATCHED", { exact: true }).first().waitFor();
 	await send("PARENT_COMPARE");
 	await until(() => requests.some((r) => r.last.includes("PARENT_COMPARE")));
-	assert(!requests.at(-1).names.includes("collab_dispatch"), "ordinary requests return to native mode");
+	assert(
+		requests.at(-1).names.includes("collab_dispatch") && !requests.at(-1).members.length,
+		"enabled both mode and unrestricted member scope restored after mention",
+	);
+	await toggle.and(page.locator(":disabled")).waitFor();
+	assert(await toggle.isDisabled(), "main streaming blocks switch");
 	busyMember.resolve();
 	await page.locator(".coop-actions .accent").nth(1).waitFor();
 	assert.equal(await reports.count(), 2, "no interruption while the main chat is responding");
@@ -295,6 +407,7 @@ try {
 	await page.getByText("RESULT_AGAIN", { exact: true }).first().waitFor();
 	assert.equal(await page.locator(".coop-chips .attach-chip").count(), 0);
 	await page.locator(".coop-launch").click();
+	await page.getByRole("button", { name: "成员", exact: true }).click();
 	await page.locator(".coop-chips .attach-chip").nth(1).waitFor();
 	assert.equal(await input.inputValue(), "PARENT_HISTORY");
 	await input.press("Enter");
@@ -305,6 +418,13 @@ try {
 	);
 	assert.equal(final.history.split("RESULT_AGAIN").length, 2, "automatic report in model context exactly once");
 	await page.locator(".coop-chips").waitFor({ state: "hidden" });
+	// A restored long chat can initially expose only the recent page. Load historical reports before counting.
+	for (let i = 0; i < 4 && (await reports.count()) < 3; i++) {
+		const earlier = page.locator(".msg-load-earlier");
+		if (!(await earlier.count())) break;
+		await earlier.click();
+		await sleep(250);
+	}
 	await reports.nth(2).waitFor();
 	assert.equal(await reports.count(), 3);
 	await mention("Critic");
@@ -339,6 +459,80 @@ try {
 	await delayedTab.waitFor();
 	assert.match(requests.at(-1).last, /让 @Critic 修改代码，让 @Experiment 检查数据库 MULTI/);
 	assert.equal(requests.length, 10, "opening a stopped member does not run its canceled assignment");
+	await page.locator(".coop-launch").click(); // Return from the stopped member to its parent.
+	await page.locator(".coop-panel").waitFor();
+	await page.getByRole("button", { name: "成员", exact: true }).click();
+	await mention("Critic");
+	await send("PARENT_AWAIT_UI");
+	await page.getByText("AWAIT_UI_REGISTERED", { exact: true }).waitFor();
+	const waitCard = cards.filter({ hasText: "Critic" });
+	await waitCard.getByText("成员完成后主会话将继续处理", { exact: true }).waitFor();
+	await waitCard.getByRole("button", { name: "取消等待", exact: true }).click();
+	await waitCard.getByRole("button", { name: "取消等待", exact: true }).waitFor({ state: "detached" });
+	const beforeMemberFinish = requests.length;
+	awaitUiMember.resolve();
+	await reports.filter({ hasText: "AWAIT_UI_MEMBER_DONE" }).waitFor();
+	assert.equal(requests.length, beforeMemberFinish, "canceling a wait must not stop the member or wake the parent");
+	// The next member can complete before registration; the automatically triggered
+	// reply must still be rendered as an ordinary assistant message in the main chat.
+	await mention("Critic");
+	await send("PARENT_AWAIT_UI_FINAL");
+	await page.getByText("AWAIT_UI_FINAL", { exact: true }).waitFor();
+	await waitCard.getByRole("button", { name: "取消等待", exact: true }).waitFor({ state: "detached" });
+	await mention("Critic");
+	await input.fill((await input.inputValue()) + " PARENT_DISABLED_CHIP");
+	const draft = await input.inputValue();
+	const beforeToggle = requests.length;
+	await toggle.click();
+	await page.locator(".coop-create").waitFor({ state: "detached" });
+	assert.equal(await toggle.isChecked(), false);
+	assert.equal(await page.locator(".coop-chips .attach-chip").count(), 0);
+	assert.equal(await input.inputValue(), draft);
+	assert.equal(requests.length, beforeToggle, "switch alone cannot call the model");
+	await input.press("Enter");
+	await until(() => requests.some((r) => r.last.includes("PARENT_DISABLED_CHIP")));
+	const off = requests.find((r) => r.last.includes("PARENT_DISABLED_CHIP"));
+	assert(!off.names.some((name) => name.startsWith("collab_")) && !off.members.length);
+	assert.deepEqual([...off.names].sort(), [...requests.find((r) => r.last.includes("PARENT_START")).names].sort());
+	console.log(
+		"PASS: delayed project snapshot does not block ordinary prompt; closed switch keeps inline text and strips member dispatch",
+	);
+	await page.locator(".lp-tree-project .project-item.active").hover();
+	await page.locator(".lp-project-new-chat").click();
+	await page.getByText("提示词模板", { exact: true }).first().waitFor();
+	await send("PARENT_ORDINARY_B");
+	await until(() => requests.some((r) => r.last.includes("PARENT_ORDINARY_B")));
+	await page.locator(".chat-tab.active .chat-tab-title").filter({ hasText: "PARENT_ORDINARY_B" }).waitFor();
+	await page.getByText("PARENT_REPLY", { exact: true }).first().waitFor();
+	const countBeforeSwitch = snapshotRequests;
+	const worksBeforeSwitch = workRequests;
+	holdSnapshots = true;
+	for (let i = 0; i < 4; i++) {
+		for (const [name, marker] of [
+			["PARENT_START", "PARENT_DISABLED_CHIP"],
+			["PARENT_ORDINARY_B", "PARENT_ORDINARY_B"],
+		]) {
+			await page.locator(".chat-tab-main").filter({ hasText: name }).click();
+			await page.locator(".chat-tab.active .chat-tab-title").filter({ hasText: name }).waitFor();
+			await page
+				.locator(".messages-content")
+				.getByText(marker, { exact: marker === name })
+				.last()
+				.waitFor();
+		}
+	}
+	await send("PARENT_ORDINARY_B_FOLLOWUP");
+	await until(() => requests.some((r) => r.last.includes("PARENT_ORDINARY_B_FOLLOWUP")));
+	assert.equal(
+		snapshotRequests,
+		countBeforeSwitch,
+		"same-project ordinary chat switches never request collaboration snapshots",
+	);
+	assert(!requests.at(-1).names.some((name) => name.startsWith("collab_")));
+	assert.equal(workRequests, worksBeforeSwitch, "ordinary switching does not request activity summaries");
+	console.log(
+		"PASS: eight ordinary same-project switches under delayed collaboration snapshots, no extra snapshot or model dispatch",
+	);
 	assert.deepEqual(errors, []);
 	console.log(
 		"PASS: plugin modes, @ delegation, quiet reports, multi-member references, result imports, startup actions, tab cleanup and reopen",
@@ -351,6 +545,7 @@ try {
 	release();
 	comparison.resolve();
 	busyMember.resolve();
+	awaitUiMember.resolve();
 	await browser?.close();
 	server.kill();
 	mock.close();

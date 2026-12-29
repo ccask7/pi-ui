@@ -615,7 +615,7 @@ describe("LeftPanel collaboration tree/status", () => {
 	it("keeps stop available but only offers steering after startup in the member context menu", () => {
 		const link = { linkId: "l1", parentSessionId: "p1", childSessionId: "c1", createdAt: 1 };
 		const collab = (status: CollabTaskSummary["status"]) => ({
-			"/test": { revision: 1, links: [link], tasks: [task({ status })] },
+			"/test": { revision: 1, links: [link], tasks: [task({ status })], enabledParentIds: ["p1"] },
 		});
 		const m = mountLeft({
 			collabPluginActive: true,
@@ -638,6 +638,11 @@ describe("LeftPanel collaboration tree/status", () => {
 		expect(starting).not.toContain("host:collab-detach");
 		m.render({ collab: collab("running") });
 		expect(actions()).toContain("host:collab-steer");
+		m.render({
+			collab: { "/test": { revision: 2, links: [link], tasks: [task({ status: "running" })], enabledParentIds: [] } },
+		});
+		expect(actions()).not.toContain("host:collab-steer");
+		expect(actions()).toContain("host:collab-stop");
 	});
 
 	it("selecting a member retains the return link across status changes", () => {
@@ -727,7 +732,12 @@ describe("LeftPanel collaboration tree/status", () => {
 				);
 			});
 		await render([task({ status: "starting" })]);
-		const actions = () => box.querySelector(".coop-actions")!.textContent;
+		act(() =>
+			Array.from(box.querySelectorAll<HTMLButtonElement>(".coop-tabs button"))
+				.find((b) => /Members|成员/.test(b.textContent ?? ""))!
+				.click(),
+		);
+		const actions = () => box.querySelector(".coop-card .coop-actions")!.textContent;
 		expect(actions()).toMatch(/停止当前任务|Stop current task/);
 		expect(actions()).not.toMatch(/补充指令|继续任务|Add instruction|Continue/);
 		await render([task()]);

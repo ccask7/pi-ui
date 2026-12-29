@@ -15609,6 +15609,7 @@ body {
 .coop-panel > header,
 .coop-line,
 .coop-status,
+.coop-tabs,
 .coop-actions {
 	display: flex;
 	gap: 6px;
@@ -15684,6 +15685,9 @@ body {
 	padding: 4px;
 	justify-content: flex-start;
 	line-height: 1.5;
+}
+.coop-tabs {
+	padding: 0 12px;
 }
 .coop-actions {
 	flex-wrap: wrap;

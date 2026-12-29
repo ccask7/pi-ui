@@ -354,6 +354,8 @@ export interface PluginToolBinding {
 	temporary?: boolean;
 	subagent?: boolean;
 	parentConversationId?: string;
+	collabResuming?: boolean;
+	collabWaitId?: string;
 }
 
 /** Restricted session-collaboration host API exposed to plugins that declare the
@@ -363,17 +365,34 @@ export interface PluginCollaborationHost {
 	list(
 		binding: PluginToolBinding | undefined,
 		toolCallId?: string,
-		query?: { linkId?: string; beforeTaskId?: string },
+		query?: { linkId?: string; beforeTaskId?: string; works?: boolean; workId?: string },
 	): Promise<unknown>;
 	create(
 		binding: PluginToolBinding | undefined,
 		toolCallId: string | undefined,
-		args: { name: string; instruction: string; model?: string; thinkingLevel?: string },
+		args: {
+			name: string;
+			instruction: string;
+			title?: string;
+			model?: string;
+			thinkingLevel?: string;
+			followUp?: import("./protocol.js").CollabFollowUp;
+			workId?: string;
+			issueOnly?: boolean;
+		},
 	): Promise<unknown>;
 	dispatch(
 		binding: PluginToolBinding | undefined,
 		toolCallId: string | undefined,
-		args: { childSessionId: string; linkId?: string; instruction: string; title?: string },
+		args: {
+			childSessionId: string;
+			linkId?: string;
+			instruction: string;
+			title?: string;
+			followUp?: import("./protocol.js").CollabFollowUp;
+			workId?: string;
+			issueOnly?: boolean;
+		},
 	): Promise<unknown>;
 	steer(
 		binding: PluginToolBinding | undefined,
@@ -389,6 +408,18 @@ export interface PluginCollaborationHost {
 		binding: PluginToolBinding | undefined,
 		toolCallId: string | undefined,
 		args: { taskId: string },
+	): Promise<unknown>;
+	awaitTasks(
+		binding: PluginToolBinding | undefined,
+		toolCallId: string | undefined,
+		args: {
+			taskIds: string[];
+			objective: string;
+			action?: "register" | "update" | "cancel";
+			waitId?: string;
+			handoff?: import("./protocol.js").CollabHandoff;
+			workId?: string;
+		},
 	): Promise<unknown>;
 	wait(
 		binding: PluginToolBinding | undefined,
@@ -1592,9 +1623,15 @@ export type CollabDispatchMode = "native" | "collaboration" | "both";
 // Read the original checkbox without rewriting the user's plugin storage on startup.
 // A current value always wins, including when an older client submits both fields.
 function migrateCollabSettings(id: string, values: Record<string, unknown>): Record<string, unknown> {
-	if (id !== "session-collab" || typeof values?.enableDispatch !== "boolean") return values;
+	if (id !== "session-collab") return values;
 	const { enableDispatch, ...rest } = values;
-	return { ...rest, dispatchMode: rest.dispatchMode ?? (enableDispatch ? "collaboration" : "native") };
+	return {
+		...rest,
+		dispatchMode:
+			rest.dispatchMode === "native"
+				? "both"
+				: (rest.dispatchMode ?? (enableDispatch === true ? "collaboration" : "both")),
+	};
 }
 
 /** 从 <pluginDir>/storage.json 读 settings 存值，按 schema 并默认值。
@@ -1767,12 +1804,12 @@ export class PluginManager {
 	toolBindingProvider: ((toolCallId: string) => PluginToolBinding | null) | undefined = undefined;
 	/** 由 index.ts 注入：会话协作宿主（受 permissions "collaboration" 门控）。 */
 	collaborationProvider: PluginCollaborationHost | undefined = undefined;
-	private dispatchMode: CollabDispatchMode = "native";
+	private dispatchMode: CollabDispatchMode = "both";
 	get collaborationDispatchMode(): CollabDispatchMode {
 		return this.disabled.has("session-collab") ? "native" : this.dispatchMode;
 	}
 	private setDispatchMode(value: unknown): void {
-		this.dispatchMode = value === "collaboration" || value === "both" ? value : "native";
+		this.dispatchMode = value === "collaboration" ? "collaboration" : "both";
 	}
 	/** 由 index.ts 注入：按 clientId + conversationId + messageId 精确读取消息。 */
 	conversationMessageProvider:
@@ -4041,9 +4078,13 @@ export class PluginManager {
 					return Promise.resolve(
 						self.collaborationProvider.create(binding, toolCallId, {
 							name: String((args as { name?: unknown })?.name ?? ""),
+							title: typeof args?.title === "string" ? args.title : undefined,
 							instruction: String((args as { instruction?: unknown })?.instruction ?? ""),
 							model: args?.model,
 							thinkingLevel: args?.thinkingLevel,
+							followUp: args?.followUp,
+							workId: args?.workId,
+							issueOnly: args?.issueOnly === true,
 						}),
 					).catch((err) => ({ ok: false, errorCode: "STORAGE_ERROR", error: (err as Error).message }));
 				},
@@ -4056,6 +4097,9 @@ export class PluginManager {
 						self.collaborationProvider.dispatch(binding, toolCallId, {
 							childSessionId: String((args as { childSessionId?: unknown })?.childSessionId ?? ""),
 							...(typeof args?.linkId === "string" ? { linkId: args.linkId } : {}),
+							followUp: args?.followUp,
+							workId: args?.workId,
+							issueOnly: args?.issueOnly === true,
 							instruction: String((args as { instruction?: unknown })?.instruction ?? ""),
 							...(typeof (args as { title?: unknown })?.title === "string"
 								? { title: String((args as { title: string }).title) }
@@ -4094,6 +4138,20 @@ export class PluginManager {
 					return Promise.resolve(
 						self.collaborationProvider.result(binding, toolCallId, {
 							taskId: String((args as { taskId?: unknown })?.taskId ?? ""),
+						}),
+					).catch((err) => ({ ok: false, errorCode: "STORAGE_ERROR", error: (err as Error).message }));
+				},
+				awaitTasks: (binding, toolCallId, args) => {
+					if (!can("collaboration")) return Promise.resolve({ ok: false, errorCode: "FORBIDDEN" });
+					if (!self.collaborationProvider) return Promise.resolve({ ok: false, errorCode: "DISABLED" });
+					return Promise.resolve(
+						self.collaborationProvider.awaitTasks(binding, toolCallId, {
+							taskIds: Array.isArray(args?.taskIds) ? args.taskIds.map(String) : [],
+							objective: String(args?.objective ?? ""),
+							action: args?.action,
+							waitId: args?.waitId,
+							handoff: args?.handoff,
+							workId: args?.workId,
 						}),
 					).catch((err) => ({ ok: false, errorCode: "STORAGE_ERROR", error: (err as Error).message }));
 				},

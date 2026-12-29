@@ -8,15 +8,23 @@
  * never trusts caller-supplied parent/child ids without checking the relation.
  */
 import { randomUUID } from "node:crypto";
+import { appendTaskToWork, claimNextTask, followupLimit, listWorks, makeWait, validateFollowUp } from "./works.js";
+import { CollaborationAwaitService, dropRelatedAwaits, summarizeAwaits } from "./await-service.js";
 import { pick } from "../i18n.js";
 import type {
 	CollabAckPayload,
+	CollabAwait,
+	CollabFollowUp,
+	CollabHandoff,
+	CollabWork,
+	CollabWorkSummary,
 	CollabErrorCode,
 	CollabLink,
 	CollabTaskStatus,
 	CollabTaskSummary,
 } from "../protocol.js";
 import { THINKING_LEVELS } from "../subagent-templates.js";
+import { parseIssueNotice } from "./reports.js";
 import { truncateResult, summarizeLinks, summarizeTask } from "./projection.js";
 import type { CollabDispatchPolicy, CollabRuntimeEvent, CollabRuntimeHost } from "./runtime.js";
 import {
@@ -43,9 +51,10 @@ export type CollabActor =
 			toolCallId?: string;
 			/** Host-bound limits for the current explicit @ request only. */
 			selectedLinks?: readonly string[];
+			autoWaitId?: string;
 	  };
 
-interface CreateMemberInput {
+interface CreateMemberInput extends TaskWorkInput {
 	cwd: string;
 	parentSessionId: string;
 	name: string;
@@ -57,8 +66,19 @@ interface CreateMemberInput {
 	actor: CollabActor;
 }
 
+interface TaskWorkInput {
+	followUp?: CollabFollowUp;
+	workId?: string;
+	issueOnly?: boolean;
+}
+
 export interface CollabResult {
+	workId?: string;
+	works?: CollabWorkSummary[];
+	nextOffset?: number;
 	ok: boolean;
+	waitId?: string;
+	waitStatus?: CollabAwait["status"];
 	errorCode?: CollabErrorCode;
 	error?: string;
 	revision?: number;
@@ -78,6 +98,13 @@ export interface CollabResult {
 	instruction?: string;
 	members?: CollabMemberView[];
 	message?: string;
+}
+
+function issueInstruction(instruction: string, issueOnly?: boolean): string {
+	return issueOnly && instruction
+		? instruction +
+				"\nFor this issue-only notification request, begin the final reply with exactly one of NO_ISSUES, FINDINGS, or UNABLE_TO_ASSESS, followed by a short conclusion. Report limitations honestly."
+		: instruction;
 }
 
 function selected(actor: CollabActor, linkId: string) {
@@ -103,6 +130,8 @@ export type CollabUpdateListener = (ev: {
 	link?: CollabLink;
 	removedLinkId?: string;
 	task?: CollabTaskSummary;
+	awaits?: CollabAwait[];
+	parentEnabled?: { parentSessionId: string; enabled: boolean };
 }) => void;
 
 export interface CollaborationServiceOptions {
@@ -110,7 +139,7 @@ export interface CollaborationServiceOptions {
 	host: CollabRuntimeHost;
 	now?: () => number;
 	/** Optional gate: new collaboration work is refused while disabled. */
-	isEnabled?: () => Promise<boolean> | boolean;
+	isEnabled?: () => boolean;
 }
 
 interface TaskBinding {
@@ -143,9 +172,10 @@ function actorClientId(actor: CollabActor): string | undefined {
 
 export class CollaborationService {
 	readonly store: CollabStore;
+	readonly awaitService: CollaborationAwaitService;
 	private readonly host: CollabRuntimeHost;
 	private readonly now: () => number;
-	private readonly isEnabled: () => Promise<boolean> | boolean;
+	private readonly isEnabled: () => boolean;
 	private readonly dataDirPath: string;
 	/** conversationId(handle) ↔ active task binding (in-process). */
 	private readonly bindings = new Map<string, TaskBinding>();
@@ -160,6 +190,11 @@ export class CollaborationService {
 		this.host = opts.host;
 		this.now = opts.now ?? (() => Date.now());
 		this.isEnabled = opts.isEnabled ?? (() => true);
+		this.awaitService = new CollaborationAwaitService(
+			this.store,
+			(cwd, revision, awaits) => this.emitUpdate({ projectCwd: cwd, baseRevision: revision - 1, revision, awaits }),
+			this.now,
+		);
 	}
 
 	get dataDir(): string {
@@ -192,13 +227,73 @@ export class CollaborationService {
 		}
 	}
 
-	private async ensureEnabled(): Promise<CollabResult | null> {
+	private ensureEnabled(): CollabResult | null {
 		try {
-			if (await this.isEnabled()) return null;
+			if (this.isEnabled()) return null;
 		} catch {
 			// fall through to refusal
 		}
 		return fail("DISABLED", "会话协作插件已停用");
+	}
+
+	private enabledIn(state: ProjectState, sid: string): boolean {
+		return (
+			!!state.enabledParentIds?.includes(sid) &&
+			!this.ensureEnabled() &&
+			!state.links.some((l) => l.childSessionId === sid)
+		);
+	}
+
+	isParentEnabled(cwd: string, sid: string): boolean {
+		try {
+			return this.enabledIn(this.store.load(cwd), sid);
+		} catch {
+			return false;
+		}
+	}
+
+	async setParentEnabled(
+		cwd: string,
+		sid: string,
+		enabled: boolean,
+		validate: () => CollabResult | null,
+	): Promise<CollabResult> {
+		const gated = await this.ensureEnabled();
+		if (gated) return gated;
+		if (!sid || typeof enabled !== "boolean") return fail("INVALID", "Invalid session switch.");
+		try {
+			const res = await this.store.mutate(cwd, (draft) => {
+				const denied = validate() ?? this.ensureEnabled();
+				if (denied) return { changed: false, result: denied };
+				if (draft.links.some((l) => l.childSessionId === sid))
+					return { changed: false, result: fail("FORBIDDEN", "Members cannot enable collaboration.") };
+				if (this.enabledIn(draft, sid) === enabled) return { changed: false, result: { ok: true } };
+				if (
+					this.host.findOpenBySession(sid)?.busy ||
+					draft.awaits?.some((w) => w.parentSessionId === sid && w.status === "resuming")
+				)
+					return { changed: false, result: fail("BUSY", "Main session is busy.") };
+				draft.enabledParentIds = (draft.enabledParentIds ?? []).filter((id) => id !== sid);
+				if (enabled) {
+					draft.enabledParentIds.push(sid);
+					for (const task of draft.tasks) if (task.parentSessionId === sid) task.autoReport = false;
+				} else {
+					draft.awaits = (draft.awaits ?? []).filter((w) => w.parentSessionId !== sid || w.status !== "waiting");
+				}
+				return { changed: true, result: { ok: true } };
+			});
+			if (res.changed)
+				this.emitUpdate({
+					projectCwd: cwd,
+					baseRevision: res.revision - 1,
+					revision: res.revision,
+					parentEnabled: { parentSessionId: sid, enabled },
+					awaits: summarizeAwaits(res.state),
+				});
+			return { ...res.result, revision: res.revision };
+		} catch (err) {
+			return this.storeFailure(err);
+		}
 	}
 
 	private taskSummary(t: StoredTask): CollabTaskSummary {
@@ -224,6 +319,15 @@ export class CollaborationService {
 		if (!link) return fail("NOT_FOUND", "任务所属协作关系已解除");
 		if (!selected(actor, link.linkId)) return fail("FORBIDDEN", "任务不属于本轮指定的成员 / Member not selected");
 		if (actor.kind === "agent") {
+			if (actor.autoWaitId) {
+				const wait = state.awaits?.find(
+					(w) =>
+						w.waitId === actor.autoWaitId && w.parentSessionId === actor.parentSessionId && w.status === "resuming",
+				);
+				const work = state.works?.find((w) => w.workId === wait?.workId && w.parentSessionId === actor.parentSessionId);
+				if (!wait || !(work?.taskIds ?? wait.taskIds).includes(task.taskId))
+					return fail("FORBIDDEN", "Task is not part of this automatic work.");
+			}
 			if (actor.parentSessionId !== link.parentSessionId) {
 				return fail("FORBIDDEN", "该任务不属于当前主会话");
 			}
@@ -414,8 +518,176 @@ export class CollaborationService {
 		}
 	}
 
+	async registerAwait(input: {
+		cwd: string;
+		parentSessionId: string;
+		taskIds: string[];
+		objective: string;
+		handoff?: CollabHandoff;
+		workId?: string;
+		action?: "register" | "update" | "cancel";
+		waitId?: string;
+		actor: CollabActor;
+	}) {
+		const denied = await this.ensureEnabled();
+		if (denied) return denied;
+		if (input.actor.kind !== "agent" || input.actor.parentSessionId !== input.parentSessionId)
+			return fail("FORBIDDEN", "Only the owning agent may register a wait.");
+		try {
+			if (input.actor.autoWaitId) return fail("FORBIDDEN", "Automatic run cannot edit waits.");
+			const actor = input.actor;
+			const authorizedWait = (wait: import("./store.js").StoredCollabAwait) =>
+				wait.taskIds.every((id) => {
+					const st = this.store.load(input.cwd);
+					return !this.authorizeTask(
+						st,
+						st.tasks.find((t) => t.taskId === id),
+						actor,
+					);
+				});
+			if (input.action === "update")
+				return await this.awaitService.update(
+					input.cwd,
+					input.parentSessionId,
+					input.waitId ?? "",
+					input.objective,
+					input.handoff,
+					authorizedWait,
+					input.actor.selectedLinks,
+				);
+			if (input.action === "cancel")
+				return await this.awaitService.cancel(input.cwd, input.parentSessionId, input.waitId ?? "", authorizedWait);
+			if (input.action !== undefined && input.action !== "register") return fail("INVALID", "Invalid await action.");
+			return await this.awaitService.register(
+				input.cwd,
+				input.parentSessionId,
+				input.taskIds,
+				input.objective,
+				(state, task) =>
+					this.enabledIn(state, input.parentSessionId)
+						? this.authorizeTask(state, task, input.actor)
+						: fail("DISABLED", "Session collaboration is off."),
+				{ handoff: input.handoff, selectedLinks: input.actor.selectedLinks, workId: input.workId },
+			);
+		} catch (error) {
+			return this.storeFailure(error);
+		}
+	}
+
+	works(cwd: string, parentId: string, offset = 0, workId?: string, actor?: CollabActor): CollabResult {
+		const st = this.store.load(cwd);
+		const rows = listWorks(st, parentId).filter(
+			(w) =>
+				!actor ||
+				w.taskIds.every(
+					(id) =>
+						!this.authorizeTask(
+							st,
+							st.tasks.find((t) => t.taskId === id),
+							actor,
+						),
+				),
+		);
+		const waits = st.awaits ?? [];
+		const taskMap = new Map(st.tasks.map((t) => [t.taskId, t]));
+		const rank = (w: CollabWork) => {
+			if (
+				w.taskIds.some((id) => {
+					const t = taskMap.get(id);
+					return (
+						t && (t.status === "failed" || t.status === "interrupted" || !!t.attention || !!this.taskSummary(t).pending)
+					);
+				})
+			)
+				return 0;
+			if (
+				w.taskIds.some((id) => {
+					const t = taskMap.get(id);
+					return t?.status === "starting" || t?.status === "running";
+				}) ||
+				waits.some(
+					(x) =>
+						x.parentSessionId === parentId &&
+						x.status !== "interrupted" &&
+						(x.workId === w.workId || x.taskIds.some((id) => w.taskIds.includes(id))),
+				)
+			)
+				return 1;
+			return 2;
+		};
+		const ranks = new Map(rows.map((w) => [w.workId, rank(w)]));
+		rows.sort((a, b) => ranks.get(a.workId)! - ranks.get(b.workId)! || b.updatedAt - a.updatedAt);
+		const summary = (w: CollabWork): CollabWorkSummary => ({
+			...w,
+			wait: summarizeAwaits(st).find(
+				(a) =>
+					a.parentSessionId === parentId && (a.workId === w.workId || a.taskIds.some((id) => w.taskIds.includes(id))),
+			),
+			...(workId
+				? {
+						tasks: w.taskIds.flatMap((id) => {
+							const task = taskMap.get(id);
+							return task ? [this.taskSummary(task)] : [];
+						}),
+					}
+				: {}),
+		});
+		if (workId) {
+			const w = rows.find((w) => w.workId === workId);
+			return w ? { ok: true, works: [summary(w)], revision: st.revision } : fail("NOT_FOUND", "Work not found.");
+		}
+		const n = Number.isInteger(offset) ? Math.max(0, offset) : 0;
+		return {
+			ok: true,
+			works: rows.slice(n, n + 20).map(summary),
+			revision: st.revision,
+			...(rows.length > n + 20 ? { nextOffset: n + 20 } : {}),
+		};
+	}
+
+	private workBinding(
+		draft: ProjectState,
+		task: StoredTask,
+		input: TaskWorkInput & { actor: CollabActor },
+	): Pick<CollabResult, "waitId" | "workId"> {
+		const auto = input.actor.kind === "agent" ? input.actor.autoWaitId : undefined;
+		if (auto) {
+			if (input.followUp || input.workId) throw new CollabError("FORBIDDEN", "Automatic run cannot change its scope.");
+			return { workId: claimNextTask(draft, task.parentSessionId, auto, task, this.now()) };
+		}
+		if (input.workId) appendTaskToWork(draft, task, input.workId, this.now());
+		const workId = input.workId ?? task.taskId;
+		if (!input.followUp) return { workId };
+		const wait = makeWait(
+			draft,
+			task.parentSessionId,
+			[task.taskId],
+			input.followUp,
+			this.now(),
+			input.actor.kind === "agent" ? input.actor.selectedLinks : undefined,
+			workId,
+		);
+		return { workId, waitId: wait.waitId };
+	}
+
+	private taskWorkResult(state: ProjectState, taskId: string): Pick<CollabResult, "waitId" | "workId"> {
+		const task = state.tasks.find((t) => t.taskId === taskId);
+		const workId = state.works?.find((w) => w.taskIds.includes(taskId))?.workId ?? taskId;
+		const waitId = state.awaits?.find(
+			(w) => w.taskIds.includes(taskId) && w.parentSessionId === task?.parentSessionId,
+		)?.waitId;
+		return { workId, ...(waitId ? { waitId } : {}) };
+	}
+
 	/** Serialize a project state into the wire snapshot. */
-	snapshot(cwd: string): { projectCwd: string; revision: number; links: CollabLink[]; tasks: CollabTaskSummary[] } {
+	snapshot(cwd: string): {
+		projectCwd: string;
+		revision: number;
+		links: CollabLink[];
+		tasks: CollabTaskSummary[];
+		awaits?: CollabAwait[];
+		enabledParentIds: string[];
+	} {
 		const st = this.store.load(cwd);
 		const linkIds = new Set(st.links.map((l) => l.linkId));
 		return {
@@ -423,6 +695,8 @@ export class CollaborationService {
 			revision: st.revision,
 			links: summarizeLinks(st),
 			tasks: st.tasks.filter((t) => linkIds.has(t.linkId)).map((t) => this.taskSummary(t)),
+			awaits: summarizeAwaits(st),
+			enabledParentIds: st.enabledParentIds ?? [],
 		};
 	}
 
@@ -462,6 +736,8 @@ export class CollaborationService {
 
 		try {
 			const { state, result, revision } = await this.store.mutate(input.cwd, (draft) => {
+				if (!this.enabledIn(draft, parentId))
+					return { changed: false, result: fail("DISABLED", "Session collaboration is off.") };
 				if (input.expectedRevision !== undefined && input.expectedRevision !== draft.revision) {
 					return {
 						changed: false,
@@ -483,7 +759,7 @@ export class CollaborationService {
 						result: fail("RELATION_CONFLICT", "成员不能再作为主会话管理其他成员", { revision: draft.revision }),
 					};
 				}
-				if (links.some((l) => l.parentSessionId === childId)) {
+				if (draft.enabledParentIds?.includes(childId) || links.some((l) => l.parentSessionId === childId)) {
 					return {
 						changed: false,
 						result: fail("RELATION_CONFLICT", "有下属成员的主会话不能作为成员", { revision: draft.revision }),
@@ -560,6 +836,7 @@ export class CollaborationService {
 				}
 				const removed = draft.links[idx];
 				draft.links.splice(idx, 1);
+				dropRelatedAwaits(draft, new Set(draft.tasks.filter((t) => t.linkId === linkId).map((t) => t.taskId)));
 				if (removed && !draft.formerMembers.includes(removed.childSessionId)) {
 					draft.formerMembers.push(removed.childSessionId);
 				}
@@ -569,7 +846,13 @@ export class CollaborationService {
 				return { changed: true, result: { ok: true, revision: draft.revision + 1 } as CollabResult };
 			});
 			if (!result.ok) return { ...result, revision };
-			this.emitUpdate({ projectCwd: state.cwd, baseRevision: revision - 1, revision, removedLinkId: linkId });
+			this.emitUpdate({
+				projectCwd: state.cwd,
+				baseRevision: revision - 1,
+				revision,
+				removedLinkId: linkId,
+				awaits: summarizeAwaits(state),
+			});
 			return { ...result, revision };
 		} catch (err) {
 			return this.storeFailure(err);
@@ -588,20 +871,28 @@ export class CollaborationService {
 		return p;
 	}
 
-	async dispatch(input: {
-		cwd: string;
-		parentSessionId: string;
-		childSessionId: string;
-		linkId?: string;
-		instruction: string;
-		title?: string;
-		/** idempotency scope key (UI requestId or host-built run+toolCall key). */
-		requestKey: string;
-		actor: CollabActor;
-	}): Promise<CollabResult> {
+	async dispatch(
+		input: TaskWorkInput & {
+			cwd: string;
+			parentSessionId: string;
+			childSessionId: string;
+			linkId?: string;
+			instruction: string;
+			title?: string;
+			/** idempotency scope key (UI requestId or host-built run+toolCall key). */
+			requestKey: string;
+			actor: CollabActor;
+		},
+	): Promise<CollabResult> {
 		const gated = await this.ensureEnabled();
 		if (gated) return gated;
-		const instruction = String(input.instruction ?? "").trim();
+		if (input.followUp)
+			try {
+				validateFollowUp(input.followUp);
+			} catch (error) {
+				return this.storeFailure(error);
+			}
+		const instruction = issueInstruction(String(input.instruction ?? "").trim(), input.issueOnly);
 		if (!instruction) return fail("INVALID", "任务内容为空");
 		const parentId = String(input.parentSessionId ?? "").trim();
 		const childId = String(input.childSessionId ?? "").trim();
@@ -610,16 +901,40 @@ export class CollaborationService {
 			return fail("FORBIDDEN", "只能向自己的直属成员派发任务");
 		}
 		const reqKey = `${parentId}:${String(input.requestKey ?? "").trim() || randomUUID()}`;
-		const fp = fingerprint({ parentId, childId, instruction, linkId: input.linkId });
+		const fp = fingerprint({
+			parentId,
+			childId,
+			instruction,
+			linkId: input.linkId,
+			followUp: input.followUp,
+			workId: input.workId,
+			issueOnly: input.issueOnly,
+		});
 		const policyResolved = this.resolvePolicy(input.actor, parentId);
 		if ((policyResolved as CollabResult).ok === false) return policyResolved as CollabResult;
 		const policy = policyResolved as CollabDispatchPolicy;
-
+		const autoId = input.actor.kind === "agent" ? input.actor.autoWaitId : undefined;
+		const autoWait = autoId
+			? this.store
+					.load(input.cwd)
+					.awaits?.find((w) => w.waitId === autoId && w.parentSessionId === parentId && w.status === "resuming")
+			: undefined;
+		if (
+			autoId &&
+			(!autoWait || (autoWait.used ?? 0) >= followupLimit(autoWait.handoff) || input.followUp || input.workId)
+		)
+			return fail("FORBIDDEN", "Automatic follow-up not authorized.");
+		if (autoWait?.handoff === "readOnly") {
+			policy.permissionPreset = "read-only";
+			policy.agentPreset = "reader";
+		}
 		let createdTaskId: string | null = null;
 		const candidateTaskId = randomUUID();
 		let wroteClaim = false;
 		try {
 			const first = await this.store.mutate(input.cwd, (draft) => {
+				if (!this.enabledIn(draft, parentId))
+					return { changed: false, result: fail("DISABLED", "Session collaboration is off.") };
 				const link = draft.links.find((l) => l.parentSessionId === parentId && l.childSessionId === childId);
 				if (!link) {
 					return { changed: false, result: fail("FORBIDDEN", "目标不是该主会话的直属成员") };
@@ -638,11 +953,19 @@ export class CollaborationService {
 					if (t) {
 						return {
 							changed: false,
-							result: { ok: true, task: this.taskSummary(t), taskId: t.taskId, revision: draft.revision },
+							result: {
+								ok: true,
+								task: this.taskSummary(t),
+								taskId: t.taskId,
+								revision: draft.revision,
+								...this.taskWorkResult(draft, t.taskId),
+							},
 						};
 					}
 					return { changed: false, result: fail("BUSY", "相同请求正在处理中") };
 				}
+				if (autoId && !draft.awaits?.some((w) => w.waitId === autoId && w.status === "resuming" && !w.nextTaskId))
+					return { changed: false, result: fail("FORBIDDEN", "Automatic run already dispatched or ended.") };
 				const activeTask = draft.tasks.find(
 					(t) => (t.status === "starting" || t.status === "running") && t.targetSessionId === childId,
 				);
@@ -677,14 +1000,16 @@ export class CollaborationService {
 					instruction,
 					status: "starting",
 					autoReport: true,
+					...(input.issueOnly ? { issueOnly: true } : {}),
 					runIds: [],
 					createdAt: this.now(),
 					updatedAt: this.now(),
 				};
 				draft.tasks.push(task);
+				const work = this.workBinding(draft, task, input);
 				draft.requests[reqKey] = { fingerprint: fp, taskId: task.taskId, at: this.now() };
 				createdTaskId = task.taskId;
-				return { changed: true, result: { ok: true, task: this.taskSummary(task), taskId: task.taskId } };
+				return { changed: true, result: { ok: true, task: this.taskSummary(task), taskId: task.taskId, ...work } };
 			});
 			if (!first.result.ok) return first.result;
 			if (!createdTaskId) {
@@ -692,12 +1017,21 @@ export class CollaborationService {
 			}
 			const taskId = createdTaskId;
 			const task = first.result.task!;
-			this.emitUpdate({ projectCwd: input.cwd, baseRevision: first.revision - 1, revision: first.revision, task });
-			return await this.startTask(input.cwd, childId, taskId, instruction, {
-				preferClientId: actorClientId(input.actor),
-				policy,
-				taskId,
+			this.emitUpdate({
+				projectCwd: input.cwd,
+				baseRevision: first.revision - 1,
+				revision: first.revision,
+				task,
+				...(input.followUp || autoId ? { awaits: summarizeAwaits(first.state) } : {}),
 			});
+			return {
+				...(await this.startTask(input.cwd, childId, taskId, instruction, {
+					preferClientId: actorClientId(input.actor),
+					policy,
+					taskId,
+				})),
+				...this.taskWorkResult(this.store.load(input.cwd), taskId),
+			};
 		} catch (err) {
 			if (wroteClaim) this.host.releaseMemberWrite?.(input.childSessionId, candidateTaskId);
 			return this.storeFailure(err);
@@ -856,6 +1190,12 @@ export class CollaborationService {
 	}
 
 	async createMember(input: CreateMemberInput): Promise<CollabResult> {
+		if (input.followUp)
+			try {
+				validateFollowUp(input.followUp);
+			} catch (error) {
+				return this.storeFailure(error);
+			}
 		if (input.actor.kind === "agent" && input.actor.selectedLinks)
 			return fail("FORBIDDEN", "本轮仅能操作指定成员 / Selected members only");
 		const gated = await this.ensureEnabled();
@@ -875,6 +1215,9 @@ export class CollaborationService {
 			title: input.title ?? null,
 			model: input.model,
 			thinkingLevel: input.thinkingLevel,
+			followUp: input.followUp,
+			workId: input.workId,
+			issueOnly: input.issueOnly,
 		};
 		const fp = fingerprint({
 			...params,
@@ -893,7 +1236,13 @@ export class CollaborationService {
 	}
 
 	private async createMemberInner(input: CreateMemberInput, createFp: string): Promise<CollabResult> {
-		const instruction = String(input.instruction ?? "").trim();
+		if (input.followUp)
+			try {
+				validateFollowUp(input.followUp);
+			} catch (error) {
+				return this.storeFailure(error);
+			}
+		const instruction = issueInstruction(String(input.instruction ?? "").trim(), input.issueOnly);
 		const name = String(input.name ?? "").trim();
 		if (!instruction) return fail("INVALID", "任务内容为空");
 		if (input.actor.kind === "agent" && input.actor.parentSessionId !== input.parentSessionId) {
@@ -906,6 +1255,27 @@ export class CollaborationService {
 		const policyResolved = this.resolvePolicy(input.actor, input.parentSessionId);
 		if ((policyResolved as CollabResult).ok === false) return policyResolved as CollabResult;
 		const policy = policyResolved as CollabDispatchPolicy;
+		const autoId = input.actor.kind === "agent" ? input.actor.autoWaitId : undefined;
+		const autoWait = autoId
+			? this.store
+					.load(input.cwd)
+					.awaits?.find(
+						(w) => w.waitId === autoId && w.parentSessionId === input.parentSessionId && w.status === "resuming",
+					)
+			: undefined;
+		if (
+			autoId &&
+			(!autoWait ||
+				autoWait.selectedLinks ||
+				(autoWait.used ?? 0) >= followupLimit(autoWait.handoff) ||
+				input.followUp ||
+				input.workId)
+		)
+			return fail("FORBIDDEN", "Automatic follow-up not authorized.");
+		if (autoWait?.handoff === "readOnly") {
+			policy.permissionPreset = "read-only";
+			policy.agentPreset = "reader";
+		}
 		const clientId = actorClientId(input.actor);
 
 		let sessions: Array<{ sessionId: string; path: string; cwd: string; title: string; modified: number }>;
@@ -923,6 +1293,8 @@ export class CollaborationService {
 		let revisionBefore = this.store.load(input.cwd).revision;
 		try {
 			const pre = await this.store.mutate(input.cwd, (draft) => {
+				if (!this.enabledIn(draft, input.parentSessionId))
+					return { changed: false, result: fail("DISABLED", "Session collaboration is off.") };
 				const rec = draft.requests[reqKey];
 				if (rec) {
 					if (rec.fingerprint !== createFp) {
@@ -944,6 +1316,7 @@ export class CollaborationService {
 									link,
 									linkId: link.linkId,
 									revision: draft.revision,
+									...this.taskWorkResult(draft, t.taskId),
 								} as CollabResult,
 							};
 						}
@@ -955,6 +1328,8 @@ export class CollaborationService {
 				if (draft.links.some((l) => l.childSessionId === input.parentSessionId)) {
 					return { changed: false, result: fail("RELATION_CONFLICT", "成员不能再创建下级成员") };
 				}
+				if (autoId && !draft.awaits?.some((w) => w.waitId === autoId && w.status === "resuming" && !w.nextTaskId))
+					return { changed: false, result: fail("FORBIDDEN", "Automatic run already dispatched or ended.") };
 				draft.requests[reqKey] = { fingerprint: createFp, at: this.now() };
 				return { changed: true, result: { ok: true, reserved: true } as CollabResult };
 			});
@@ -1009,6 +1384,8 @@ export class CollaborationService {
 		let createClaimed = false;
 		try {
 			const attachDispatch = await this.store.mutate(input.cwd, (draft) => {
+				if (!this.enabledIn(draft, input.parentSessionId))
+					return { changed: false, result: fail("DISABLED", "Session collaboration is off.") };
 				const rec = draft.requests[reqKey];
 				if (!rec || rec.fingerprint !== createFp) {
 					return { changed: false, result: fail("STORAGE_ERROR", "创建请求占位丢失") };
@@ -1067,12 +1444,14 @@ export class CollaborationService {
 					instruction,
 					status: "starting",
 					autoReport: true,
+					...(input.issueOnly ? { issueOnly: true } : {}),
 					runIds: [],
 					createdAt: this.now(),
 					updatedAt: this.now(),
 				};
 				draft.links.push(newLink);
 				draft.tasks.push(task);
+				const work = this.workBinding(draft, task, input);
 				if (!draft.pendingMembers) draft.pendingMembers = {};
 				draft.pendingMembers[childId] = {
 					sessionId: childId,
@@ -1097,6 +1476,7 @@ export class CollaborationService {
 						task: this.taskSummary(task),
 						link: newLink,
 						linkId: newLink.linkId,
+						...work,
 					} as CollabResult,
 				};
 			});
@@ -1115,6 +1495,7 @@ export class CollaborationService {
 					revision: attachDispatch.revision,
 					...(link ? { link } : {}),
 					...(attachDispatch.result.task ? { task: attachDispatch.result.task } : {}),
+					...(input.followUp || autoId ? { awaits: summarizeAwaits(attachDispatch.state) } : {}),
 				});
 			}
 		} catch (err) {
@@ -1167,6 +1548,7 @@ export class CollaborationService {
 		}
 		return {
 			...started,
+			...this.taskWorkResult(this.store.load(input.cwd), startedTaskId),
 			link,
 			linkId: link?.linkId,
 			childSessionId: childId,
@@ -1203,6 +1585,8 @@ export class CollaborationService {
 		actor: CollabActor;
 		lang?: string;
 	}): Promise<CollabResult> {
+		if (input.actor.kind === "agent" && input.actor.autoWaitId)
+			return fail("FORBIDDEN", "Automatic run cannot steer members.");
 		const gated = await this.ensureEnabled();
 		if (gated) return gated;
 		const instruction = String(input.instruction ?? "").trim();
@@ -1211,6 +1595,7 @@ export class CollaborationService {
 		const task = st.tasks.find((t) => t.taskId === input.taskId);
 		const denied = this.authorizeTask(st, task, input.actor);
 		if (denied) return denied;
+		if (!this.enabledIn(st, task!.parentSessionId)) return fail("DISABLED", "Session collaboration is off.");
 		if (task!.status === "starting") {
 			return fail(
 				"BUSY",
@@ -1232,6 +1617,8 @@ export class CollaborationService {
 	}
 
 	async stop(input: { cwd: string; taskId: string; actor: CollabActor }): Promise<CollabResult> {
+		if (input.actor.kind === "agent" && input.actor.autoWaitId)
+			return fail("FORBIDDEN", "Automatic run may not stop members.");
 		// Stopping stays available while the plugin is disabled.
 		const st = this.store.load(input.cwd);
 		const task = st.tasks.find((t) => t.taskId === input.taskId);
@@ -1255,6 +1642,7 @@ export class CollaborationService {
 				if (!t || (t.status !== "running" && t.status !== "starting")) return { changed: false, result: null };
 				if (t.stopRequestedAt) return { changed: false, result: null };
 				t.stopRequestedAt = this.now();
+				dropRelatedAwaits(draft, new Set([t.taskId]));
 				t.updatedAt = this.now();
 				return { changed: true, result: this.taskSummary(t) };
 			});
@@ -1265,6 +1653,7 @@ export class CollaborationService {
 					baseRevision: intent.revision === before + 1 ? before : intent.revision - 1,
 					revision: intent.revision,
 					...(intentTask ? { task: intentTask } : {}),
+					awaits: summarizeAwaits(intent.state),
 				});
 			}
 		} catch (err) {
@@ -1356,6 +1745,8 @@ export class CollaborationService {
 	/** Newest first by append order. A cursor belongs to exactly one membership.
 	 * Never open the session or return instructions, error bodies, or model output. */
 	history(input: { cwd: string; parentSessionId: string; linkId: string; beforeTaskId?: string; actor: CollabActor }) {
+		if (input.actor.kind === "agent" && input.actor.autoWaitId)
+			return fail("FORBIDDEN", "Use the current work instead of member history during automatic follow-up.");
 		const st = this.store.load(input.cwd);
 		const link = st.links.find((l) => l.linkId === input.linkId && l.parentSessionId === input.parentSessionId);
 		if (
@@ -1427,7 +1818,13 @@ export class CollaborationService {
 		};
 	}
 
-	async result(input: { cwd: string; taskId: string; actor: CollabActor }): Promise<CollabResult> {
+	async result(input: {
+		cwd: string;
+		taskId: string;
+		actor: CollabActor;
+		freshOnMiss?: boolean;
+		textCap?: number;
+	}): Promise<CollabResult> {
 		const st = this.store.load(input.cwd);
 		const task = st.tasks.find((t) => t.taskId === input.taskId);
 		const denied = this.authorizeTask(st, task, input.actor);
@@ -1463,19 +1860,27 @@ export class CollaborationService {
 		if (!task!.resultEntryId) {
 			return { ok: false, errorCode: "RESULT_UNAVAILABLE", error: "任务没有可用的结果条目", ...base };
 		}
-		const text = await this.host.readEntryText(input.cwd, task!.targetSessionId, task!.resultEntryId);
+		const text = await this.host.readEntryText(
+			input.cwd,
+			task!.targetSessionId,
+			task!.resultEntryId,
+			input.freshOnMiss,
+		);
 		if (text === null) {
 			return { ok: false, errorCode: "RESULT_UNAVAILABLE", error: "结果条目已不可用（可能已被回滚或删除）", ...base };
 		}
 		if (!text.trim()) {
 			return { ok: false, errorCode: "RESULT_UNAVAILABLE", error: "任务结果没有正文", emptyResult: true, ...base };
 		}
-		const { text: clipped, truncated } = truncateResult(text);
+		const { text: clipped, truncated } = truncateResult(
+			task!.resultIncomplete ? text + "\n[Member generation truncated; not a completed result]" : text,
+			input.textCap,
+		);
 		return {
 			ok: true,
 			...base,
 			text: clipped,
-			truncated,
+			truncated: truncated || !!task!.resultIncomplete,
 			entryId: task!.resultEntryId,
 			status: "succeeded",
 		};
@@ -1484,6 +1889,7 @@ export class CollaborationService {
 	/** Durable outbox derived from terminal tasks. The receipt is the parent's
 	 * custom_message itself, so no cross-file commit or browser ack is needed. */
 	reportTasks(cwd: string, parentSessionId: string) {
+		if (!this.isParentEnabled(cwd, parentSessionId)) return [];
 		const st = this.store.load(cwd);
 		const links = new Map(
 			st.links.filter((l) => l.parentSessionId === parentSessionId).map((l) => [l.linkId, l.childSessionId]),
@@ -1789,6 +2195,8 @@ export class CollaborationService {
 					: "failed";
 		await this.finishTask(binding.cwd, binding.taskId, {
 			status: outcome,
+			resultIncomplete: ev.truncated,
+			attention: ev.truncated ? "review" : task.issueOnly ? parseIssueNotice(ev.text) : undefined,
 			resultEntryId: ev.resultEntryId ?? undefined,
 			memberName: ev.memberName,
 			inputEntryId: ev.inputEntryId ?? undefined,
@@ -1815,6 +2223,8 @@ export class CollaborationService {
 		taskId: string,
 		patch: {
 			status: CollabTaskStatus;
+			resultIncomplete?: boolean;
+			attention?: "finding" | "review";
 			resultEntryId?: string;
 			memberName?: string;
 			inputEntryId?: string;
@@ -1830,6 +2240,9 @@ export class CollaborationService {
 				if (!t) return { changed: false, result: null };
 				if (t.status !== "starting" && t.status !== "running") return { changed: false, result: null };
 				t.status = patch.status;
+				if (patch.attention) t.attention = patch.attention;
+				if (patch.resultIncomplete) t.resultIncomplete = true;
+				if (patch.status === "stopped") dropRelatedAwaits(draft, new Set([taskId]));
 				if (patch.resultEntryId) t.resultEntryId = patch.resultEntryId;
 				if (patch.memberName) t.memberName = patch.memberName.slice(0, 120);
 				if (patch.inputEntryId && !t.inputEntryId) t.inputEntryId = patch.inputEntryId;
@@ -1850,6 +2263,7 @@ export class CollaborationService {
 					baseRevision: res.revision === before + 1 ? before : res.revision - 1,
 					revision: res.revision,
 					task: res.result,
+					...(patch.status === "stopped" ? { awaits: summarizeAwaits(res.state) } : {}),
 				});
 				this.pokeWaiters();
 			}
@@ -1891,6 +2305,8 @@ export function toAckPayload(r: CollabResult): CollabAckPayload {
 		...(r.instruction !== undefined ? { instruction: r.instruction } : {}),
 		...(r.task ? { task: r.task } : {}),
 		...(r.members ? { members: r.members } : {}),
+		...(r.works ? { works: r.works } : {}),
+		...(r.nextOffset !== undefined ? { nextOffset: r.nextOffset } : {}),
 		...(r.linkId ? { linkId: r.linkId } : {}),
 		...(r.link?.linkId ? { linkId: r.link.linkId } : {}),
 		...(r.taskId ? { taskId: r.taskId } : {}),

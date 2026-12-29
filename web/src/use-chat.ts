@@ -8,6 +8,7 @@ import type {
 	CollabCommand,
 	CollabLink,
 	CollabProjectSnapshot,
+	CollabAwait,
 	CollabTaskSummary,
 	CommandDef,
 	ConversationSummary,
@@ -205,7 +206,16 @@ export interface ChatState {
 	/** Built-in scheduled tasks (issue #184, global list, all projects). */
 	schedulerTasks: SchedulerTaskView[];
 	/** Session collaboration projections keyed by project cwd (lightweight only). */
-	collab: Record<string, { revision: number; links: CollabLink[]; tasks: CollabTaskSummary[] }>;
+	collab: Record<
+		string,
+		{
+			revision: number;
+			links: CollabLink[];
+			tasks: CollabTaskSummary[];
+			awaits?: CollabAwait[];
+			enabledParentIds?: string[];
+		}
+	>;
 	/** Last fetch_models probe result (custom-provider model list), matched by
 	 *  reqId in the model config modal. */
 	fetchModelsResult: {
@@ -436,6 +446,7 @@ type Action =
 	| { type: "bg_servers"; servers: BgServer[] }
 	| { type: "scheduler_tasks"; tasks: SchedulerTaskView[] }
 	| { type: "collab_snapshot"; snap: CollabProjectSnapshot }
+	| { type: "collab_stale"; projectCwd?: string }
 	| {
 			type: "collab_update";
 			projectCwd: string;
@@ -444,6 +455,8 @@ type Action =
 			link?: CollabLink;
 			removedLinkId?: string;
 			task?: CollabTaskSummary;
+			awaits?: CollabAwait[];
+			parentEnabled?: { parentSessionId: string; enabled: boolean };
 	  }
 	| { type: "plugins"; plugins: UiPluginInfo[]; epoch: number }
 	| { type: "mcp_servers"; servers: UiMcpServerInfo[]; configPath: string }
@@ -794,6 +807,13 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
 			return { ...state, bgServers: action.servers };
 		case "scheduler_tasks":
 			return { ...state, schedulerTasks: action.tasks };
+		case "collab_stale": {
+			const collab = { ...state.collab };
+			for (const key of action.projectCwd ? [action.projectCwd] : Object.keys(collab)) {
+				if (collab[key]) collab[key] = { ...collab[key], enabledParentIds: undefined };
+			}
+			return { ...state, collab };
+		}
 		case "collab_snapshot": {
 			const snap = action.snap;
 			const key = normalizeCollabCwd(snap.projectCwd);
@@ -801,7 +821,13 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
 				...state,
 				collab: {
 					...state.collab,
-					[key]: { revision: snap.revision, links: snap.links, tasks: snap.tasks },
+					[key]: {
+						revision: snap.revision,
+						links: snap.links,
+						tasks: snap.tasks,
+						awaits: snap.awaits ?? [],
+						enabledParentIds: snap.enabledParentIds ?? [],
+					},
 				},
 			};
 		}
@@ -811,6 +837,11 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
 			if (!cur) return state;
 			if (action.revision <= cur.revision) return state; // stale incremental
 			if (action.baseRevision !== cur.revision) return state; // gap: keep last snapshot
+			let enabledParentIds = cur.enabledParentIds ?? [];
+			if (action.parentEnabled) {
+				enabledParentIds = enabledParentIds.filter((id) => id !== action.parentEnabled!.parentSessionId);
+				if (action.parentEnabled.enabled) enabledParentIds.push(action.parentEnabled.parentSessionId);
+			}
 			let links = cur.links;
 			if (action.removedLinkId) links = links.filter((l) => l.linkId !== action.removedLinkId);
 			if (action.link) {
@@ -826,7 +857,10 @@ export function chatReducer(state: ChatState, action: Action): ChatState {
 			}
 			return {
 				...state,
-				collab: { ...state.collab, [key]: { revision: action.revision, links, tasks } },
+				collab: {
+					...state.collab,
+					[key]: { revision: action.revision, links, tasks, awaits: action.awaits ?? cur.awaits, enabledParentIds },
+				},
 			};
 		}
 		case "plugins":
@@ -1298,6 +1332,7 @@ export function useChat() {
 					dispatch(msg);
 					// Reconnect/attach: clear answered questions cache and stale dialog so
 					// freshly started server runs don't collide on restarted question counters (e.g. q-1).
+					dispatch({ type: "collab_stale" });
 					answeredQuestionsRef.current.clear();
 					dispatch({ type: "question", question: null });
 					// Ensure a fresh snapshot on (re)connect.
@@ -1726,6 +1761,8 @@ export function useChat() {
 					if (revision === undefined || (msg.revision > revision && msg.baseRevision !== revision)) {
 						// Unknown project or revision gap: request one authoritative snapshot
 						// instead of silently dropping the change (deduped per project).
+						collabRevisions.delete(key);
+						dispatch({ type: "collab_stale", projectCwd: key });
 						requestCollabSnapshot(key);
 						break;
 					}
@@ -1739,6 +1776,8 @@ export function useChat() {
 						...(msg.link ? { link: msg.link } : {}),
 						...(msg.removedLinkId ? { removedLinkId: msg.removedLinkId } : {}),
 						...(msg.task ? { task: msg.task } : {}),
+						...(msg.awaits ? { awaits: msg.awaits } : {}),
+						...(msg.parentEnabled ? { parentEnabled: msg.parentEnabled } : {}),
 					});
 					break;
 				}

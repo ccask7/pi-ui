@@ -3,6 +3,10 @@
 	"nativeName": "Français",
 	"version": "0.68.1",
 	"strings": {
+		"collabAwaitWaiting": "La conversation principale reprendra lorsque les tâches seront terminées",
+		"collabAwaitResuming": "La conversation principale reprend",
+		"collabAwaitInterrupted": "Reprise automatique interrompue ; continuer manuellement",
+		"collabCancelAwait": "Annuler l’attente",
 		"docTitle": "Ccui — agent de programmation pi",
 		"cancel": "Annuler",
 		"ok": "OK",
